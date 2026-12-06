@@ -2054,8 +2054,9 @@ async function executeStation(args: ExecuteStationArgs): Promise<boolean> {
     });
   }
 
-  // Unsupported kind (agentic requires the in-kernel Tool-Bridge, SPEC §7) —
-  // release slot without advancing.
+  // No other kind reaches here: the loader rejects anything outside
+  // VALID_STATION_KINDS (the retired `agentic` with RETIRED_WORKER_KIND).
+  // Kept as a fail-safe: release the slot without advancing.
   releaseSlot(stateDb, cardId, stationId, runId);
   return false;
 }

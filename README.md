@@ -248,9 +248,11 @@ stations; gates with bounded rework; binding-stamped checkpoints and resume;
 fan-out, fan-in, and concurrency; Slack selection and ingress; Docker packaging.
 
 Planned, not shipped: War Room, the live run view (a read-only `conduit watch`
-TUI is in [#104](https://github.com/theaiteam-dev/conduit/pull/104)); the
-in-kernel agentic Tool-Bridge (`kind: agentic`) with per-call gating for every
-harness; kaizen and outcome learning, including `output.tag_assets`. The
+TUI is in [#104](https://github.com/theaiteam-dev/conduit/pull/104)); network
+egress denial for harness calls
+([#173](https://github.com/theaiteam-dev/conduit/issues/173)); kaizen and outcome
+learning, including `output.tag_assets`. Agentic work runs on harness stations:
+the in-kernel Tool-Bridge (`kind: agentic`) is retired. The
 [roadmap](./ROADMAP.md) has the order; the
 [feedback-loop design](./docs/feedback-loops.md) has the learning proposal.
 

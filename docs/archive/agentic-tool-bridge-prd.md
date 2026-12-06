@@ -4,7 +4,20 @@ missionId: ~
 
 # Conduit — The Agentic Tool-Bridge & the Law
 
-**Author:** Josh Owens  **Date:** 2026-05-31  **Status:** Draft
+**Author:** Josh Owens  **Date:** 2026-05-31  **Status:** Retired 2026-12-06
+
+> **Retired.** This design was not built. Its trigger was a flow needing per-tool-call
+> pre-execution gating that the harness tier (`kind: harness`, build-order 9c) could not
+> provide. Issue #21 gave the harness tier that gate: `agent-sdk`, `codex-app-server` and
+> `opencode` ask the kernel before every tool call, and the gate enforces the tool
+> allowlist, the Bash positive allowlist, write ownership and the web-tool denial. The
+> agent CLIs also own context management, compaction, subagents and edit recovery, tuned
+> against their own models, which an in-kernel loop would have to rebuild and keep up with.
+> The loader now rejects `kind: agentic` with `RETIRED_WORKER_KIND`. Two Law controls this
+> PRD planned are tracked as harness work instead: network egress denial (#173; a plain
+> `unshare --net` does not fit because the CLI calls its provider itself) and Landlock
+> confinement of serial calls and gate critics (#174). Relative links below were written
+> for `prd/drafts/` and are not updated.
 
 > Scope note: this PRD defines the **agentic Tool-Bridge** — the tool-using worker
 > runtime (an LLM with Read/Write/Bash in a multi-turn loop) and the **Law** that

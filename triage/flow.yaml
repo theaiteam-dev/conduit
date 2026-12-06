@@ -34,7 +34,7 @@
 # cannot be talked into reading the environment it runs in, however the issue
 # body is worded.
 #
-# Changing either station to `kind: agentic` — or adding any tool surface to
+# Changing either station to `kind: harness` — or adding any tool surface to
 # them — turns an anonymous, unreviewed GitHub issue body into code execution
 # against a token that can write to this repo's issues. There is no prompt that
 # makes that safe. If a triage station ever needs tools, the credentials must

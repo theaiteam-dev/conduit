@@ -17,7 +17,7 @@
  *      GITHUB_TOKEN and CONDUIT_API_KEY while they execute, over anonymous
  *      attacker-authored text. That is safe for one reason: a transform is one
  *      model call with no tools and no loop (SPEC §4), so there is nothing an
- *      issue body can talk it into running. `kind: agentic` here would turn an
+ *      issue body can talk it into running. `kind: harness` here would turn an
  *      unreviewed issue body into code execution against a token that can
  *      write to this repo.
  */

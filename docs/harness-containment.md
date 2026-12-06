@@ -1,34 +1,36 @@
 # Harness Containment Profile
 
-What `kind: harness` stations enforce, what they deliberately don't, and why that's an
-honest tradeoff rather than a gap — so you don't read `agentic`-station guarantees onto a
-harness station by mistake. See [SPEC §7](../SPEC.md#7-the-worker-runtime-tool-bridge--atomic-claim-highest-risk-surface)
-for the Law-grade tier this profile is weaker than, and
+What `kind: harness` stations enforce, what they don't yet, and which adapter gives which
+claim. See [SPEC §7](../SPEC.md#7-the-worker-runtime-tool-bridge--atomic-claim-highest-risk-surface)
+for the Law, and
 [`prd/done/agentic-harness-worker.md`](../prd/done/agentic-harness-worker.md) for the full
 design.
 
-## Two tiers, not one
+## One tool-using tier
 
-Conduit has two station kinds for tool-using workers, and they make different containment
-claims:
+`kind: harness` is Conduit's only station kind for tool-using workers. Its worker is an
+external headless agent CLI (Claude Code, Codex, opencode) wrapped in Conduit's transform
+contract, and the CLI owns the tool loop. The in-kernel Tool-Bridge (`kind: agentic`,
+build-order step 9b) is retired, and the loader rejects `kind: agentic` with
+`RETIRED_WORKER_KIND`. Its trigger was a flow needing per-tool-call pre-execution gating
+that the harness tier could not provide, and the supervised adapters below now provide it.
 
-- **`kind: agentic`** — the in-kernel Tool-Bridge (SPEC §7, build-order step 9, Law-grade
-  tier). The kernel owns the tool loop and gates every tool call before it executes: the
-  Bash positive allowlist, path-ownership resolution, and network-namespace egress denial
-  all run **pre-execution, per call**. This is the Law.
-- **`kind: harness`** — a station whose worker is an external headless agent harness
-  (`claude -p`, `codex exec`, or similar) wrapped in Conduit's transform contract. The
-  harness owns its own tool loop; Conduit cannot see or gate individual tool calls inside
-  it, except through a supervised adapter (see [below](#a-middle-claim-supervised-adapters)).
-  This kind makes a **weaker containment claim than the Law**, on purpose, and this
-  document exists so that claim is never implied to be stronger than it is.
+The claim depends on the adapter:
 
-If you need per-tool-call pre-execution gating, that's the Tool-Bridge (`kind: agentic`),
-not this. A `kind: harness` station is the pragmatic precursor: it gets the tool loop onto
-the kernel's books (journaled attempts, gate verdicts, rework guards, budgets, binding
-stamps) without building an in-kernel loop first.
+- **Supervised adapters** (`agent-sdk`, `codex-app-server`, `opencode`) put every tool call
+  past the kernel's gate before it runs, inside the containment profile below. Use these
+  when a flow needs the Law's per-call controls.
+- **Unsupervised adapters** (`claude-headless`, `codex-exec`) get the containment profile
+  only: Conduit cannot see or gate individual tool calls inside the CLI, and an
+  out-of-bounds write is caught after the fact by the integrity check.
 
-## A middle claim: supervised adapters
+Two Law controls are not yet enforced for any harness station: network egress denial
+([#173](https://github.com/theaiteam-dev/conduit/issues/173), see
+[Network posture](#network-posture-full-egress-in-v1)) and write confinement of serial calls
+and gate critics ([#174](https://github.com/theaiteam-dev/conduit/issues/174)). This
+document exists so the claim is never implied to be stronger than it is.
+
+## Supervised adapters
 
 An adapter that sets `canGatePerCall` runs the harness loop with a callback into the
 kernel, and the kernel decides every tool call before it runs. Three are shipped
@@ -47,8 +49,8 @@ kernel, and the kernel decides every tool call before it runs. Three are shipped
 - `opencode` drives `opencode serve` over HTTP and answers its `permission.asked` events from
   the gate. See [the opencode adapter](#the-opencode-adapter) below.
 
-The claim is a pre-execution decision on each call. It is not the Tool-Bridge: the CLI
-still owns the loop, and the kernel sees one call at a time. The gate
+The claim is a pre-execution decision on each call. The CLI still owns the loop, and the
+kernel sees one call at a time. The gate
 (`src/worker/harness-gate.ts`) enforces:
 
 - **Tool allowlist.** A tool not in the station's `tools` is denied.
@@ -370,8 +372,8 @@ Because the kernel can't gate what happens inside the harness's own loop, contai
 hold it together:
 
 - **Mandatory owned-paths integrity gate.** Every write the harness makes is checked against
-  the card's `owned_paths` in the MARK_DONE transaction. Unlike `agentic`'s pre-execution
-  path gating, this is a **post-hoc, boundary check**: the harness can attempt any write
+  the card's `owned_paths` in the MARK_DONE transaction. Unlike the supervised adapters'
+  pre-execution write gating, this is a **post-hoc, boundary check**: the harness can attempt any write
   during its run, but a write outside `owned_paths` hard-pauses the card to `hold` rather
   than advancing it. For harness stations this check is **mandatory, not opt-in** — it
   cannot be disabled via `defaults.enforce_owned_paths: false` the way it can for other
@@ -722,8 +724,10 @@ What isolation does **not** fence, stated so the claim stays narrow:
 **Harness stations have full network egress in v1.** This is stated plainly, not implied
 away: v1 does **not** attempt kernel-level egress restriction for `kind: harness`. The
 harness needs to reach its own model provider, and research-style tools (web fetch, web
-search) need to reach the open web — the same `unshare --net`-style denial that guards
-`agentic`'s content-processing workers (SPEC §7) would break the harness's own purpose.
+search) need to reach the open web, so a plain `unshare --net` denial would break the
+harness's own purpose. A per-invocation network namespace whose only route out is a proxy
+allowing the provider hosts is tracked in
+[#173](https://github.com/theaiteam-dev/conduit/issues/173).
 
 This is a deliberate departure from the Law's default-deny posture, made acceptable because
 the rest of the profile holds together: the env allowlist and the non-dumpable kernel keep

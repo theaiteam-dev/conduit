@@ -462,6 +462,22 @@ stations:
     expect(errorCodes(loadInline(yaml))).toContain('INVALID_WORKER_KIND');
   });
 
+  it('rejects the retired agentic kind and names kind: harness as its replacement', () => {
+    const yaml = `
+flow: w
+flow_version: 1
+terminal_lanes: [done, scrap, hold]
+stations:
+  - id: build
+    worker: { kind: agentic, model: opus }
+`;
+    const result = loadInline(yaml);
+    expect(result.ok).toBe(false);
+    expect(errorCodes(result)).toContain('RETIRED_WORKER_KIND');
+    expect(errorCodes(result)).not.toContain('INVALID_WORKER_KIND');
+    expect(errorText(result)).toContain('kind: harness');
+  });
+
   it('keeps a station with NO worker key valid (check-only station)', () => {
     const yaml = `
 flow: w
