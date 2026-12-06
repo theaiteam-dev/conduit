@@ -25,36 +25,46 @@ export interface RunWatchOptions {
   err: (line: string) => void;
 }
 
-export async function runWatch(opts: RunWatchOptions): Promise<number> {
-  const start = await resolveWatchStart(opts);
+const defaultDeps = { resolveWatchStart, createCliRenderer, createRoot };
+
+export async function runWatch(opts: RunWatchOptions, overrides: Partial<typeof defaultDeps> = {}): Promise<number> {
+  const deps = { ...defaultDeps, ...overrides };
+  const start = await deps.resolveWatchStart(opts);
   if (!start.ok) {
     opts.err(start.message);
     return 1;
   }
   const { runId, reader, run } = start;
 
-  const session = createLiveSession(reader, loadWatchContext(run.flow), () => Math.floor(Date.now() / 1000));
-  const renderer = await createCliRenderer({ exitOnCtrlC: false });
-  const root = createRoot(renderer);
-
-  return new Promise<number>((resolve) => {
-    let done = false;
-    let timer: ReturnType<typeof setInterval> | undefined;
-    // Runs once, whether the user quit or a tick failed.
-    const finish = (code: number, failure?: unknown): void => {
-      if (done) return;
-      done = true;
-      clearInterval(timer);
-      root.unmount();
-      renderer.destroy();
-      reader.close();
-      if (failure !== undefined) {
-        opts.err(`error: ${failure instanceof Error ? failure.message : String(failure)}`);
+  try {
+    const session = createLiveSession(reader, loadWatchContext(run.flow), () => Math.floor(Date.now() / 1000));
+    const renderer = await deps.createCliRenderer({ exitOnCtrlC: false });
+    type Exit = { code: 0 } | { code: 1; failure: unknown };
+    let exit: Exit;
+    try {
+      const root = deps.createRoot(renderer);
+      const { promise, resolve } = Promise.withResolvers<Exit>();
+      const timer = setInterval(
+        () => guardedTick(() => session.tick(), (failure) => resolve({ code: 1, failure })),
+        POLL_INTERVAL_MS,
+      );
+      try {
+        root.render(<WatchApp store={session.store} onQuit={() => resolve({ code: 0 })} />);
+        exit = await promise;
+      } finally {
+        clearInterval(timer);
+        root.unmount();
       }
-      for (const line of formatGapReport(runId, session.gapsSeen())) opts.err(line);
-      resolve(code);
-    };
-    timer = setInterval(() => guardedTick(() => session.tick(), (err) => finish(1, err)), POLL_INTERVAL_MS);
-    root.render(<WatchApp store={session.store} onQuit={() => finish(0)} />);
-  });
+    } finally {
+      renderer.destroy();
+    }
+    if (exit.code === 1) {
+      const { failure } = exit;
+      opts.err(`error: ${failure instanceof Error ? failure.message : String(failure)}`);
+    }
+    for (const line of formatGapReport(runId, session.gapsSeen())) opts.err(line);
+    return exit.code;
+  } finally {
+    reader.close();
+  }
 }

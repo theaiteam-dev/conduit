@@ -4,10 +4,12 @@
  * happens before it starts, and the poll-fold-derive loop behind it.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import { createTestRenderer } from '@opentui/core/testing';
 import { join } from 'node:path';
 import { main, type CliDeps } from '../cli/main';
 import type { ConduitDB } from '../persistence/db';
+import { runWatch } from './command';
 import { emptyContext } from './context';
 import { createLiveSession } from './live';
 import { newestRunId, openWatchReader, WatchBusyError, type WatchReader } from './reader';
@@ -90,6 +92,57 @@ describe('conduit watch exits before rendering', () => {
     };
     expect(await main(['watch'], deps)).toBe(1);
     expect(errors).toEqual(["error: Cannot find module '@opentui/react'"]);
+  });
+});
+
+describe('watch cleanup', () => {
+  const options = () => ({
+    stateDbPath: fx.stateDbPath,
+    journalDbPath: fx.journalDbPath,
+    runId: fx.runId,
+    err: () => {},
+  });
+
+  test('closes the reader when renderer startup fails', async () => {
+    const opts = options();
+    const start = await resolveWatchStart(opts);
+    if (!start.ok) throw new Error(start.message);
+    const close = spyOn(start.reader, 'close');
+
+    try {
+      await expect(runWatch(opts, {
+        resolveWatchStart: async () => start,
+        createCliRenderer: async () => { throw new Error('renderer startup failed'); },
+      })).rejects.toThrow('renderer startup failed');
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      if (close.mock.calls.length === 0) start.reader.close();
+    }
+  });
+
+  test('destroys the renderer and closes the reader even when unmount fails', async () => {
+    const opts = options();
+    const start = await resolveWatchStart(opts);
+    if (!start.ok) throw new Error(start.message);
+    const { renderer } = await createTestRenderer({ width: 160, height: 20 });
+    const destroy = spyOn(renderer, 'destroy');
+    const close = spyOn(start.reader, 'close');
+
+    try {
+      await expect(runWatch(opts, {
+        resolveWatchStart: async () => start,
+        createCliRenderer: async () => renderer,
+        createRoot: () => ({
+          render: () => { throw new Error('render failed'); },
+          unmount: () => { throw new Error('unmount failed'); },
+        }),
+      })).rejects.toThrow('unmount failed');
+      expect(destroy).toHaveBeenCalledTimes(1);
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      if (destroy.mock.calls.length === 0) renderer.destroy();
+      if (close.mock.calls.length === 0) start.reader.close();
+    }
   });
 });
 
