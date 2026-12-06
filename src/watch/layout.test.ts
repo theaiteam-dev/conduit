@@ -1,8 +1,24 @@
 /** Direct tests for the station-visit trail of a card row (issue #89). */
 
 import { describe, expect, test } from 'bun:test';
-import { trailSegments } from './layout';
-import type { RowView } from './projection';
+import { layoutScreen, lineWidth, trailSegments } from './layout';
+import { deriveView, emptyFold, foldEvents, type RowView } from './projection';
+import { SCENARIO_NOW, SCENARIO_RUN, scenarioContext, scenarioEvents, scenarioSnapshot } from './scenario';
+
+test('journal text stays on one screen line', () => {
+  const view = deriveView(foldEvents(emptyFold(), scenarioEvents), {
+    runId: SCENARIO_RUN,
+    mode: 'live',
+    context: scenarioContext,
+    snapshot: scenarioSnapshot,
+    nowSec: SCENARIO_NOW,
+  });
+  view.rows[0]!.lastVerdict = { verdict: 'reject', findings: ['line one\nline\ttwo'] };
+  const lines = layoutScreen({ view, selected: 0, width: 180, height: 30 });
+  const status = lines[27]!;
+  expect(status.map((segment) => segment.text).join('')).toContain('line one line two');
+  expect(lineWidth(status)).toBe(180);
+});
 
 function row(visits: { rework: boolean }[], state: RowView['state'] = 'working'): RowView {
   return {

@@ -36,6 +36,24 @@ describe('deriveView, live', () => {
     expect(view.tallies).toEqual({ working: 1, waiting: 0, held: 1, done: 1, scrap: 1 });
   });
 
+  test('cards with cyclic parent links still appear once', () => {
+    const [first, second, third] = scenarioSnapshot.cards;
+    const snapshot = {
+      ...scenarioSnapshot,
+      cards: [
+        { ...first!, parentId: second!.id },
+        { ...second!, parentId: first!.id },
+        { ...third!, parentId: second!.id },
+      ],
+    };
+    const view = deriveView(emptyFold(), { ...live, snapshot });
+    expect(view.rows.map(({ id, depth }) => [id, depth])).toEqual([
+      [first!.id, 0],
+      [second!.id, 1],
+      [third!.id, 2],
+    ]);
+  });
+
   test('rework is counted per gate and read against that gate\'s cap', () => {
     expect(row('WI-204')).toMatchObject({ reworks: 2, reworkCap: 3, attempt: 3, maxAttempts: 4 });
     expect(row('WI-204').visits.map((v) => v.rework)).toEqual([false, false, true, false, true]);

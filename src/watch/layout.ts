@@ -55,12 +55,14 @@ function fitLine(line: Line, width: number, bg?: string): Line {
   let used = 0;
   for (const seg of line) {
     if (used >= width) break;
-    const w = cellWidth(seg.text);
+    // Journal and state text can contain controls. Render them as single cells.
+    const text = seg.text.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+    const w = cellWidth(text);
     if (used + w <= width) {
-      out.push(seg);
+      out.push(text === seg.text ? seg : { ...seg, text });
       used += w;
     } else {
-      out.push({ ...seg, text: [...seg.text].slice(0, width - used).join('') });
+      out.push({ ...seg, text: [...text].slice(0, width - used).join('') });
       used = width;
     }
   }

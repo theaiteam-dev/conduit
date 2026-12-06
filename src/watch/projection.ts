@@ -483,14 +483,18 @@ function treeOrder(ids: string[], parentOf: Map<string, string | null>): { id: s
     children.set(key, list);
   }
   const out: { id: string; depth: number; lastSibling: boolean }[] = [];
-  const visit = (parent: string | null, depth: number): void => {
-    const kids = children.get(parent) ?? [];
-    kids.forEach((id, i) => {
-      out.push({ id, depth, lastSibling: i === kids.length - 1 });
-      visit(id, depth + 1);
-    });
+  const visited = new Set<string>();
+  const visit = (id: string, depth: number, lastSibling: boolean): void => {
+    if (visited.has(id)) return;
+    visited.add(id);
+    out.push({ id, depth, lastSibling });
+    const kids = children.get(id)?.filter((child) => !visited.has(child)) ?? [];
+    kids.forEach((child, i) => visit(child, depth + 1, i === kids.length - 1));
   };
-  visit(null, 0);
+  const roots = children.get(null) ?? [];
+  roots.forEach((id, i) => visit(id, 0, i === roots.length - 1));
+  // A parent cycle has no root. Start any remaining tree at the first card seen.
+  for (const id of ids) visit(id, 0, true);
   return out;
 }
 
