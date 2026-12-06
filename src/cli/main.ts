@@ -63,7 +63,6 @@ import type {
   HarnessAdapterDefinition,
 } from '../worker/harness-adapter';
 import { parseHarnessConfig } from '../worker/harness-config';
-import type { HarnessAdapterConfigDef } from '../worker/harness-config';
 import { describeContainment, resolveContainment, type Containment } from '../worker/cgroup-containment';
 import { describeWriteConfinement, resolveWriteConfinement, type WriteConfinement } from '../worker/landlock-confinement';
 import { loadFlow, probeHarnessBinaries } from '../flow/load';
@@ -278,6 +277,8 @@ export interface CliDeps {
    * execution path (a later item) reads it from the run context.
    */
   harnessRegistry?: HarnessRegistry;
+  /** Additional shipped adapter capabilities for cmdExplain only. */
+  explainHarnessRegistry?: HarnessRegistry;
   /**
    * Optional per-run binding seam (WI-588): given the run's resolved
    * projectRoot, returns a HarnessRegistry whose adapters are confined to
@@ -2174,8 +2175,12 @@ async function cmdExplain(argv: string[], deps: CliDeps): Promise<number> {
     return 1;
   }
 
-  // Fail-closed: validate flow before rendering (FR-1 parity with cmdRun).
-  const result = loadFlow(resolve(flowPath), { harnessRegistry: deps.harnessRegistry });
+  // Validate before rendering. The explain registry also describes shipped
+  // adapters whose environment config is absent.
+  const result = loadFlow(resolve(flowPath), {
+    harnessRegistry: deps.harnessRegistry,
+    explainHarnessRegistry: deps.explainHarnessRegistry,
+  });
   if (!result.ok) {
     for (const err of result.errors) {
       deps.io.err(`validation error [${err.code}]: ${err.message}`);
@@ -2193,7 +2198,8 @@ async function cmdExplain(argv: string[], deps: CliDeps): Promise<number> {
   // Emit the rendered diagram line-by-line via io.out. Thread the harness
   // registry so the usage-blind indicator (NFR-Op-2) can resolve each harness
   // station's adapter capability — the frozen FlowConfig alone cannot carry it.
-  for (const line of renderFlow(result.flow, { rich, color, harnessRegistry: deps.harnessRegistry }).split('\n')) {
+  const harnessRegistry = deps.explainHarnessRegistry ?? deps.harnessRegistry;
+  for (const line of renderFlow(result.flow, { rich, color, harnessRegistry }).split('\n')) {
     deps.io.out(line);
   }
   return 0;
@@ -3433,19 +3439,9 @@ function buildProductionSocketSeam(): SocketSeam {
   };
 }
 
-/**
- * The load-time registry `explain` validates against. `explain` only draws the
- * flow, so a shipped adapter the environment has not registered is not an
- * error there: it resolves to that adapter's own capabilities, so the tools
- * check and the renderer's usage note still judge the real adapter. A named
- * agent on such an adapter is not resolved, because plugin dirs are engine
- * config this environment does not have. A name the engine does not ship
- * still fails with UNKNOWN_HARNESS_ADAPTER, and `run`, `resume` and `doctor`
- * still require registration.
- */
-function buildExplainHarnessRegistry(defs: readonly HarnessAdapterConfigDef[]): HarnessRegistry {
-  const configured = bindHarnessDefinitionsForIntrospection(buildHarnessDefinitionRegistry(defs));
-  const registered = new Set(defs.map((def) => def.name));
+/** Give explain the real capabilities of shipped adapters, including unregistered ones. */
+function buildExplainHarnessRegistry(configured: HarnessRegistry): HarnessRegistry {
+  const registered = new Set(configured.list());
   const shipped = bindHarnessDefinitionsForIntrospection(
     buildHarnessDefinitionRegistry(
       shippedHarnessAdapterNames()
@@ -3455,14 +3451,7 @@ function buildExplainHarnessRegistry(defs: readonly HarnessAdapterConfigDef[]): 
   );
   return {
     resolve(name) {
-      const resolved = configured.resolve(name);
-      if (resolved.ok || !shipped.list().includes(name)) return resolved;
-      const fallback = shipped.resolve(name);
-      if (!fallback.ok || fallback.adapter.resolveAgentDefinition === undefined) return fallback;
-      return {
-        ok: true,
-        adapter: { ...fallback.adapter, resolveAgentDefinition: () => ({ ok: true, path: '', sha256: '' }) },
-      };
+      return registered.has(name) ? configured.resolve(name) : shipped.resolve(name);
     },
     list() {
       return [...configured.list(), ...shipped.list()];
@@ -3492,14 +3481,13 @@ export function buildReadOnlyProductionDeps(): CliDeps {
   // driven, load-time-only harness registry from the same config source (the
   // CONDUIT_HARNESS_* env), or a malformed/unshipped harness adapter silently
   // passes explain's validation (loadFlow treats an undefined registry as
-  // "skip harness checks entirely", not fail-closed). Unlike buildProductionDeps,
-  // a shipped adapter the env does not register still resolves here
-  // (buildExplainHarnessRegistry); still never opens the state DB.
+  // "skip harness checks entirely", not fail-closed). The separate explain
+  // registry describes shipped adapters without registering them for other commands.
   const parsedHarnessConfig = parseHarnessConfig(process.env);
   if (!parsedHarnessConfig.ok) {
     throw new Error(parsedHarnessConfig.error);
   }
-  const harnessRegistry = buildExplainHarnessRegistry(parsedHarnessConfig.defs);
+  const harnessRegistry = bindHarnessDefinitionsForIntrospection(buildHarnessDefinitionRegistry(parsedHarnessConfig.defs));
 
   return {
     io,
@@ -3515,6 +3503,7 @@ export function buildReadOnlyProductionDeps(): CliDeps {
     },
     prereqs: [],
     harnessRegistry,
+    explainHarnessRegistry: buildExplainHarnessRegistry(harnessRegistry),
   };
 }
 

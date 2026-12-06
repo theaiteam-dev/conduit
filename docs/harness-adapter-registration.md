@@ -20,9 +20,10 @@ packaging model this guide assumes.
 naming an adapter the engine ships renders whether or not this environment
 registers it, and is judged by that adapter's own capabilities (a tools list it
 cannot express, or a named agent on an adapter that cannot run one, still
-fails). A named agent on an unregistered adapter is not resolved, since the
-plugin dirs it would be found in are engine config. An adapter name the engine
-does not ship still fails with `UNKNOWN_HARNESS_ADAPTER`.
+fails). For an unregistered adapter, the diagram shows the declared agent name
+and defers the definition file lookup. Registered adapters resolve the definition
+against their configured plugin directories. An adapter name the engine does not
+ship still fails with `UNKNOWN_HARNESS_ADAPTER`.
 
 ## Quick start
 

@@ -45,6 +45,7 @@ import {
   createHarnessRegistry,
   buildHarnessDefinitionRegistry,
   makeFakeHarnessAdapter,
+  resolveHarnessAgent,
   type HarnessRegistry,
   type HarnessInvocation,
 } from '../worker/harness-adapter';
@@ -728,15 +729,42 @@ describe('explain renders a flow whose shipped harness adapter the env does not 
     expect(io.lines.some((l) => l.includes('coder'))).toBe(true);
   });
 
-  it('does not resolve a named agent on an unregistered claude-headless adapter', async () => {
+  it('renders a named agent without treating its definition as resolved', async () => {
     const flow = writeFlow('claudeagent', harnessYaml('harness: claude-headless\n      agent: kit:writer'));
     const io = makeIO();
-    const code = await withHarnessEnvAsync({}, async () =>
-      main(['explain', flow, '--color', 'never'], { ...buildReadOnlyProductionDeps(), io }),
-    );
+    const code = await withHarnessEnvAsync({}, async () => {
+      const deps = buildReadOnlyProductionDeps();
+      const adapter = deps.explainHarnessRegistry?.resolve('claude-headless');
+      if (!adapter?.ok) throw new Error('explain should know the shipped adapter');
+      expect(resolveHarnessAgent(adapter.adapter, 'kit:writer').ok).toBe(false);
+      return main(['explain', flow, '--color', 'never'], { ...deps, io });
+    });
 
     expect(io.errors).toEqual([]);
     expect(code).toBe(0);
+    expect(io.lines.join('\n')).toContain('agent=kit:writer');
+  });
+
+  it('does not expose unregistered adapters to doctor through the explain deps', async () => {
+    const io = makeIO();
+    const code = await withHarnessEnvAsync({}, async () =>
+      main(['doctor', claudeFlow], { ...buildReadOnlyProductionDeps(), io }),
+    );
+
+    expect(code).toBe(1);
+    expect(io.errors.join('\n')).toContain('UNKNOWN_HARNESS_ADAPTER');
+  });
+
+  it('still checks the agent definition when claude-headless is registered', async () => {
+    const flow = writeFlow('registered-claudeagent', harnessYaml('harness: claude-headless\n      agent: kit:writer'));
+    const io = makeIO();
+    const code = await withHarnessEnvAsync({
+      CONDUIT_HARNESS_ADAPTERS: 'claude-headless',
+      CONDUIT_HARNESS_CLAUDE_HEADLESS_ENV: 'HOME,PATH',
+    }, async () => main(['explain', flow, '--color', 'never'], { ...buildReadOnlyProductionDeps(), io }));
+
+    expect(code).toBe(1);
+    expect(io.errors.join('\n')).toContain('UNRESOLVED_HARNESS_AGENT');
   });
 
   it('still judges the unregistered adapter by its real capabilities', async () => {
