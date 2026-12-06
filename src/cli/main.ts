@@ -23,6 +23,7 @@ import type { ConduitDB } from '../persistence/db';
 import type { WorkerMessage } from '../worker/ipc-protocol';
 import { parseWorkerMessage, serializeWorkerMessage } from '../worker/ipc-protocol';
 import { startWorkerMain } from '../worker/worker-entry';
+import { protectProcessEnvironment } from './non-dumpable';
 import { openConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
 import { validateRunId } from '../run/run-id';
 import { registerRun, computeFingerprint } from '../run/run-registry';
@@ -42,10 +43,13 @@ import {
   nextPassNumber,
   passEntryCardId,
   remainingRunTokens,
+  runUsageByAdapter,
   EXIT_PASS_REFUSED,
   EXIT_RUN_LEASE_CONFLICT,
 } from '../run/run-passes';
 import { getHarnessOccupancy, formatHarnessOccupancy } from '../run/harness-occupancy';
+import { getCacheUsage, formatCacheUsage, formatSpanCacheSplit } from '../run/cache-usage';
+import { formatBudgetTokens } from '../run/budget-usage';
 import type { ModelAdapter, ModelCall, ModelResponse } from '../worker/adapter';
 import {
   buildHarnessDefinitionRegistry,
@@ -1084,7 +1088,7 @@ function admitAppendPass(
 
   const maxTokens = flow.budgets?.run?.max_tokens;
   if (maxTokens === undefined) return { ok: true, passNumber: nextPassNumber(deps.db, runId) };
-  const remaining = remainingRunTokens(deps.db, runId, maxTokens);
+  const remaining = remainingRunTokens(deps.db, runId, maxTokens, flow.budgets?.token_weights);
   if (remaining <= 0) {
     return refuse(`the run token budget (${maxTokens}) is spent by earlier passes`);
   }
@@ -1974,7 +1978,9 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     let passBudgetMaxTokens: number | undefined;
     const runMaxTokens = result.flow.budgets?.run?.max_tokens;
     if (runMaxTokens !== undefined && hasLaterPasses(deps.db, runId)) {
-      passBudgetMaxTokens = remainingRunTokens(deps.db, runId, runMaxTokens);
+      passBudgetMaxTokens = remainingRunTokens(
+        deps.db, runId, runMaxTokens, result.flow.budgets?.token_weights,
+      );
       if (passBudgetMaxTokens <= 0) {
         releaseRunLease(deps.db, runId, process.pid);
         deps.io.err(
@@ -2421,7 +2427,9 @@ async function cmdJournal(argv: string[], deps: CliDeps): Promise<number> {
   };
 
   for (const span of printable) {
-    deps.io.out(`[${span.cardId}] ${span.station}@${span.attempt} ${span.name}`);
+    // Issue #156: the cache split, on each span that records one.
+    const cacheSplit = formatSpanCacheSplit(span);
+    deps.io.out(`[${span.cardId}] ${span.station}@${span.attempt} ${span.name}${cacheSplit === null ? '' : ` ${cacheSplit}`}`);
     if (span.invocationId != null) printEvents(eventsByInvocation.get(span.invocationId) ?? []);
   }
 
@@ -2817,11 +2825,34 @@ async function cmdRunManage(argv: string[], deps: CliDeps): Promise<number> {
     if (occupancy !== null) {
       for (const line of formatHarnessOccupancy(occupancy)) deps.io.out(line);
     }
+    // Issue #156: a run with usage spans reports cache reads per station, for
+    // harness and transform spans alike. A station whose spans record no split
+    // prints "no cache figure" rather than 0%.
+    const cache = state.status === 'not_found' ? null : getCacheUsage(deps.db, runId);
+    if (cache !== null) {
+      for (const line of formatCacheUsage(cache)) deps.io.out(line);
+    }
+    // Issue #125: when cache weighting makes the budget figure differ from
+    // raw tokens, say both, with the weights from the run's flow file.
+    const budgetLine = state.status === 'not_found' ? null : formatBudgetTokens(deps.db, runId);
+    if (budgetLine !== null) deps.io.out(budgetLine);
     // A not_found run is a non-zero (lookup miss) outcome; everything else is 0.
     return state.status === 'not_found' ? 1 : 0;
   }
 
   // sub === 'delete'
+  // Issue #125: a parent's journal budget reads its subflow child's spans in
+  // place of the roll-up span. Deleting a child a parent still references
+  // would let a resumed parent reuse the child id and count the new child's
+  // spans in place of the original spend, so delete the parent first.
+  const parents = deps.db.getRunsReferencingChild(runId);
+  if (parents.length > 0) {
+    deps.io.err(
+      `error: run ${runId} is a subflow child of ${parents.join(', ')}; ` +
+        `delete ${parents.length === 1 ? 'that run' : 'those runs'} first`,
+    );
+    return 1;
+  }
   deps.db.deleteRun(runId);
   deps.io.out(`run ${runId}: deleted`);
   return 0;
@@ -3088,8 +3119,12 @@ export function buildProductionDeps(): CliDeps {
     runSubflow: async (invocation: SubflowInvocation) => {
       const spawnResult = await spawnConduitRun(buildSubflowRunArgv(invocation));
       const childRun = db.getRun(invocation.runId);
+      // Issue #125: the child's spend grouped by the adapter that billed it,
+      // grandchildren included, so the parent weights each adapter's share
+      // with its own budgets.token_weights over that adapter's defaults.
       const usage = db.getRunUsageTotals(invocation.runId);
-      const spend = { tokens: usage.tokens, costUsd: usage.costUsd };
+      const byAdapter = runUsageByAdapter(db, invocation.runId);
+      const spend = { tokens: usage.tokens, costUsd: usage.costUsd, byAdapter };
 
       if (childRun === null) {
         return {
@@ -3700,6 +3735,9 @@ function headersToRecord(headers: Headers): Record<string, string> {
 
 // The real binary entrypoint. Without this, `conduit run flow.yaml` was a no-op.
 if (import.meta.main) {
+  // Before anything else, in the kernel and in every worker: harness children run as the same
+  // user, so this process's /proc/<pid>/environ must not be readable to them (non-dumpable.ts).
+  protectProcessEnvironment();
   // Worker subprocess entry — intercepted BEFORE buildProductionDeps so a worker
   // never opens the state DB (NFR-3: workers do no DB I/O). startWorkerMain wires
   // the harness to real process IPC + timers and self-exits after one task.

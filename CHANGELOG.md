@@ -11,6 +11,52 @@ historical context, not public releases or public repository history.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-11-10
+
+### Security
+
+- A harness could read the kernel's full environment
+  ([GHSA-r69q-grh3-2r38](https://github.com/theaiteam-dev/conduit/security/advisories/GHSA-r69q-grh3-2r38)).
+  The harness env allowlist decides which variables a harness child starts
+  with, but the child runs as the same user as the kernel, so it could read
+  `/proc/<kernel pid>/environ` and get every variable the allowlist left out.
+  The kernel and every worker now make themselves non-dumpable at startup
+  (`prctl(PR_SET_DUMPABLE, 0)`), which closes `/proc/<pid>/environ`, `mem`,
+  `maps` and `fd/` to other processes without `CAP_SYS_PTRACE`. Linux only;
+  other platforms have no `/proc/<pid>/environ`. If the call fails (no libc
+  to reach `prctl` through, or the kernel refuses it), the process prints
+  `warning: could not mark this process non-dumpable` on stderr and keeps
+  running with its environment still readable, so treat that warning as an
+  unpatched run. Affects every release up to and including 2.0.0. A deterministic station still inherits the kernel's
+  environment and is readable while it runs; see `docs/harness-containment.md`.
+
+### Added
+
+- Transform calls record a cache split
+  ([#156](https://github.com/theaiteam-dev/conduit/issues/156)). The OpenAI
+  adapter reads `usage.prompt_tokens_details.cached_tokens`, or the
+  `fireworks-cached-prompt-tokens` header when the body has no figure, and
+  `ModelResponse` gains `cacheReadInputTokens`. By default a call with a split
+  spends what it did without one; a flow that sets
+  `budgets.token_weights.cache_read` below 1 counts its cache reads at that
+  weight (see the #125 entry below). `conduit run status` prints a
+  cache-reads section for harness and transform spans, and `conduit journal
+  inspect` appends the split to each span line that has one.
+
+### Changed
+
+- `budgets.run.max_tokens` and `budgets.per_wave.max_tokens` now count cache
+  reads and cache creation at a weight for the adapter that billed the call,
+  instead of counting every token at 1: `claude-headless` and `agent-sdk`
+  count cache reads at 0.1 and cache creation at 2, `codex-exec` and
+  `codex-app-server` at 0.5 and 1, and other adapters at 1. A cache-heavy run
+  that tripped its budget before may now finish under it. A flow can set
+  `budgets.token_weights.cache_read` (0 to 1) or `.cache_creation` (0 to 2)
+  to override a class for every adapter; `cache_read: 1, cache_creation: 1`
+  restores the old count. `conduit run status` prints the budget figure beside
+  the raw one when they differ. See ADR-0014
+  ([#125](https://github.com/theaiteam-dev/conduit/issues/125)).
+
 ## [2.0.0] - 2026-10-16
 
 ### Breaking
@@ -382,7 +428,8 @@ historical context, not public releases or public repository history.
 - Added a locally verified, model-free README quickstart and a decision guide
   comparing Conduit with Temporal, n8n, and LangGraph.
 
-[Unreleased]: https://github.com/theaiteam-dev/conduit/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/theaiteam-dev/conduit/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/theaiteam-dev/conduit/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/theaiteam-dev/conduit/compare/v1.1.2...v2.0.0
 [1.1.2]: https://github.com/theaiteam-dev/conduit/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/theaiteam-dev/conduit/compare/v1.1.0...v1.1.1

@@ -664,6 +664,25 @@ export interface StoredJournalSpan {
   agentSha256?: string | null;
   /** Invocation id of the harness call (issue #71); null on any other span. */
   invocationId?: string | null;
+  /** Input tokens (uncached when a cache split is present); null on a span with no usage. */
+  inputTokens?: number | null;
+  /** Cache-read input tokens; null when the span records no cache split (issue #156). */
+  cacheReadInputTokens?: number | null;
+  /** Cache-creation input tokens; null when the adapter reported none. */
+  cacheCreationInputTokens?: number | null;
+}
+
+/** One span's token columns, as read by getSpanTokenUsageForRun (issue #156). */
+export interface SpanTokenUsage {
+  cardId: string;
+  station: string;
+  name: string;
+  /** UNCACHED input when either cache column is set (issue #5). */
+  inputTokens: number;
+  outputTokens: number | null;
+  /** NULL when the span records no cache split. */
+  cacheReadInputTokens: number | null;
+  cacheCreationInputTokens: number | null;
 }
 
 /** The harness event kinds the journal keeps (issue #71). Deltas are not among them. */
@@ -1222,6 +1241,23 @@ export interface ConduitDB {
    */
   getRunUsageTotals(runId: string): { tokens: number; costUsd: number };
   /**
+   * Issue #125: one row per journal span of the run, with the adapter that
+   * billed it (null when the span records none), the child run id a
+   * `<station>.subflow` span carries (null otherwise), and its four token
+   * classes (NULL columns as 0), and whether it recorded a cache split
+   * (`cache_read_input_tokens` not NULL). run/run-passes.ts weights each row
+   * by its adapter and recurses into a subflow span's child run.
+   */
+  getSpanBudgetRows(runId: string): Array<{
+    adapter: string | null;
+    childRunId: string | null;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadInputTokens: number;
+    cacheCreationInputTokens: number;
+    cacheSplit: boolean;
+  }>;
+  /**
    * Issue #30: every harness maker (`<station>.harness`) and harness critic
    * (`<station>.harness-critic`) span of a run, with its duration, its
    * `ready_waiting` sample (null on spans written before that attribute
@@ -1229,6 +1265,11 @@ export interface ConduitDB {
    * kind (null when the run has none). Read by run/harness-occupancy.ts.
    */
   getHarnessTimingsForRun(runId: string): HarnessTimings;
+  /**
+   * Issue #156: the token columns of every span of a run that carries usage
+   * (`input_tokens` not NULL), in insertion order. Read by run/cache-usage.ts.
+   */
+  getSpanTokenUsageForRun(runId: string): SpanTokenUsage[];
   /**
    * Issue #71: append one durable harness event. INSERT OR IGNORE on the
    * (run, card, station, attempt, invocation_id, seq) key, so a replay is a
@@ -1315,6 +1356,15 @@ export interface ConduitDB {
    * Callers outside src/dispatch/ should not use this accessor.
    */
   getStateDb(): Database;
+  /**
+   * Issue #125: the ids of other runs whose journal names runId as a subflow
+   * `child_run_id`, sorted. A parent's journal budget reads its child's spans
+   * in place of the roll-up span, so `conduit run delete` refuses a child
+   * that a parent still references. Scans the whole journal (no index covers
+   * a JSON attribute), which is acceptable for `run delete`, a rare
+   * operator command.
+   */
+  getRunsReferencingChild(runId: string): string[];
   /** Delete all rows belonging to runId across all per-run tables. Safe no-op for unknown ids. */
   deleteRun(runId: string): void;
   /** Close both database connections. */
@@ -1930,6 +1980,48 @@ class ConduitDBImpl implements ConduitDB {
     return { tokens: row.tokens, costUsd: row.cost_usd };
   }
 
+  getSpanBudgetRows(runId: string): Array<{
+    adapter: string | null;
+    childRunId: string | null;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadInputTokens: number;
+    cacheCreationInputTokens: number;
+    cacheSplit: boolean;
+  }> {
+    const rows = this.journalDb
+      .prepare(
+        `SELECT adapter,
+                json_extract(attributes_json, '$.child_run_id') AS child_run_id,
+                COALESCE(input_tokens, 0) AS input_tokens,
+                COALESCE(output_tokens, 0) AS output_tokens,
+                COALESCE(cache_read_input_tokens, 0) AS cache_read,
+                COALESCE(cache_creation_input_tokens, 0) AS cache_creation,
+                cache_read_input_tokens IS NOT NULL AS cache_split
+         FROM journal
+         WHERE run_id = $run_id
+         ORDER BY rowid`,
+      )
+      .all({ $run_id: runId }) as Array<{
+        adapter: string | null;
+        child_run_id: unknown;
+        input_tokens: number;
+        output_tokens: number;
+        cache_read: number;
+        cache_creation: number;
+        cache_split: number;
+      }>;
+    return rows.map((r) => ({
+      adapter: r.adapter,
+      childRunId: typeof r.child_run_id === 'string' ? r.child_run_id : null,
+      inputTokens: r.input_tokens,
+      outputTokens: r.output_tokens,
+      cacheReadInputTokens: r.cache_read,
+      cacheCreationInputTokens: r.cache_creation,
+      cacheSplit: r.cache_split === 1,
+    }));
+  }
+
   getHarnessTimingsForRun(runId: string): HarnessTimings {
     const rows = this.journalDb
       .prepare(
@@ -1967,12 +2059,42 @@ class ConduitDBImpl implements ConduitDB {
     };
   }
 
+  getSpanTokenUsageForRun(runId: string): SpanTokenUsage[] {
+    const rows = this.journalDb
+      .prepare(
+        `SELECT card_id, station, name, input_tokens, output_tokens,
+                cache_read_input_tokens, cache_creation_input_tokens
+         FROM journal
+         WHERE run_id = $run_id AND input_tokens IS NOT NULL
+         ORDER BY id ASC`,
+      )
+      .all({ $run_id: runId }) as {
+        card_id: string;
+        station: string;
+        name: string;
+        input_tokens: number;
+        output_tokens: number | null;
+        cache_read_input_tokens: number | null;
+        cache_creation_input_tokens: number | null;
+      }[];
+    return rows.map((row) => ({
+      cardId: row.card_id,
+      station: row.station,
+      name: row.name,
+      inputTokens: row.input_tokens,
+      outputTokens: row.output_tokens,
+      cacheReadInputTokens: row.cache_read_input_tokens,
+      cacheCreationInputTokens: row.cache_creation_input_tokens,
+    }));
+  }
+
   getJournalSpansForRun(runId: string, cardId: string): StoredJournalSpan[] {
     const rows = this.journalDb
       .prepare(
         `SELECT card_id, station, attempt, name, attributes_json,
                 adapter, duration_ms, usage_unknown,
-                binding_stamp, prompt_template_version, agent, agent_sha256, invocation_id
+                binding_stamp, prompt_template_version, agent, agent_sha256, invocation_id,
+                input_tokens, cache_read_input_tokens, cache_creation_input_tokens
          FROM journal
          WHERE run_id = $run_id AND card_id = $card_id
          ORDER BY id ASC`,
@@ -1991,6 +2113,9 @@ class ConduitDBImpl implements ConduitDB {
         agent: string | null;
         agent_sha256: string | null;
         invocation_id: string | null;
+        input_tokens: number | null;
+        cache_read_input_tokens: number | null;
+        cache_creation_input_tokens: number | null;
       }[];
 
     return rows.map((row) => ({
@@ -2011,6 +2136,9 @@ class ConduitDBImpl implements ConduitDB {
       agent: row.agent,
       agentSha256: row.agent_sha256,
       invocationId: row.invocation_id,
+      inputTokens: row.input_tokens,
+      cacheReadInputTokens: row.cache_read_input_tokens,
+      cacheCreationInputTokens: row.cache_creation_input_tokens,
     }));
   }
 
@@ -2454,6 +2582,17 @@ class ConduitDBImpl implements ConduitDB {
    * cleans up the remainder. Ordering it the other way would orphan journal rows
    * under a run_id whose authoritative rows are already gone.
    */
+  getRunsReferencingChild(runId: string): string[] {
+    const rows = this.journalDb
+      .prepare(
+        `SELECT DISTINCT run_id FROM journal
+         WHERE run_id != $r AND json_extract(attributes_json, '$.child_run_id') = $r
+         ORDER BY run_id`,
+      )
+      .all({ $r: runId }) as Array<{ run_id: string }>;
+    return rows.map((r) => r.run_id);
+  }
+
   deleteRun(runId: string): void {
     // Journal DB first (append-only, non-authoritative).
     this.journalDb.transaction(() => {
