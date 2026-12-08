@@ -168,7 +168,7 @@ function colWidths(flow: FlowConfig, ids: string[]): { idW: number; kindW: numbe
  * Render a single station node line.
  *
  * Worker stations show aligned id / kind columns, then role, worker token
- * (cmd= for deterministic, model= for transform/agentic), and any status
+ * (cmd= for deterministic, model= for transform/harness), and any status
  * markers. No-worker stations (checks, ranks) show id + markers only (AC5).
  */
 function renderNode(
@@ -196,7 +196,7 @@ function renderNode(
 
   const cells = [pad(id, idW), pad(`[${station.kind}]`, kindW)];
   if (station.role !== undefined) cells.push(station.role);
-  // Deterministic stations show their command; transform/agentic show their model (AC3/AC4).
+  // Deterministic stations show their command; transform/harness show their model (AC3/AC4).
   if (station.kind === 'deterministic' && station.command !== undefined) {
     cells.push(`cmd=${station.command}`);
   } else if (station.model !== undefined) {
@@ -281,7 +281,7 @@ function renderTerminals(flow: FlowConfig): string {
  *   - The back-edge marker only when flow.back_edges is non-empty
  *
  * Legend entries use the exact domain terms from the PRD: 'deterministic',
- * 'transform', 'agentic', 'effectful', 'check', 'rank', 'back-edge'.
+ * 'transform', 'harness', 'effectful', 'check', 'rank', 'back-edge'.
  */
 function renderLegend(flow: FlowConfig): string {
   const entries: string[] = [];
@@ -302,8 +302,8 @@ function renderLegend(flow: FlowConfig): string {
   if (usedKinds.has('transform')) {
     entries.push('  [transform] = single LLM call, typed in/out (no tools, no loop)');
   }
-  if (usedKinds.has('agentic')) {
-    entries.push('  [agentic] = multi-turn LLM agent with tools');
+  if (usedKinds.has('harness')) {
+    entries.push('  [harness] = external agent CLI with tools, multi-turn');
   }
 
   // Effectful marker — only when at least one station is effectful.

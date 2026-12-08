@@ -270,7 +270,7 @@ against the matrix.
 | Event | Transition |
 |---|---|
 | Worker crash mid-`working` | → `interrupted`; reconcile re-hydrates (§9). Effectful side effects guarded by intent log (§5). |
-| Provider **rate limit** mid-`working` (agentic/harness) | → back to `ready` at the SAME lane, `cards.release_at` stamped with the provider's reported reset. Consumes **neither** the rework cap nor the execution-attempt cap: the work never ran and nothing was billed. This holds on a rework invocation exactly as on the first — a cap that lands after a QC reject parks the card, it does not scrap it. The release gate (§8) keeps the card undispatchable until then, and the liveness watchdog does not read a gated card as a stall — but the **consumption andon still applies**, so a cap the run cannot afford to wait out halts it rather than idling. That halt is **parked and resumable**, not a failure: nothing is scrapped, the card stays `ready` behind its gate, the run is recorded `status='halted', outcome='parked'`, and the operator is told the soonest `release_at` and the `conduit resume` command. A gate counts as a cap only when the card_log attributes it to one — the fan-out stagger (§8) stamps the same `release_at` column, and a run holding only stagger gates was halted for some other reason, so it must read as a plain halt. Under the ingress listener (§4A) that resume is automatic: the exit watchers keep the event `spawned` and the sweep issues `conduit resume` once the gate passes. An **effectful** station is the exception to all of this: its invoke is the billed or irreversible act, so a cap says only how the invocation ended, not whether its side effects landed first. A pending outbox intent (§5) therefore escalates to `hold` rather than parking, since a park spends no attempt and would re-dispatch at the same idempotency key, which reconcile can only ever answer `escalate_hold`. Because a park consumes none of the four guards, the parks themselves are bounded: a card that hits the cap `MAX_CONSECUTIVE_RATE_LIMIT_PARKS` times in a row without the station running escalates to `hold` rather than parking again, so a failure misreported as a cap — or a cap that never clears — ends in front of a human instead of looping. |
+| Provider **rate limit** mid-`working` (harness) | → back to `ready` at the SAME lane, `cards.release_at` stamped with the provider's reported reset. Consumes **neither** the rework cap nor the execution-attempt cap: the work never ran and nothing was billed. This holds on a rework invocation exactly as on the first — a cap that lands after a QC reject parks the card, it does not scrap it. The release gate (§8) keeps the card undispatchable until then, and the liveness watchdog does not read a gated card as a stall — but the **consumption andon still applies**, so a cap the run cannot afford to wait out halts it rather than idling. That halt is **parked and resumable**, not a failure: nothing is scrapped, the card stays `ready` behind its gate, the run is recorded `status='halted', outcome='parked'`, and the operator is told the soonest `release_at` and the `conduit resume` command. A gate counts as a cap only when the card_log attributes it to one — the fan-out stagger (§8) stamps the same `release_at` column, and a run holding only stagger gates was halted for some other reason, so it must read as a plain halt. Under the ingress listener (§4A) that resume is automatic: the exit watchers keep the event `spawned` and the sweep issues `conduit resume` once the gate passes. An **effectful** station is the exception to all of this: its invoke is the billed or irreversible act, so a cap says only how the invocation ended, not whether its side effects landed first. A pending outbox intent (§5) therefore escalates to `hold` rather than parking, since a park spends no attempt and would re-dispatch at the same idempotency key, which reconcile can only ever answer `escalate_hold`. Because a park consumes none of the four guards, the parks themselves are bounded: a card that hits the cap `MAX_CONSECUTIVE_RATE_LIMIT_PARKS` times in a row without the station running escalates to `hold` rather than parking again, so a failure misreported as a cap — or a cap that never clears — ends in front of a human instead of looping. |
 | Card becomes `ready` at a station whose `skip_when` predicate matches (§4) | `SKIP`: → the station's declared `next`, `status=waiting` (or `lane=done, status=complete` when the station is the last one, as `INTEGRITY_PASS` does). Legal only from `ready`. The station never runs: no claim, no worker, no checkpoint (§5). Consumes **neither** the execution-attempt cap nor the rework cap. A `card_log` row records the predicate and the value it read. A predicate that cannot be evaluated (missing seed file or output checkpoint, missing field, type mismatch) holds the card (`status=held`, lane unchanged) instead of choosing skip or run. |
 | `MARK_DONE` fails the Summary Hook (integrity) | → back to `working`, counts against the **execution-attempt** cap (§7), not the rework cap. |
 | QC reject, under cap | → `on_reject` lane, `attempt++`, `status=waiting`. |
@@ -303,7 +303,16 @@ checkpoint semantics.
 |---|---|---|---|
 | `deterministic` | no LLM — a command or function | `Bun.spawn` a CLI / call code; capture stdout+exit | ~$0 |
 | `transform` | typed data in → LLM reasoning → typed data out; **no tools, no loop** | one model call + coercive-parse (§7); a Unix filter | input-dominated, cheap |
-| `agentic` | LLM with Read/Write/Bash in a **multi-turn loop** | the full Tool-Bridge + the Law (§7) | multi-turn, expensive |
+| `harness` | LLM with Read/Write/Bash in a **multi-turn loop**, run by an external agent CLI (Claude Code, Codex, opencode) | the adapter drives the CLI; containment profile (§7), plus the kernel's per-call gate on `canGatePerCall` adapters (`agent-sdk`, `codex-app-server`, `opencode`) | multi-turn, expensive |
+| `subflow` | a nested `flow.yaml` run as one station | a child run under the parent's budgets | the child's stations |
+
+> **`agentic` is retired.** It named an in-kernel tool loop (build-order step 9b) that was
+> never built. The agent CLIs already own context management, compaction, subagents and
+> edit recovery, tuned against their own models, and on `canGatePerCall` adapters the harness
+> tier's per-call gate gives the kernel a pre-execution decision on every tool call without
+> owning the loop. The
+> loader rejects `kind: agentic` with `RETIRED_WORKER_KIND`. The retired design is in
+> `docs/archive/agentic-tool-bridge-prd.md`.
 
 **Axis 2 — effect (`effectful: true|false`, independent of `kind`):**
 - **pure** — output is a function of input (a critic, a transcript parse). Replays
@@ -313,30 +322,29 @@ checkpoint semantics.
   `kind`*.
 
 The axes are independent. A critic is `transform`+pure. Image-gen is `transform`+effectful
-(a single known external call, no tool loop). A Murdock-style coder is `agentic`+effectful.
+(a single known external call, no tool loop). A Murdock-style coder is `harness`+effectful.
 The assembler is `deterministic`+effectful (it publishes). `grep`/`ffprobe` are
 `deterministic`+pure.
 
 **Why this is the load-bearing distinction:**
-- **The *full* Law (§7) is scoped to `agentic` stations.** The multi-turn Tool-Bridge,
+- **The *full* Law (§7) is scoped to tool-using (`harness`) stations.** The per-call gate,
   arbitrary Bash, and the injection threat model exist *because there is a tool loop*. A
   `transform` station has no tools, no filesystem, no shell — its only safety surface is
   **output-schema validation**. A `deterministic` station still writes files and runs a
   command, so it gets a **Law-lite**: owned-path writes + an allowlisted command (no loop,
   no model, no injection vector). Every critic/briefer/director is a transform, so the
-  scary surface is the agentic minority.
+  scary surface is the tool-using minority.
 - **The outbox (§5) is scoped to `effectful` stations, any kind.** Pure stations replay
   for free; effectful ones need idempotency.
 - **`transform` and `deterministic` stations are Unix filters** — `stdin → stdout`,
-  composable, fixture-testable (§14), cacheable. `agentic` is the stateful exception (a
+  composable, fixture-testable (§14), cacheable. `harness` is the stateful exception (a
   worker at a bench, not a filter in a stream). The lean flow and the Unix pipe are the
   same shape; the back-edge (rework) is the one thing a pipe can't do.
 
 > **MVP consequence (see §16):** a flow built only of `deterministic` + `transform`
-> stations needs **none** of the agentic Tool-Bridge/Law. **Studio is exactly this** — so
-> the first shippable Conduit can omit §7's agentic surface entirely and still run a
-> customer's flow end-to-end. The agentic loop is added only when coding-style flows (A(i)-Team)
-> require it.
+> stations needs **none** of the tool-using surface. **Studio is exactly this** — so
+> the first shippable Conduit omitted §7's tool-using surface entirely and still ran a
+> customer's flow end-to-end. Coding-style flows (A(i)-Team) use `harness` stations.
 
 Each station declares its `kind` in `flow.yaml` below (critics are implicitly
 `transform`):
@@ -756,7 +764,7 @@ station's checkpoint would go stale, not absent, once it skips.
 
 ### Effectful stations (rev-1 C3 — side effects aren't pure)
 Effectfulness is orthogonal to `kind` (§4): a pure `transform` critic skips everything in
-this subsection; an effectful `transform` (image-gen) and an `agentic` coder both need it.
+this subsection; an effectful `transform` (image-gen) and a `harness` coder both need it.
 
 A station marked `effectful: true` may have committed real-world side effects
 (published ad, git commit, billed API call) that a return-value checkpoint cannot undo
@@ -788,7 +796,7 @@ strictly separate (rev-1 H7):
 - **Quality check** — a *separate QC station* (its own lane, its own claim, its own
   worker slot) running an LLM critic with a back-edge. Critics are almost always pure
   `transform` stations (data in, verdict out, no tools), so QC adds little to the
-  agentic surface (§4) — it's cheap and safe by construction.
+  tool-using surface (§4) — it's cheap and safe by construction.
 
 ### Check archetypes (`check.kind`)
 - **`gate`** — reject until *one* artifact passes (code; the edit plan). Drives
@@ -868,32 +876,37 @@ Conduit drives arbitrary models with no host harness, so this layer carries the 
 risk and gets the most poka-yoke.
 
 > **Scope (the key simplification).** The atomic claim (below) applies to *every*
-> station. The **tool-call loop and the Law apply to `agentic` stations only** (§4). A
+> station. The **tool-call loop and the Law apply to `harness` stations only** (§4). A
 > `transform` station makes a single model call with no tools — its only Law is
 > output-schema validation; a `deterministic` station runs one allowlisted command. Since
 > most stations (every critic, briefer, director) are transforms, the bulk of this
-> section does not apply to them — and a flow with no agentic stations (Studio) needs
+> section does not apply to them — and a flow with no harness stations (Studio) needs
 > none of it.
 
-> **Model calls are kernel-mediated (every LLM station).** A worker never calls a model
-> provider over the network itself — the **kernel's per-model adapter** makes the call on
-> its behalf. This is what lets `network_egress: deny` hold for worker tools while
-> `transform`/`agentic` stations still reach gpt-4o/gemini/local models, and it's where the
-> coercive parser, retries, token accounting, and prompt-cache prefixing live — uniformly,
-> across providers.
+> **Model calls for `transform` stations are kernel-mediated.** A transform worker never
+> calls a model provider over the network itself — the **kernel's per-model adapter** makes
+> the call on its behalf, and it's where the coercive parser, retries, token accounting,
+> and prompt-cache prefixing live, uniformly across providers. A `harness` station's CLI
+> calls its provider itself; the kernel reads its usage from the CLI's output.
 
-> **`kind: harness` is a separate, weaker-claim tier — not this section's Law.** A
-> `kind: harness` station delegates its tool loop to an external headless agent harness
-> (`claude -p`, `codex exec`, …) instead of the in-kernel Tool-Bridge described below. The
-> harness owns its own tool loop, so the kernel cannot gate individual tool calls
-> pre-execution the way it does here; containment is a documented **profile** at the
-> process boundary (mandatory owned-paths integrity, secrets-by-allowlist, process-tree
-> termination through a per-invocation cgroup where the host allows it and the
+> **`kind: harness` is the tool-using tier.** A `kind: harness` station delegates its tool
+> loop to an external headless agent CLI. Conduit does not run its own tool loop: the
+> in-kernel Tool-Bridge (build-order step 9b) is retired (§4). The Law below is enforced
+> in two ways. On an adapter with `canGatePerCall` (`agent-sdk`, `codex-app-server`,
+> `opencode`) the kernel's per-call gate decides every tool call before it runs: the tool
+> allowlist, the Bash positive allowlist, write ownership on the file-write tools, and the
+> web-tool denial. One exception on `agent-sdk`: another `PreToolUse` hook's `updatedInput`
+> can replace an input the gate approved; the adapter detects that only after the call runs
+> and holds the card with `input_rewritten`. Around every call sits a **containment profile** at the process
+> boundary: mandatory owned-paths integrity at MARK_DONE, secrets-by-allowlist,
+> process-tree termination through a per-invocation cgroup where the host allows it and the
 > process-group kill otherwise, Landlock write confinement of overlapped calls (ADR-0013),
-> the ADR-0003 container wall, and the adversarial gate as
-> the quality control) rather than the Law. `agentic` keeps its Law-grade meaning in this section
-> unchanged. See [`docs/harness-containment.md`](docs/harness-containment.md) for the
-> full profile.
+> the ADR-0003 container wall, and the adversarial gate as the quality control. An adapter
+> without `canGatePerCall` (`claude-headless`, `codex-exec`) gets the profile only. Two Law
+> controls are not yet enforced for harness stations: network egress denial
+> ([#173](https://github.com/theaiteam-dev/conduit/issues/173)) and write confinement of
+> serial calls and gate critics ([#174](https://github.com/theaiteam-dev/conduit/issues/174)).
+> See [`docs/harness-containment.md`](docs/harness-containment.md) for the full profile.
 
 ### Overlapping harness calls (ADR-0012, ADR-0013)
 
@@ -1045,10 +1058,12 @@ split is harder and needs this in-transaction reservation.)*
   against `per_card.max_execution_attempts` (rev-1 H5); on exhaustion → scrap with
   `model-incompatible`, or, for a gate critic, a named `critic-*` reason (§6
   guard 2). Parse-miss rate is a first-class journal metric (§11).
-- **Per-model adapters.** Native function-calling vs prompted XML/JSON blocks, normalized
-  to the kernel tool protocol. A model with no function-calling falls back to the prompted
-  adapter or is rejected at the Bench (§14) before it's allowed on a flow.
-- **The Law (permissioning).** Before any tool runs the Kernel checks Hooks:
+- **Harness adapters.** The tool loop and its function-calling protocol belong to the agent
+  CLI. A harness adapter (`src/worker/harness-adapter*.ts`) drives one CLI, maps its tool
+  calls onto the gate's vocabulary, and reads its usage. A model is used through whichever
+  CLI supports it; `opencode` takes any `provider/model`.
+- **The Law (permissioning).** Before any tool runs, the per-call gate (on an adapter with
+  `canGatePerCall`) checks:
   - **Path ownership** — writes, deletes included, ⊆ the card's `owned_paths`, with
     **symlink + relative-path resolution** (resolve to canonical absolute, reject escapes)
     (rev-1 H6).
@@ -1063,12 +1078,14 @@ split is harder and needs this in-transaction reservation.)*
     (`docs/harness-containment.md`). The approved string is the string that runs, with
     nothing expanded.
   - **Network egress denied by default** for content-processing workers (injection
-    exfiltration defense). For `agentic` workers this is enforced in-process: the kernel
-    spawns the worker harness via `unshare --net` (a Linux network namespace with no
-    external interfaces), so the subprocess has no network access regardless of what the
-    substrate instructs it to attempt. Model calls are made by the kernel process through
-    its per-model adapter — the worker never touches the network directly. (Requires Linux;
-    the Docker base image from ADR-0003 provides a suitable environment.)
+    exfiltration defense). Required, and **not yet enforced** for harness stations: the
+    gate denies `WebFetch` and `WebSearch`, but an allowlisted Bash program and the CLI
+    process itself can reach the network, and the container's network policy is the only
+    boundary today (`docs/harness-containment.md`, "Network posture"). A plain
+    `unshare --net` cannot be used because the CLI calls its model provider itself; the
+    planned control is a per-invocation network namespace whose only route out is a proxy
+    that allows the adapter's provider hosts
+    ([#173](https://github.com/theaiteam-dev/conduit/issues/173)).
 - **Injection threat model (explicit, rev-1 H6).** Ingested substrate (scraped ideas,
   video transcripts, PRDs) is **adversarial input**. Delimiter framing can be defeated;
   the real controls are the Law above. Assume the worker will attempt whatever the
@@ -1390,7 +1407,7 @@ path.
 - **Skill Lab.** Run a single station/skill against mock data in isolation — to observe
   output changes, A/B a station's model, and measure a candidate model's **parse-miss
   rate** before it's allowed on a flow (§7). `transform`/`deterministic` stations are
-  Unix filters — fixture-test them directly (`echo input.json | station`); `agentic`
+  Unix filters — fixture-test them directly (`echo input.json | station`); `harness`
   stations need the full harness and are tested against recorded tool-loops.
 - **Hook Tests (mandatory).** Every enforcement Hook ships with unit tests. The Law must
   be *deterministic and tested*. *(A(i)-Team: an untested/disabled Law is how a flow
@@ -1424,8 +1441,8 @@ path.
 Ordered so the kernel that proves the flow-shop comes first and the highest-risk surfaces
 are de-risked early.
 
-The station taxonomy (§4) lets the **highest-risk surface (the agentic Tool-Bridge/Law)
-be deferred** — a `transform`+`deterministic` flow (Studio) ships without it.
+The station taxonomy (§4) let the **highest-risk surface (the tool-using stations and the
+Law) be deferred** — a `transform`+`deterministic` flow (Studio) shipped without it.
 
 1. **State DB + the state machine (§3).** The `(lane, status)` model, transition matrix
    loader + validator, and the deterministic tick skeleton (§10). Nothing else is correct
@@ -1446,15 +1463,16 @@ be deferred** — a `transform`+`deterministic` flow (Studio) ships without it.
 
    > **◆ MVP flow.** Steps 1–7 run any `transform`+`deterministic` flow end-to-end —
    > **Studio ships here**: CLI/manual trigger, Slack for status/HITL/delivery, none of
-   > the agentic surface built.
+   > the tool-using surface built.
 
 8. **The ingress trigger-listener (§4A).** A thin webhook/Slack-events receiver that
    shells out to `conduit run` — turns hands-off triggering on without making the kernel
    always-on. Small; deferred past the egress-first MVP.
-9. **The agentic Tool-Bridge + the Law (§7).** The tool loop, the Bash positive
-   allowlist, path-ownership enforcement, the injection threat model, bounded parse/exec
-   retry. The highest-risk surface — built only when a coding-style flow (A(i)-Team)
-   needs `agentic` stations. Deferred, not foundational.
+9. **Tool-using stations + the Law (§7).** Delivered as `kind: harness`: external agent
+   CLIs under the per-call gate (the Bash positive allowlist, path ownership, the web-tool
+   denial) and the containment profile. The in-kernel agentic Tool-Bridge first planned
+   for this step is retired (§4). Remaining Law work: network egress denial (#173) and
+   Landlock confinement of serial calls (#174).
 10. **The Analyst (kaizen pipe), skill-detection trigger only (§13).** Market-feedback
     deferred.
 
@@ -1478,8 +1496,8 @@ be deferred** — a `transform`+`deterministic` flow (Studio) ships without it.
 | Aspect | A(i)-Team | Studio (ad factory) | Autocut |
 |---|---|---|---|
 | Substrate → product | PRD → tested code | idea → assets + CSV | raw video → YouTube |
-| Station kinds (§4) | agentic + transform + deterministic | **transform + deterministic** (no agentic) | transform + deterministic (no agentic) |
-| Needs the §7 agentic surface? | yes | **no** | no |
+| Station kinds (§4) | harness + transform + deterministic | **transform + deterministic** (no harness) | transform + deterministic (no harness) |
+| Needs the §7 tool-using surface? | yes | **no** | no |
 | Flow | multi-piece WIP | batch fan-out/fan-in | single-piece + intra-station concurrency |
 | Check depth (Principle 3) | heavy (4 gates) — expensive outer loop | light — cheap market signal | medium |
 | `check.kind` | gate | rank → market | gate |

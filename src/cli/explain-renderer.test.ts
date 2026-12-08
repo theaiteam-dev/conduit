@@ -41,7 +41,7 @@ const TIKTOK = join(EXAMPLES_DIR, 'tiktok-shoppable-ideas', 'flow.yaml');
 const BRANCHING = join(EXAMPLES_DIR, 'branching', 'flow.yaml');
 
 /** The three worker-kind words an AC says appear on (only) worker-station nodes. */
-const KIND_WORDS = ['deterministic', 'transform', 'agentic'] as const;
+const KIND_WORDS = ['deterministic', 'transform', 'harness'] as const;
 
 /** Load a real example fixture, failing the test (with detail) if it doesn't load. */
 function loadOk(path: string): FlowConfig {
@@ -306,7 +306,7 @@ describe('renderFlow — plain ASCII output (AC9)', () => {
 // The exact glyphs remain unspecified, so marker/edge claims are tested
 // glyph-agnostically (single-field differentials). The legend is self-describing
 // per PRD §7, so these tests pin the natural domain terms it must use to define
-// each marker: the worker-kind words (deterministic/transform/agentic), the word
+// each marker: the worker-kind words (deterministic/transform/harness), the word
 // "effectful", and "back-edge" — the exact terms the WI/PRD use throughout.
 // ===========================================================================
 
@@ -422,10 +422,17 @@ describe('renderFlow — gate back-edges (WI-444 AC1, AC2, AC3)', () => {
 // ---------------------------------------------------------------------------
 
 describe('renderFlow — adaptive legend (WI-444 AC4, AC5, AC6)', () => {
-  it('omits a worker-kind glyph the flow never uses (no agentic in tiktok) (AC4)', () => {
+  it('omits a worker-kind glyph the flow never uses (no harness in tiktok) (AC4)', () => {
     // tiktok uses deterministic + transform only; nothing — node or legend —
-    // should reference 'agentic'.
-    expect(renderFlow(loadOk(TIKTOK))).not.toContain('agentic');
+    // should reference 'harness'.
+    expect(renderFlow(loadOk(TIKTOK))).not.toContain('harness');
+  });
+
+  it('defines the harness glyph when a harness station has a model', () => {
+    const flow = makeFlow({
+      stations: { build: makeStation({ kind: 'harness', model: 'opus' }) },
+    });
+    expect(renderFlow(flow)).toContain('[harness] =');
   });
 
   it('omits the deterministic legend entry when no deterministic station exists (AC4)', () => {

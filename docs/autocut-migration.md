@@ -10,7 +10,7 @@ actually needs from the kernel.
 
 **Autocut rebuilds on Conduit's existing primitives (steps 1–8).** Every stage decomposes
 into `deterministic` + `transform` + `gate` stations ([glossary — station taxonomy](./glossary.md#station-taxonomy)).
-No `agentic` (Tool-Bridge, [build-order step 9](./build-order.md)) stations are needed.
+No tool-using (`harness`, [build-order step 9c](./build-order.md)) stations are needed.
 
 Autocut's design doc describes 8 Claude Code agents plus an Executive Producer
 orchestrator — but the actual dataflow is typed artifacts at every hand-off
@@ -154,8 +154,8 @@ Beyond parity, the rebuild upgrades several things autocut handles by convention
 ## Strategic note
 
 Autocut joins Studio and Nitpick as the third transform-only flow — **three of
-Conduit's four originating flows ship before the agentic Tool-Bridge
-([step 9](./build-order.md)) exists**. This is the station-taxonomy bet
+Conduit's four originating flows ship without a tool-using station
+([step 9](./build-order.md))**. This is the station-taxonomy bet
 ([SPEC §4](../SPEC.md#4-the-routing--flowyaml-the-engineconfig-seam)) paying out:
 the highest-risk surface stays deferred while real production lines run, and the
 dogfood pressure on the kernel comes from `transform`+`deterministic` flows where the

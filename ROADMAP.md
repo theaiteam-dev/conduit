@@ -106,7 +106,7 @@ Post-launch work should be driven by real usage. Likely areas:
 - better journal queries and export tools
 - parallel execution hardening and operator ergonomics
 - self-hosted and private deployment patterns
-- agentic Tool-Bridge with stronger sandboxing and path ownership
+- harness containment: network egress denial (#173) and Landlock confinement of every harness call (#174)
 - kaizen loops that mine repeated rework and propose improvements
 
 ## Non-Goals

@@ -111,14 +111,12 @@ describe('Status FSM (SPEC §3)', () => {
  */
 function dispatchClass(
   kind: StationConfig['kind'],
-): 'no-llm' | 'single-call' | 'tool-loop' | 'agent-cli' | 'child-flow' {
+): 'no-llm' | 'single-call' | 'agent-cli' | 'child-flow' {
   switch (kind) {
     case 'deterministic':
       return 'no-llm';
     case 'transform':
       return 'single-call';
-    case 'agentic':
-      return 'tool-loop';
     case 'harness':
       return 'agent-cli';
     case 'subflow':
@@ -129,10 +127,9 @@ function dispatchClass(
 }
 
 describe('StationConfig (SPEC §4)', () => {
-  it('classifies all five execution kinds', () => {
+  it('classifies all four execution kinds', () => {
     expect(dispatchClass('deterministic')).toBe('no-llm');
     expect(dispatchClass('transform')).toBe('single-call');
-    expect(dispatchClass('agentic')).toBe('tool-loop');
     expect(dispatchClass('harness')).toBe('agent-cli');
     expect(dispatchClass('subflow')).toBe('child-flow');
   });
@@ -147,9 +144,9 @@ describe('StationConfig (SPEC §4)', () => {
       outputs: ['verdict'],
     };
 
-    // Agentic, effectful worker WITH the optional check + fan_in/fan_out present.
+    // Harness, effectful worker WITH the optional check + fan_in/fan_out present.
     const worker: StationConfig = {
-      kind: 'agentic',
+      kind: 'harness',
       effectful: true,
       wip: 4,
       inputs: ['task'],
@@ -423,7 +420,7 @@ describe('FlowConfig (flow.yaml schema)', () => {
       stations: {
         brief: { kind: 'transform', effectful: false, wip: 1, inputs: ['intake'], outputs: ['draft'] },
         build: {
-          kind: 'agentic',
+          kind: 'harness',
           effectful: true,
           wip: 4,
           inputs: ['draft'],
@@ -436,7 +433,7 @@ describe('FlowConfig (flow.yaml schema)', () => {
     expect(flow.version).toBe(1);
     // Each station id resolves to a StationConfig the dispatcher can classify.
     expect(dispatchClass(flow.stations.brief.kind)).toBe('single-call');
-    expect(dispatchClass(flow.stations.build.kind)).toBe('tool-loop');
+    expect(dispatchClass(flow.stations.build.kind)).toBe('agent-cli');
     expect(flow.stations.build.check).toBe('qc');
   });
 });

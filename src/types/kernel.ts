@@ -87,12 +87,15 @@ export interface Card {
  *
  * - deterministic: no LLM; a pure command or function
  * - transform:     one LLM call, typed data in/out, no tools, no loop
- * - agentic:       LLM with Read/Write/Bash in a multi-turn loop
- * - harness:       external agent-CLI (e.g. `claude -p`, `codex exec`) wrapped
- *                   with the transform contract but weaker containment (no
- *                   per-tool-call gating — see the adapter seam, later WIs)
+ * - harness:       external agent CLI (Claude Code, Codex, opencode, ...)
+ *                   wrapped with the transform contract; the kernel's tool-using
+ *                   tier (per-call tool gate on adapters with `canGatePerCall`)
+ * - subflow:       a nested flow run as one station
+ *
+ * `agentic` (an in-kernel tool loop, build-order step 9b) is retired: the
+ * loader rejects it with RETIRED_WORKER_KIND and points at `harness`.
  */
-export type StationKind = 'deterministic' | 'transform' | 'agentic' | 'harness' | 'subflow';
+export type StationKind = 'deterministic' | 'transform' | 'harness' | 'subflow';
 
 /**
  * Full configuration for one station, as loaded from flow.yaml.
@@ -207,14 +210,15 @@ export interface StationConfig {
    * deadlock where a stuck worker is an *active* worker the liveness watchdog
    * never trips on. Absent → the per-kind default (see below), backwards-compatible.
    *
-   * Honoured for both runnable worker kinds, each with the right mechanism:
+   * Honoured for every runnable worker kind, each with the right mechanism:
    *   - deterministic — Bun.spawn kills the subprocess (SIGKILL) at the deadline;
    *     absent here means genuinely unbounded (no SIGKILL).
    *   - transform — each gateway call is bounded by an AbortSignal.timeout, so a
    *     hung HTTP request is aborted (not a subprocess; no spawn on this path).
    *     Absent here falls back to the adapter's explicit engine-default timeout,
    *     because Bun's fetch has a hidden ~300s default anyway (the original transform-timeout work).
-   * (agentic is not yet runnable; it will carry its own loop budget — SPEC §8.)
+   *   - harness — the adapter kills the invocation's process tree at the
+   *     deadline; absent falls back to DEFAULT_HARNESS_TIMEOUT_MS.
    */
   timeout_seconds?: number;
   /**
