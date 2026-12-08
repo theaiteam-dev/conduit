@@ -61,7 +61,10 @@ Every station is classified on two orthogonal axes. (SPEC §4, ADR-0005)
   safety surface.
 - **harness** — an LLM with Read/Write/Bash in a multi-turn loop, run by an external
   agent CLI (Claude Code, Codex, opencode). The only kind the Law applies to; adapters
-  with `canGatePerCall` run every tool call past the kernel's gate.
+  with `canGatePerCall` run every tool call past the kernel's gate before it executes.
+  On `agent-sdk`, another `PreToolUse` hook can rewrite an approved input; the adapter
+  detects that only after the call runs and holds the card (`input_rewritten`). See
+  [Supervised adapters](./harness-containment.md#supervised-adapters).
 - **subflow** — a nested flow run as one station.
 
 `agentic` (an in-kernel tool loop, build step 9b) is retired; the loader rejects it.

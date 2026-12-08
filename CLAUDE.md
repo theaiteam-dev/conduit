@@ -88,7 +88,7 @@ Because Conduit runs its own runtime with no provider safety net, the Law is the
 - Bash positive allowlist: only listed executables. Deterministic stations allow no shell metacharacters; the harness per-call gate reads the command with a fail-closed shell lexer that also accepts literal quoting and `|` between allowlisted programs, and refuses separators, redirects and expansions
 - Network egress denied by default for content workers
 
-The Law applies to `harness` stations only (enforced pre-execution by the per-call gate on `canGatePerCall` adapters; egress denial, #173, and serial-call write confinement, #174, are not yet enforced). It is load-bearing; hooks must have unit tests. A disabled hook is how a flow learns to `rm -rf` the wrong directory.
+The Law applies to `harness` stations only (enforced pre-execution by the per-call gate on `canGatePerCall` adapters, except that on `agent-sdk` another `PreToolUse` hook's `updatedInput` can replace an approved input, which the adapter detects only after the call runs and holds as `input_rewritten`; egress denial, #173, and serial-call write confinement, #174, are not yet enforced). It is load-bearing; hooks must have unit tests. A disabled hook is how a flow learns to `rm -rf` the wrong directory.
 
 ### Checkpoint soundness (SPEC §5)
 

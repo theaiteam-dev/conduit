@@ -1469,7 +1469,7 @@ Law) be deferred** — a `transform`+`deterministic` flow (Studio) shipped witho
 | Aspect | A(i)-Team | Studio (ad factory) | Autocut |
 |---|---|---|---|
 | Substrate → product | PRD → tested code | idea → assets + CSV | raw video → YouTube |
-| Station kinds (§4) | harness + transform + deterministic | **transform + deterministic** (no agentic) | transform + deterministic (no agentic) |
+| Station kinds (§4) | harness + transform + deterministic | **transform + deterministic** (no harness) | transform + deterministic (no harness) |
 | Needs the §7 tool-using surface? | yes | **no** | no |
 | Flow | multi-piece WIP | batch fan-out/fan-in | single-piece + intra-station concurrency |
 | Check depth (Principle 3) | heavy (4 gates) — expensive outer loop | light — cheap market signal | medium |
