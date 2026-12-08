@@ -10,8 +10,13 @@ missionId: ~
 > pre-execution gating that the harness tier (`kind: harness`, build-order 9c) could not
 > provide. Issue #21 gave the harness tier that gate: `agent-sdk`, `codex-app-server` and
 > `opencode` ask the kernel before every tool call, and the gate enforces the tool
-> allowlist, the Bash positive allowlist, write ownership and the web-tool denial. The
-> agent CLIs also own context management, compaction, subagents and edit recovery, tuned
+> allowlist, the Bash positive allowlist, write ownership on the file-write tools (`Write`,
+> `Edit`, `NotebookEdit`) and the web-tool denial. A Bash call is checked against the
+> executable allowlist, not its path arguments, so a Bash write outside `owned_paths` is
+> caught afterwards by the MARK_DONE integrity check. On `agent-sdk`, another `PreToolUse`
+> hook can replace an approved input with `updatedInput`; the adapter detects that only
+> after the call runs and holds the card with `input_rewritten`. See
+> `docs/harness-containment.md` for both limits. The agent CLIs also own context management, compaction, subagents and edit recovery, tuned
 > against their own models, which an in-kernel loop would have to rebuild and keep up with.
 > The loader now rejects `kind: agentic` with `RETIRED_WORKER_KIND`. Two Law controls this
 > PRD planned are tracked as harness work instead: network egress denial (#173; a plain

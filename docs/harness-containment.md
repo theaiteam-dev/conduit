@@ -21,8 +21,10 @@ The claim depends on the adapter:
   past the kernel's gate before it runs, inside the containment profile below. Use these
   when a flow needs the Law's per-call controls.
 - **Unsupervised adapters** (`claude-headless`, `codex-exec`) get the containment profile
-  only: Conduit cannot see or gate individual tool calls inside the CLI, and an
-  out-of-bounds write is caught after the fact by the integrity check.
+  only: Conduit cannot see or gate individual tool calls inside the CLI. A write inside the
+  project root but outside the card's owned paths is caught after the fact by the integrity
+  check; a write outside the project root is not, because the check scans only the project
+  tree.
 
 Two Law controls are not yet enforced for any harness station: network egress denial
 ([#173](https://github.com/theaiteam-dev/conduit/issues/173), see
@@ -371,8 +373,11 @@ Because the kernel can't gate what happens inside the harness's own loop, contai
 **documented profile at the process boundary** instead of per-call enforcement. These
 hold it together:
 
-- **Mandatory owned-paths integrity gate.** Every write the harness makes is checked against
-  the card's `owned_paths` in the MARK_DONE transaction. Unlike the supervised adapters'
+- **Mandatory owned-paths integrity gate.** Every persistent change the harness makes inside
+  the project root is checked against the card's `owned_paths` in the MARK_DONE transaction.
+  The before and after snapshots cover only the project root, so a write outside it (to a
+  sibling directory, say) is not detected; on a serial call nothing else stops it until #174
+  extends write confinement to serial calls. Unlike the supervised adapters'
   pre-execution write gating, this is a **post-hoc, boundary check**: the harness can attempt any write
   during its run, but a write outside `owned_paths` hard-pauses the card to `hold` rather
   than advancing it. For harness stations this check is **mandatory, not opt-in** — it

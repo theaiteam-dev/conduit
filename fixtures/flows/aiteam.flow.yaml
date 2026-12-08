@@ -41,7 +41,7 @@ stations:
   - id: plan
     worker:
       kind: harness
-      adapter: claude-headless
+      harness: claude-headless
       role: Face planner
       model: opus
       prompt_file: prompts/aiteam.md
@@ -94,7 +94,7 @@ stations:
   - id: testing
     worker:
       kind: harness
-      adapter: claude-headless
+      harness: claude-headless
       role: Murdock
       model: sonnet
       prompt_file: prompts/aiteam.md
@@ -110,7 +110,7 @@ stations:
   - id: coding
     worker:
       kind: harness
-      adapter: claude-headless
+      harness: claude-headless
       role: B.A.
       model: sonnet
       prompt_file: prompts/aiteam.md
@@ -135,7 +135,7 @@ stations:
   - id: reviewing
     worker:
       kind: harness
-      adapter: claude-headless
+      harness: claude-headless
       role: Lynch
       model: sonnet
       prompt_file: prompts/aiteam.md
@@ -160,7 +160,7 @@ stations:
   - id: manual_testing
     worker:
       kind: harness
-      adapter: claude-headless
+      harness: claude-headless
       role: Amy
       model: sonnet
       prompt_file: prompts/aiteam.md
@@ -199,7 +199,7 @@ stations:
   - id: final
     worker:
       kind: harness
-      adapter: claude-headless
+      harness: claude-headless
       role: Stockwell final reviewer
       model: opus
       prompt_file: prompts/aiteam.md
@@ -234,7 +234,7 @@ stations:
   - id: docs
     worker:
       kind: harness
-      adapter: claude-headless
+      harness: claude-headless
       role: Tawnia docs and commit
       model: sonnet
       prompt_file: prompts/aiteam.md
