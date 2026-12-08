@@ -891,7 +891,9 @@ risk and gets the most poka-yoke.
 > in two ways. On an adapter with `canGatePerCall` (`agent-sdk`, `codex-app-server`,
 > `opencode`) the kernel's per-call gate decides every tool call before it runs: the tool
 > allowlist, the Bash positive allowlist, write ownership on the file-write tools, and the
-> web-tool denial. Around every call sits a **containment profile** at the process
+> web-tool denial. One exception on `agent-sdk`: another `PreToolUse` hook's `updatedInput`
+> can replace an input the gate approved; the adapter detects that only after the call runs
+> and holds the card with `input_rewritten`. Around every call sits a **containment profile** at the process
 > boundary: mandatory owned-paths integrity at MARK_DONE, secrets-by-allowlist,
 > process-tree termination through a per-invocation cgroup where the host allows it and the
 > process-group kill otherwise, Landlock write confinement of overlapped calls (ADR-0013),
