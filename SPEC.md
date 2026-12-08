@@ -303,13 +303,14 @@ checkpoint semantics.
 |---|---|---|---|
 | `deterministic` | no LLM — a command or function | `Bun.spawn` a CLI / call code; capture stdout+exit | ~$0 |
 | `transform` | typed data in → LLM reasoning → typed data out; **no tools, no loop** | one model call + coercive-parse (§7); a Unix filter | input-dominated, cheap |
-| `harness` | LLM with Read/Write/Bash in a **multi-turn loop**, run by an external agent CLI (Claude Code, Codex, opencode) | the adapter drives the CLI; the kernel's per-call gate + containment profile (§7) | multi-turn, expensive |
+| `harness` | LLM with Read/Write/Bash in a **multi-turn loop**, run by an external agent CLI (Claude Code, Codex, opencode) | the adapter drives the CLI; containment profile (§7), plus the kernel's per-call gate on `canGatePerCall` adapters (`agent-sdk`, `codex-app-server`, `opencode`) | multi-turn, expensive |
 | `subflow` | a nested `flow.yaml` run as one station | a child run under the parent's budgets | the child's stations |
 
 > **`agentic` is retired.** It named an in-kernel tool loop (build-order step 9b) that was
 > never built. The agent CLIs already own context management, compaction, subagents and
-> edit recovery, tuned against their own models, and the harness tier's per-call gate gives
-> the kernel a pre-execution decision on every tool call without owning the loop. The
+> edit recovery, tuned against their own models, and on `canGatePerCall` adapters the harness
+> tier's per-call gate gives the kernel a pre-execution decision on every tool call without
+> owning the loop. The
 > loader rejects `kind: agentic` with `RETIRED_WORKER_KIND`. The retired design is in
 > `docs/archive/agentic-tool-bridge-prd.md`.
 
