@@ -97,7 +97,7 @@ Each checkpoint carries a **binding stamp**: `hash(model_id, prompt_template_ver
 ## Runtime and packaging decisions
 
 - **Bun** (ADR-0002): the kernel runtime. One binary provides `Bun.spawn` (vfork, cheap), native `process.send` IPC (no broker), in-process `bun:sqlite` (no driver), and zero-compile TypeScript. The kernel and userland are one language, hot-loadable.
-- **Docker-first** (ADR-0003): distribute as Docker images with Bun baked in. `conduit.sqlite` + project root must live on a mounted volume — never the ephemeral container FS. Secrets via env/-e, never baked into an image layer. Agentic flows get container-level blast-radius containment.
+- **Docker-first** (ADR-0003): distribute as Docker images with Bun baked in. `conduit.sqlite` + project root must live on a mounted volume — never the ephemeral container FS. Secrets via env/-e, never baked into an image layer. Harness stations get container-level blast-radius containment.
 
 ## Build order
 

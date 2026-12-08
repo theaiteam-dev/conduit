@@ -102,8 +102,9 @@ What it does not cover:
 - A Bash write that bypasses the path check. Redirects are refused, but a write by an
   allowlisted program to a path in its arguments is not. The MARK_DONE owned-paths
   integrity check stays mandatory as the backstop on both paths and holds the card after
-  the call. It sees files created, changed and deleted, so an `rm` outside the owned paths
-  holds the card too. An overlapped call (`overlap: true`) also runs under Landlock write
+  the call for a change it sees inside the project root. It sees files created, changed and
+  deleted there, so an `rm` outside the owned paths but inside the project root holds the
+  card too; a write or `rm` outside the project root is not seen. An overlapped call (`overlap: true`) also runs under Landlock write
   confinement, which refuses such a write at the syscall when it targets anything outside
   the call's writable set, including the owned paths of a card whose call overlapped this
   one. Metadata changes and writes an unconfined process makes on the call's behalf are not
@@ -379,8 +380,8 @@ hold it together:
   sibling directory, say) is not detected; on a serial call nothing else stops it until #174
   extends write confinement to serial calls. Unlike the supervised adapters'
   pre-execution write gating, this is a **post-hoc, boundary check**: the harness can attempt any write
-  during its run, but a write outside `owned_paths` hard-pauses the card to `hold` rather
-  than advancing it. For harness stations this check is **mandatory, not opt-in** — it
+  during its run, but a change inside the project root and outside `owned_paths` (after
+  the overlap attribution below) hard-pauses the card to `hold` rather than advancing it. For harness stations this check is **mandatory, not opt-in** — it
   cannot be disabled via `defaults.enforce_owned_paths: false` the way it can for other
   station kinds. Under `overlap: true` (ADR-0012) a touched path inside the owned paths of a
   card whose call overlapped this one is attributed to that card instead of failing the
@@ -460,8 +461,9 @@ hold it together:
 
 What this profile does **not** claim: that the kernel prevents a compromised or
 prompt-injected harness from doing something unwanted *during* its run. It claims the
-blast radius is bounded — by owned-paths (writes that escape are caught before they
-advance the card), by the env allowlist and the non-dumpable kernel (there's little worth
+blast radius is bounded — by owned-paths (a change inside the project root that escapes
+the owned paths is caught before it advances the card; a write outside the project root
+is not, until #174), by the env allowlist and the non-dumpable kernel (there's little worth
 exfiltrating, unless a deterministic station holds a secret while a harness runs), by the
 container (the operator's network/process boundary), and by the adversarial gate
 (corrupted output gets caught before it ships) — and that every attempt is legible in the
