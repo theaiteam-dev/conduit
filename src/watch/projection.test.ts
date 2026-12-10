@@ -67,6 +67,15 @@ describe('deriveView, live', () => {
     expect(deriveView(fold, { ...live, snapshot }).rows.find((r) => r.id === 'WI-204')!.state).toBe('parked');
   });
 
+  test('a ready card whose release_at is now reads ready, as planTick dispatches it this tick', () => {
+    // planTick gates a card only while release_at > now (controller/tick.ts).
+    const snapshot = {
+      ...scenarioSnapshot,
+      cards: [{ ...scenarioSnapshot.cards[2]!, status: 'ready', releaseAt: SCENARIO_NOW }],
+    };
+    expect(deriveView(fold, { ...live, snapshot, nowSec: SCENARIO_NOW }).rows.find((r) => r.id === 'WI-204')!.state).toBe('ready');
+  });
+
   test('a stopped run reports elapsed as a lower bound and logs the gap', () => {
     const snapshot = { ...scenarioSnapshot, run: { ...scenarioSnapshot.run!, status: 'halted' } };
     const v = deriveView(fold, { ...live, snapshot });
