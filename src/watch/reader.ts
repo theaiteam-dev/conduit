@@ -69,10 +69,15 @@ export function openReadOnly(path: string, label: string, busyTimeoutMs = DEFAUL
     throw new Error(`${label} not found: ${path}`);
   }
   const db = new Database(path, { readonly: true });
-  db.exec('PRAGMA query_only = 1');
-  // The kernel holds the write lock in short transactions; wait for it rather
-  // than fail the read.
-  db.exec(`PRAGMA busy_timeout = ${Math.trunc(busyTimeoutMs)}`);
+  try {
+    db.exec('PRAGMA query_only = 1');
+    // The kernel holds the write lock in short transactions; wait for it rather
+    // than fail the read.
+    db.exec(`PRAGMA busy_timeout = ${Math.trunc(busyTimeoutMs)}`);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
   return db;
 }
 
