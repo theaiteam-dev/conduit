@@ -56,6 +56,7 @@ import {
   buildHarnessDefinitionRegistry,
   bindHarnessDefinitions,
   bindHarnessDefinitionsForIntrospection,
+  shippedHarnessAdapterNames,
 } from '../worker/harness-adapter';
 import type {
   HarnessRegistry,
@@ -283,6 +284,8 @@ export interface CliDeps {
    * execution path (a later item) reads it from the run context.
    */
   harnessRegistry?: HarnessRegistry;
+  /** Additional shipped adapter capabilities for cmdExplain only. */
+  explainHarnessRegistry?: HarnessRegistry;
   /**
    * Optional per-run binding seam (WI-588): given the run's resolved
    * projectRoot, returns a HarnessRegistry whose adapters are confined to
@@ -2179,8 +2182,12 @@ async function cmdExplain(argv: string[], deps: CliDeps): Promise<number> {
     return 1;
   }
 
-  // Fail-closed: validate flow before rendering (FR-1 parity with cmdRun).
-  const result = loadFlow(resolve(flowPath), { harnessRegistry: deps.harnessRegistry });
+  // Validate before rendering. The explain registry also describes shipped
+  // adapters whose environment config is absent.
+  const result = loadFlow(resolve(flowPath), {
+    harnessRegistry: deps.harnessRegistry,
+    explainHarnessRegistry: deps.explainHarnessRegistry,
+  });
   if (!result.ok) {
     for (const err of result.errors) {
       deps.io.err(`validation error [${err.code}]: ${err.message}`);
@@ -2198,7 +2205,8 @@ async function cmdExplain(argv: string[], deps: CliDeps): Promise<number> {
   // Emit the rendered diagram line-by-line via io.out. Thread the harness
   // registry so the usage-blind indicator (NFR-Op-2) can resolve each harness
   // station's adapter capability — the frozen FlowConfig alone cannot carry it.
-  for (const line of renderFlow(result.flow, { rich, color, harnessRegistry: deps.harnessRegistry }).split('\n')) {
+  const harnessRegistry = deps.explainHarnessRegistry ?? deps.harnessRegistry;
+  for (const line of renderFlow(result.flow, { rich, color, harnessRegistry }).split('\n')) {
     deps.io.out(line);
   }
   return 0;
@@ -3487,6 +3495,26 @@ function buildProductionSocketSeam(): SocketSeam {
   };
 }
 
+/** Give explain the real capabilities of shipped adapters, including unregistered ones. */
+function buildExplainHarnessRegistry(configured: HarnessRegistry): HarnessRegistry {
+  const registered = new Set(configured.list());
+  const shipped = bindHarnessDefinitionsForIntrospection(
+    buildHarnessDefinitionRegistry(
+      shippedHarnessAdapterNames()
+        .filter((name) => !registered.has(name))
+        .map((name) => ({ name, envAllowlist: [] })),
+    ),
+  );
+  return {
+    resolve(name) {
+      return registered.has(name) ? configured.resolve(name) : shipped.resolve(name);
+    },
+    list() {
+      return [...configured.list(), ...shipped.list()];
+    },
+  };
+}
+
 /** Build minimal production deps for commands that must not open the state DB. */
 export function buildReadOnlyProductionDeps(): CliDeps {
   const io: CliIO = {
@@ -3509,16 +3537,13 @@ export function buildReadOnlyProductionDeps(): CliDeps {
   // driven, load-time-only harness registry from the same config source (the
   // CONDUIT_HARNESS_* env), or a malformed/unshipped harness adapter silently
   // passes explain's validation (loadFlow treats an undefined registry as
-  // "skip harness checks entirely", not fail-closed). Constructs its own
-  // instance the same way buildProductionDeps does; still never opens the
-  // state DB.
+  // "skip harness checks entirely", not fail-closed). The separate explain
+  // registry describes shipped adapters without registering them for other commands.
   const parsedHarnessConfig = parseHarnessConfig(process.env);
   if (!parsedHarnessConfig.ok) {
     throw new Error(parsedHarnessConfig.error);
   }
-  const harnessRegistry = bindHarnessDefinitionsForIntrospection(
-    buildHarnessDefinitionRegistry(parsedHarnessConfig.defs),
-  );
+  const harnessRegistry = bindHarnessDefinitionsForIntrospection(buildHarnessDefinitionRegistry(parsedHarnessConfig.defs));
 
   return {
     io,
@@ -3534,6 +3559,7 @@ export function buildReadOnlyProductionDeps(): CliDeps {
     },
     prereqs: [],
     harnessRegistry,
+    explainHarnessRegistry: buildExplainHarnessRegistry(harnessRegistry),
   };
 }
 

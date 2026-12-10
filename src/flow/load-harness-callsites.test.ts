@@ -45,6 +45,7 @@ import {
   createHarnessRegistry,
   buildHarnessDefinitionRegistry,
   makeFakeHarnessAdapter,
+  resolveHarnessAgent,
   type HarnessRegistry,
   type HarnessInvocation,
 } from '../worker/harness-adapter';
@@ -713,5 +714,92 @@ describe('the real explain deps builder (buildReadOnlyProductionDeps) is registr
     expect(code).toBe(1);
     expect(io.errors.some((l) => l.includes('UNKNOWN_HARNESS_ADAPTER'))).toBe(true);
     expect(io.errors.some((l) => l.includes('ghost-headless'))).toBe(true);
+  });
+});
+
+describe('explain renders a flow whose shipped harness adapter the env does not register', () => {
+  function namedAgentsFlow(name: string): string {
+    const maker = harnessYaml('harness: claude-headless\n      agent: kit:writer');
+    return writeFlow(name, `${maker}
+    check:
+      kind: gate
+      critic:
+        role: critic
+        harness: claude-headless
+        agent: kit:reviewer
+        model: sonnet
+        tools: [Read, Write]
+        prompt_file: prompts/coder.md
+        prompt_version: "1"
+      on_reject: coder
+      rework_cap: 1
+`);
+  }
+
+  it('passes a claude-headless flow with no CONDUIT_HARNESS_* set', async () => {
+    const io = makeIO();
+    const code = await withHarnessEnvAsync({}, async () =>
+      main(['explain', claudeFlow, '--color', 'never'], { ...buildReadOnlyProductionDeps(), io }),
+    );
+
+    expect(io.errors).toEqual([]);
+    expect(code).toBe(0);
+    expect(io.lines.some((l) => l.includes('coder'))).toBe(true);
+  });
+
+  it('renders maker and critic agent names while deferring their definition lookups', async () => {
+    const flow = namedAgentsFlow('claudeagent');
+    const io = makeIO();
+    const code = await withHarnessEnvAsync({}, async () => {
+      const deps = buildReadOnlyProductionDeps();
+      const adapter = deps.explainHarnessRegistry?.resolve('claude-headless');
+      if (!adapter?.ok) throw new Error('explain should know the shipped adapter');
+      expect(resolveHarnessAgent(adapter.adapter, 'kit:writer').ok).toBe(false);
+      return main(['explain', flow, '--color', 'never'], { ...deps, io });
+    });
+
+    expect(io.errors).toEqual([]);
+    expect(code).toBe(0);
+    expect(io.lines.join('\n')).toContain('agent=kit:writer');
+    expect(io.lines.join('\n')).toContain('critic agent=kit:reviewer');
+  });
+
+  it('does not expose unregistered adapters to doctor through the explain deps', async () => {
+    const io = makeIO();
+    const code = await withHarnessEnvAsync({}, async () =>
+      main(['doctor', claudeFlow], { ...buildReadOnlyProductionDeps(), io }),
+    );
+
+    expect(code).toBe(1);
+    expect(io.errors.join('\n')).toContain('UNKNOWN_HARNESS_ADAPTER');
+  });
+
+  it('checks both agent definitions when claude-headless is registered', async () => {
+    const flow = namedAgentsFlow('registered-claudeagent');
+    const io = makeIO();
+    const code = await withHarnessEnvAsync({
+      CONDUIT_HARNESS_ADAPTERS: 'claude-headless',
+      CONDUIT_HARNESS_CLAUDE_HEADLESS_ENV: 'HOME,PATH',
+    }, async () => main(['explain', flow, '--color', 'never'], { ...buildReadOnlyProductionDeps(), io }));
+
+    expect(code).toBe(1);
+    const unresolved = io.errors.filter((line) => line.includes('UNRESOLVED_HARNESS_AGENT'));
+    expect(unresolved).toEqual([
+      expect.stringContaining("agent 'kit:writer'"),
+      expect.stringContaining("gate critic: agent 'kit:reviewer'"),
+    ]);
+  });
+
+  it('still judges the unregistered adapter by its real capabilities', async () => {
+    // codex-exec cannot run a named agent; that is a property of the adapter,
+    // not of the environment, so explain still rejects it.
+    const flow = writeFlow('codexagent', harnessYaml('harness: codex-exec\n      agent: kit:writer'));
+    const io = makeIO();
+    const code = await withHarnessEnvAsync({}, async () =>
+      main(['explain', flow, '--color', 'never'], { ...buildReadOnlyProductionDeps(), io }),
+    );
+
+    expect(code).toBe(1);
+    expect(io.errors.some((l) => l.includes('UNRESOLVED_HARNESS_AGENT'))).toBe(true);
   });
 });

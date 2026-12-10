@@ -58,6 +58,7 @@ import {
   adapterCanExpressTools,
   resolveHarnessAgent,
   DEFAULT_HARNESS_TIMEOUT_MS,
+  type HarnessAdapter,
   type HarnessRegistry,
 } from '../worker/harness-adapter';
 
@@ -75,6 +76,13 @@ export interface FlowValidationError {
 export type LoadFlowResult =
   | { ok: true; flow: FlowConfig; warnings?: ExecutionSurfaceWarning[] }
   | { ok: false; errors: FlowValidationError[] };
+
+interface LoadFlowOptions {
+  harnessRegistry?: HarnessRegistry;
+  /** Explain only: check shipped adapter capabilities and defer unregistered agents' file lookups. */
+  explainHarnessRegistry?: HarnessRegistry;
+  _subflowChain?: string[];
+}
 
 /** Default skills directory, next to the flow.yaml — matches src/skills/resolve.ts. */
 const DEFAULT_SKILLS_DIR = 'skills';
@@ -619,9 +627,10 @@ function collectErrors(
   yaml: RawYaml,
   flowDir: string,
   skillCache: SkillResolutionCache = new Map(),
-  harnessRegistry?: HarnessRegistry,
+  options?: LoadFlowOptions,
 ): FlowValidationError[] {
   const errors: FlowValidationError[] = [];
+  const harnessRegistry = options?.explainHarnessRegistry ?? options?.harnessRegistry;
   const stations = yaml.stations ?? [];
   const stationIds = new Set(stations.map((s) => s.id));
   const terminalLanes = new Set(yaml.terminal_lanes ?? []);
@@ -1694,6 +1703,13 @@ function collectErrors(
   // definition file, which the executor hashes into the binding stamp; the
   // executor repeats that resolution at dispatch, since plugin dirs are engine
   // config and their files can change after load.
+  // Explain can check whether an unregistered adapter supports named agents,
+  // but its plugin directories are only available after registration.
+  const shouldResolveAgent = (adapter: HarnessAdapter): boolean =>
+    options?.explainHarnessRegistry === undefined ||
+    adapter.resolveAgentDefinition === undefined ||
+    options.harnessRegistry?.resolve(adapter.name).ok === true;
+
   for (const station of stations) {
     const agent = station.worker?.agent;
     if (agent !== undefined) {
@@ -1712,7 +1728,7 @@ function collectErrors(
         });
       } else if (harnessRegistry !== undefined && station.worker?.harness !== undefined) {
         const resolved = harnessRegistry.resolve(station.worker.harness);
-        if (resolved.ok) {
+        if (resolved.ok && shouldResolveAgent(resolved.adapter)) {
           const definition = resolveHarnessAgent(resolved.adapter, agent);
           if (!definition.ok) {
             errors.push({ code: 'UNRESOLVED_HARNESS_AGENT', message: `Station '${station.id}': ${definition.error}` });
@@ -1738,7 +1754,7 @@ function collectErrors(
       });
     } else if (harnessRegistry !== undefined) {
       const resolved = harnessRegistry.resolve(critic.harness);
-      if (resolved.ok) {
+      if (resolved.ok && shouldResolveAgent(resolved.adapter)) {
         const definition = resolveHarnessAgent(resolved.adapter, criticAgent);
         if (!definition.ok) {
           errors.push({
@@ -2386,7 +2402,7 @@ function validateSubflowReferences(
   yaml: RawYaml,
   absolutePath: string,
   flowDir: string,
-  options?: { harnessRegistry?: HarnessRegistry; _subflowChain?: string[] },
+  options?: LoadFlowOptions,
 ): FlowValidationError[] {
   const errors: FlowValidationError[] = [];
   const chain = options?._subflowChain ?? [];
@@ -2460,7 +2476,7 @@ function validateSubflowReferences(
 
 export function loadFlow(
   absolutePath: string,
-  options?: { harnessRegistry?: HarnessRegistry; _subflowChain?: string[] },
+  options?: LoadFlowOptions,
 ): LoadFlowResult {
   const flowDir = dirname(absolutePath);
 
@@ -2503,7 +2519,7 @@ export function loadFlow(
   const skillCache: SkillResolutionCache = new Map();
 
   // ── Validate ──────────────────────────────────────────────────────────────
-  const errors = collectErrors(yaml, flowDir, skillCache, options?.harnessRegistry);
+  const errors = collectErrors(yaml, flowDir, skillCache, options);
 
   // ── Subflow references (the original multi-flow engine work): resolve transitively, fail-closed ─────
   // Runs after collectErrors (which owns per-field shape checks) but folds its
