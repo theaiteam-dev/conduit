@@ -37,7 +37,7 @@ orthogonal to `lane`. Universal across all flows:
 **station** — a work-cell: a lane with a worker (and optionally a check) attached. Defined
 as one entry in `flow.yaml`'s `stations:` list. (SPEC §4)
 
-**worker** — the labor at a station: an LLM call, an agentic LLM loop, or a deterministic
+**worker** — the labor at a station: an LLM call, an agent CLI's tool loop, or a deterministic
 command. Workers produce and judge; they never decide routing — that's the kernel's job.
 
 **wave** — operationally, all cards sharing a `parent_id`. The unit of subtree budgeting:
@@ -57,10 +57,17 @@ Every station is classified on two orthogonal axes. (SPEC §4, ADR-0005)
 - **deterministic** — no LLM; a command or function (`ffmpeg`, `git`). Allowlist-checked
   before spawn.
 - **transform** — exactly one LLM call, typed data in / typed data out, **no tools, no
-  loop**. Most critics and briefers. A transform-only flow ships without any agentic
+  loop**. Most critics and briefers. A transform-only flow ships without any tool-using
   safety surface.
-- **agentic** — an LLM with Read/Write/Bash in a multi-turn loop (the Tool-Bridge,
-  build step 9). The only kind the Law applies to.
+- **harness** — an LLM with Read/Write/Bash in a multi-turn loop, run by an external
+  agent CLI (Claude Code, Codex, opencode). The only kind the Law applies to; adapters
+  with `canGatePerCall` run every tool call past the kernel's gate before it executes.
+  On `agent-sdk`, another `PreToolUse` hook can rewrite an approved input; the adapter
+  detects that only after the call runs and holds the card (`input_rewritten`). See
+  [Supervised adapters](./harness-containment.md#supervised-adapters).
+- **subflow** — a nested flow run as one station.
+
+`agentic` (an in-kernel tool loop, build step 9b) is retired; the loader rejects it.
 
 **effectful** (axis 2 — `true | false`):
 
@@ -224,10 +231,11 @@ Slack) and waiting on `hold` for a human selection, bounded by `hold_timeout` +
 **escalation** *(needsJudgment)* — the fail-closed move: on ambiguity, route to `hold`
 and alert a human rather than auto-reversing or guessing.
 
-**the Law** — the runtime guardrail for **agentic stations only** (there is no provider
+**the Law** — the runtime guardrail for **harness stations only** (there is no provider
 safety net underneath Conduit): writes ⊆ the card's `owned_paths` (symlink-resolved);
 Bash limited to a positive executable allowlist with no shell metacharacters; network
-egress denied by default for content workers. Load-bearing; its hooks have unit tests.
+egress denied by default for content workers (not yet enforced for harness stations,
+#173). Load-bearing; its hooks have unit tests.
 (SPEC §7)
 
 **owned paths** — the disjoint set of filesystem paths a card may write. Disjointness

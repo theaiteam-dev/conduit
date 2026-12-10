@@ -700,7 +700,7 @@ a scratch dir, never copied) and costs two Haiku calls.
 ## The `agent-sdk` adapter
 
 `agent-sdk` runs the Claude Code CLI through `@anthropic-ai/claude-agent-sdk` so the kernel
-can gate every tool call ([containment profile](harness-containment.md#a-middle-claim-supervised-adapters)).
+can gate every tool call ([containment profile](harness-containment.md#supervised-adapters)).
 
 - It runs the `claude` on `PATH`, resolved to a file, not the binary bundled with the SDK.
   Set `CONDUIT_HARNESS_AGENT_SDK_COMMAND` to an absolute path to use another. The env
@@ -710,11 +710,11 @@ can gate every tool call ([containment profile](harness-containment.md#a-middle-
   Plugin hooks run alongside the gate, and a deny from either wins. The gate cannot stop a
   plugin hook's `updatedInput` from replacing an input it approved: the adapter detects the
   rewritten input after the call runs and holds the card with code `input_rewritten`
-  ([containment profile](harness-containment.md#a-middle-claim-supervised-adapters)).
+  ([containment profile](harness-containment.md#supervised-adapters)).
 - A station's `tools` list is the gate's allowlist: `Bash` alone allows no executable, so
   list `Bash(git:*)` style entries for the commands it may run. The gate accepts literal
   quoting and a pipe between listed programs, and refuses redirects, expansions and command
-  separators ([Bash rule](harness-containment.md#a-middle-claim-supervised-adapters)). Some
+  separators ([Bash rule](harness-containment.md#supervised-adapters)). Some
   programs run code or write files from their arguments (`sh`, `xargs`, `tee`, `curl -o`, ...):
   listing one allows that.
 - Its usage, like `claude-headless`'s, comes from the last `result` message: the cost is

@@ -40,7 +40,8 @@ stations:
   # Planning prelude: PRD -> Face decomposition -> Sosa critique -> revision.
   - id: plan
     worker:
-      kind: agentic
+      kind: harness
+      harness: claude-headless
       role: Face planner
       model: opus
       prompt_file: prompts/aiteam.md
@@ -92,7 +93,8 @@ stations:
   # Per-item child lane: Murdock -> B.A. -> Lynch -> Amy.
   - id: testing
     worker:
-      kind: agentic
+      kind: harness
+      harness: claude-headless
       role: Murdock
       model: sonnet
       prompt_file: prompts/aiteam.md
@@ -107,7 +109,8 @@ stations:
 
   - id: coding
     worker:
-      kind: agentic
+      kind: harness
+      harness: claude-headless
       role: B.A.
       model: sonnet
       prompt_file: prompts/aiteam.md
@@ -131,7 +134,8 @@ stations:
 
   - id: reviewing
     worker:
-      kind: agentic
+      kind: harness
+      harness: claude-headless
       role: Lynch
       model: sonnet
       prompt_file: prompts/aiteam.md
@@ -155,7 +159,8 @@ stations:
 
   - id: manual_testing
     worker:
-      kind: agentic
+      kind: harness
+      harness: claude-headless
       role: Amy
       model: sonnet
       prompt_file: prompts/aiteam.md
@@ -193,7 +198,8 @@ stations:
   # Stockwell final review can reject named items back into the ready pipeline.
   - id: final
     worker:
-      kind: agentic
+      kind: harness
+      harness: claude-headless
       role: Stockwell final reviewer
       model: opus
       prompt_file: prompts/aiteam.md
@@ -227,7 +233,8 @@ stations:
 
   - id: docs
     worker:
-      kind: agentic
+      kind: harness
+      harness: claude-headless
       role: Tawnia docs and commit
       model: sonnet
       prompt_file: prompts/aiteam.md

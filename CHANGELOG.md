@@ -11,6 +11,12 @@ historical context, not public releases or public repository history.
 
 ## [Unreleased]
 
+### Added
+
+- `conduit watch [--run <id>]` opens a read-only terminal view of a run's
+  cards, stations, and status. It follows the newest run by default and
+  requires a terminal at least 160 columns wide and 20 rows tall.
+
 ## [2.1.0] - 2026-11-10
 
 ### Security

@@ -34,6 +34,7 @@ import { tmpdir } from 'node:os';
 import type { FlowConfig } from '../types/kernel';
 import { loadFlow, type LoadFlowResult } from './load';
 import { flowToTransitionContext } from '../law/contract';
+import { createHarnessRegistry, makeFakeHarnessAdapter } from '../worker/harness-adapter';
 
 const FLOWS_DIR = join(import.meta.dir, '..', '..', 'fixtures', 'flows');
 
@@ -178,6 +179,22 @@ describe('loadFlow — back-edge recording (AC6)', () => {
 });
 
 describe('loadFlow — A-Team renderer stress fixture', () => {
+  // PR #175 review: `conduit explain` passes the production registry, and the
+  // loader reads each harness station's adapter from `worker.harness`. A fixture
+  // that names it under any other key loads only when no registry is given.
+  it('loads against a harness registry, naming each adapter under worker.harness', () => {
+    const registry = createHarnessRegistry([
+      makeFakeHarnessAdapter({ name: 'claude-headless' }).adapter,
+    ]);
+    const flow = expectOk(loadFlow(fixture('aiteam.flow.yaml'), { harnessRegistry: registry }));
+
+    const harnessStations = Object.values(flow.stations).filter((s) => s.kind === 'harness');
+    expect(harnessStations.length).toBe(7);
+    for (const station of harnessStations) {
+      expect(station.harness).toBe('claude-headless');
+    }
+  });
+
   it('loads the A-Team flow with fan-out, fan-in, and visible backflow routes', () => {
     const flow = expectOk(loadFlow(fixture('aiteam.flow.yaml')));
 
@@ -460,6 +477,22 @@ stations:
     worker: { kind: tranform }
 `;
     expect(errorCodes(loadInline(yaml))).toContain('INVALID_WORKER_KIND');
+  });
+
+  it('rejects the retired agentic kind and names kind: harness as its replacement', () => {
+    const yaml = `
+flow: w
+flow_version: 1
+terminal_lanes: [done, scrap, hold]
+stations:
+  - id: build
+    worker: { kind: agentic, model: opus }
+`;
+    const result = loadInline(yaml);
+    expect(result.ok).toBe(false);
+    expect(errorCodes(result)).toContain('RETIRED_WORKER_KIND');
+    expect(errorCodes(result)).not.toContain('INVALID_WORKER_KIND');
+    expect(errorText(result)).toContain('kind: harness');
   });
 
   it('keeps a station with NO worker key valid (check-only station)', () => {

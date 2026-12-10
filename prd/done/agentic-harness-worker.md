@@ -13,7 +13,7 @@ missionId: ~
 > journaling. It realizes the *capability* of build-order **step 9** for the flows that
 > need it today,
 > while making a **deliberately weaker containment claim** than the in-kernel
-> **Tool-Bridge + Law** defined in [`agentic-tool-bridge.md`](../drafts/agentic-tool-bridge.md)
+> **Tool-Bridge + Law** defined in [`agentic-tool-bridge.md`](../../docs/archive/agentic-tool-bridge-prd.md)
 > (SPEC §7). **Decision (2026-07-07):** this is the **precursor tier** of step 9 —
 > and if it proves sufficient in practice it may simply become the long-term strategy
 > (why build an in-kernel tool loop if we never have to?). The Tool-Bridge PRD stays
@@ -156,7 +156,7 @@ mid-attempt conversation.
 
 - **The in-kernel Tool-Bridge and the full Law** — kernel-owned tool loop, per-call
   pre-execution gating, Bash positive allowlist, `unshare --net` egress denial. That
-  remains [`agentic-tool-bridge.md`](../drafts/agentic-tool-bridge.md) (see OQ-1).
+  remains [`agentic-tool-bridge.md`](../../docs/archive/agentic-tool-bridge-prd.md) (see OQ-1).
 - **A kernel tool protocol / per-model tool adapters** — the harness brings its own
   loop and its own model access.
 - **Interactive mid-attempt HITL** — attempts are non-interactive by design, and

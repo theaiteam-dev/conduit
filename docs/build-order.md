@@ -1,8 +1,8 @@
 # Build Order
 
-Canonical implementation sequence for Conduit. The station taxonomy ([SPEC §4](../SPEC.md#4-the-routing--flowyaml-the-engineconfig-seam)) lets the highest-risk surface — the agentic Tool-Bridge — be deferred entirely: a `transform`+`deterministic` flow (Studio) ships without it.
+Canonical implementation sequence for Conduit. The station taxonomy ([SPEC §4](../SPEC.md#4-the-routing--flowyaml-the-engineconfig-seam)) let the highest-risk surface, tool-using stations and the Law, be deferred entirely: a `transform`+`deterministic` flow (Studio) shipped without it. Tool-using stations shipped as `kind: harness` (9c), and the in-kernel Tool-Bridge first planned for them (9b) is retired.
 
-Steps 1–7 are the shipped **MVP**: the kernel running any `transform`+`deterministic` flow end-to-end — proven by a **synthetic reference flow**, with no agentic surface (see the [kernel PRD](../prd/done/mvp-kernel.md)).
+Steps 1–7 are the shipped **MVP**: the kernel running any `transform`+`deterministic` flow end-to-end — proven by a **synthetic reference flow**, with no tool-using surface (see the [kernel PRD](../prd/done/mvp-kernel.md)).
 
 1. **State DB + the state machine** — the `(lane, status)` model, transition matrix loader + validator, and the deterministic tick skeleton. Nothing else is correct without this. ([SPEC §3](../SPEC.md#3-the-state-machine-the-centerpiece), [§10](../SPEC.md#10-the-controller--the-deterministic-tick-adopted-from-ai-team))
 2. **Atomic claim + heartbeat lease** — the single-linearization-point claim and lease-based reconcile. ([SPEC §7](../SPEC.md#7-the-worker-runtime-tool-bridge--atomic-claim-highest-risk-surface), [§11](../SPEC.md#11-persistence--the-journal-of-truth-conduitsqlite))
@@ -17,9 +17,9 @@ Steps 1–7 are the shipped **MVP**: the kernel running any `transform`+`determi
 > **◇ Post-MVP validation — shipped:** the real-run path and branching/HITL flows exercise the production executor. See [After the MVP](#after-the-mvp).
 
 8. **Ingress trigger-listener** ✅ **shipped** — thin webhook/Slack-events receiver that shells out to `conduit run`; hands-off triggering without making the kernel always-on. ([SPEC §4A](../SPEC.md#4a-channels--the-flows-edges-triggers-hitl-delivery))
-9a. **Event-driven worker pool** ✅ **shipped** — parallel worker subprocess dispatch with `--concurrency K`, deterministic START_WORK/MARK_DONE/HEARTBEAT IPC, per-child seeded inputs, dead-PID detection, and consumption-andon drain. The Law-enforcing sandbox (9b) wraps this pool. ([SPEC §10A](../SPEC.md#10a-process-model--a-resident-per-run-daemon))
-9b. **Agentic Tool-Bridge + the Law** 🧭 **planned** — tool loop, Bash positive allowlist, path-ownership enforcement, network namespace isolation, injection threat model. Wraps the 9a pool for agentic stations. Law-grade tier; stays in `prd/drafts/` as the fallback unless a flow demands per-tool-call pre-execution gating that the harness tier (9c) cannot provide. ([SPEC §7](../SPEC.md#7-the-worker-runtime-tool-bridge--atomic-claim-highest-risk-surface))
-9c. **`kind: harness` — the agentic precursor tier** ✅ **shipped** — a station whose worker is an external headless agent harness (`claude -p`, `codex exec`, …) wrapped in the transform contract: declared inputs/outputs, `check:` gates, kernel bounds, per-attempt journaling, binding stamps. Deliberately weaker containment claim than 9b's Law — see [`docs/harness-containment.md`](./harness-containment.md) and [`prd/done/agentic-harness-worker.md`](../prd/done/agentic-harness-worker.md). First tier for flows needing tool-using makers/critics today; `agentic` keeps its Law-grade meaning reserved for 9b. **Engine-config adapter registration** ✅ **shipped** — per-run projectRoot binding, production registry populated from environment variables; see [`docs/harness-adapter-registration.md`](./harness-adapter-registration.md) for operator guide.
+9a. **Event-driven worker pool** ✅ **shipped** — parallel worker subprocess dispatch with `--concurrency K`, deterministic START_WORK/MARK_DONE/HEARTBEAT IPC, per-child seeded inputs, dead-PID detection, and consumption-andon drain. ([SPEC §10A](../SPEC.md#10a-process-model--a-resident-per-run-daemon))
+9b. **Agentic Tool-Bridge** ⛔ **retired** — an in-kernel tool loop for `kind: agentic` stations. Its trigger was a flow needing per-tool-call pre-execution gating that the harness tier could not provide; #21 gave the harness tier that gate (`agent-sdk`, `codex-app-server`, `opencode`), so 9c is the tool-using tier for all agentic work. An in-kernel loop would start behind the agent CLIs on context management, compaction, subagents and edit recovery, and fall further behind with each of their releases. The loader rejects `kind: agentic` with `RETIRED_WORKER_KIND`. The Law controls 9b planned that the harness tier still lacks are tracked as harness work: network egress denial ([#173](https://github.com/theaiteam-dev/conduit/issues/173)) and Landlock confinement of serial calls and gate critics ([#174](https://github.com/theaiteam-dev/conduit/issues/174)). The retired PRD is [`docs/archive/agentic-tool-bridge-prd.md`](./archive/agentic-tool-bridge-prd.md).
+9c. **`kind: harness` — the tool-using tier** ✅ **shipped** — a station whose worker is an external headless agent CLI (Claude Code through `claude-headless` or `agent-sdk`, Codex through `codex-exec` or `codex-app-server`, `opencode`) wrapped in the transform contract: declared inputs/outputs, `check:` gates, kernel bounds, per-attempt journaling, binding stamps. Adapters with `canGatePerCall` run every tool call past the kernel's per-call gate before it executes ([SPEC §7](../SPEC.md#7-the-worker-runtime-tool-bridge--atomic-claim-highest-risk-surface)). See [`docs/harness-containment.md`](./harness-containment.md) and [`prd/done/agentic-harness-worker.md`](../prd/done/agentic-harness-worker.md). The tier for all agentic work. **Engine-config adapter registration** ✅ **shipped** — per-run projectRoot binding, production registry populated from environment variables; see [`docs/harness-adapter-registration.md`](./harness-adapter-registration.md) for operator guide.
 10. **Kaizen pipe** 🧭 **planned** — skill-detection trigger first; market-feedback loop deferred. ([SPEC §13](../SPEC.md#13-continuous-improvement-kaizen))
 
 For ordering rationale see [SPEC §16](../SPEC.md#16-implementation-priority).
@@ -29,8 +29,8 @@ For ordering rationale see [SPEC §16](../SPEC.md#16-implementation-priority).
 ## After the MVP
 
 The MVP (steps 1–7), production real-run path, branching/HITL extension,
-ingress listener, event-driven worker pool, and harness precursor tier are
-shipped. The Law-grade Tool-Bridge and kaizen pipe remain planned.
+ingress listener, event-driven worker pool, and harness tier are
+shipped. Step 9b is retired. The kaizen pipe remains planned.
 
 ### Real-flow validation
 
@@ -47,7 +47,7 @@ flow. Those measurements are follow-up validation, not missing executor work.
 
 ### Remaining sequenced build-out
 
-- **Step 9b:** [`agentic-tool-bridge.md`](../prd/drafts/agentic-tool-bridge.md) remains the unbuilt Law-grade tier for flows that need kernel-owned per-tool-call enforcement.
+- **Harness Law gaps:** network egress denial ([#173](https://github.com/theaiteam-dev/conduit/issues/173)) and Landlock confinement of serial harness calls and gate critics ([#174](https://github.com/theaiteam-dev/conduit/issues/174)).
 - **Step 10:** [`kaizen-pipe.md`](../prd/drafts/kaizen-pipe.md) remains a draft until real usage provides enough repeated rework data to justify it.
 
 ### Deferred capabilities (not yet sequenced)

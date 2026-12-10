@@ -299,7 +299,20 @@ interface RawYaml {
 // Helpers
 // ---------------------------------------------------------------------------
 
-const VALID_STATION_KINDS = ['deterministic', 'transform', 'agentic', 'harness', 'subflow'] as const;
+const VALID_STATION_KINDS = ['deterministic', 'transform', 'harness', 'subflow'] as const;
+
+/**
+ * Kinds that once had a meaning and were withdrawn. A flow naming one gets an
+ * error that says what replaced it rather than a generic "invalid kind".
+ * `agentic` was the in-kernel tool loop (build-order step 9b), retired in
+ * favour of `kind: harness`; before retirement the executor released the slot
+ * without advancing the card, so such a flow loaded and then stalled.
+ */
+const RETIRED_STATION_KINDS: Readonly<Record<string, string>> = {
+  agentic:
+    'the in-kernel agentic Tool-Bridge was retired; use kind: harness with an adapter ' +
+    '(agent-sdk, codex-app-server or opencode gate every tool call) — see docs/harness-containment.md',
+};
 
 /**
  * Legal values for a rank station's check.no_selection_policy (WI-398).
@@ -753,7 +766,12 @@ function collectErrors(
   for (const station of stations) {
     if (station.worker !== undefined && station.worker.kind !== undefined) {
       const kind = station.worker.kind;
-      if (!(VALID_STATION_KINDS as readonly string[]).includes(kind)) {
+      if (Object.hasOwn(RETIRED_STATION_KINDS, kind)) {
+        errors.push({
+          code: 'RETIRED_WORKER_KIND',
+          message: `Station '${station.id}' uses worker.kind '${kind}': ${RETIRED_STATION_KINDS[kind]}`,
+        });
+      } else if (!(VALID_STATION_KINDS as readonly string[]).includes(kind)) {
         errors.push({
           code: 'INVALID_WORKER_KIND',
           message:
