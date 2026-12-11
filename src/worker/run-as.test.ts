@@ -4,7 +4,7 @@
  * the engine image.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -245,50 +245,58 @@ describe('files the target user owns', () => {
   });
 });
 
-describe('grantOwnedPathsToRunAsUser', () => {
-  let scratch: string;
+const describeGrantOnLinux = process.platform === 'linux' ? describe : describe.skip;
+if (process.platform !== 'linux') {
+  process.stderr.write(`run-as.test.ts: skipping grantOwnedPathsToRunAsUser: it opens entries through /proc/self/fd (platform ${process.platform})\n`);
+}
+
+// The race cases (an entry swapped for a symlink between the check and the change) are in
+// run-as.container.test.ts, which runs as the deployment does.
+describeGrantOnLinux('grantOwnedPathsToRunAsUser', () => {
+  let root: string;
   const me = process.getuid!();
+  /** The user's group is this process's own, so the group change is a no-op the OS allows. */
+  const mine: RunAsSpec = { user: { name: 'agent', uid: 998, gid: process.getgid!(), home: '/home/agent' }, setpriv: '/usr/bin/setpriv' };
+  const mode = (path: string) => (lstatSync(path).mode & 0o7777).toString(8);
   beforeEach(() => {
-    scratch = mkdtempSync(join(tmpdir(), 'run-as-grant-'));
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'run-as-grant-')));
+    chmodSync(root, 0o755);
   });
   afterEach(() => {
-    rmSync(scratch, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
   });
 
-  it("gives the kernel's own entries to the user's group with group write, setgid on dirs, and skips links", () => {
-    const owned = join(scratch, 'card');
+  it("adds group write to the kernel's own entries, setgid on dirs, and leaves links, FIFOs, hard-linked files and the rest of the root alone", () => {
+    const owned = join(root, 'cards', 'a');
     mkdirSync(join(owned, 'sub'), { recursive: true, mode: 0o755 });
+    chmodSync(join(root, 'cards'), 0o755);
+    chmodSync(owned, 0o755);
+    chmodSync(join(owned, 'sub'), 0o755);
     writeFileSync(join(owned, 'sub', 'f.txt'), 'x', { mode: 0o644 });
-    symlinkSync('/etc/passwd', join(owned, 'link'));
-    const chowns: Array<[string, number, number]> = [];
-    const chmods: Array<[string, number]> = [];
-    const result = grantOwnedPathsToRunAsUser(spec, [owned], {
-      kernelUid: me,
-      chown: (p, u, g) => chowns.push([p, u, g]),
-      chmod: (p, m) => chmods.push([p, m]),
-    });
-    expect(result).toEqual({ ok: true });
-    expect(chowns.map(([p, u, g]) => [p.slice(scratch.length), u, g])).toEqual([
-      ['/card', me, 997],
-      ['/card/sub', me, 997],
-      ['/card/sub/f.txt', me, 997],
-    ]);
-    expect(chmods.map(([p, m]) => [p.slice(scratch.length), m.toString(8)])).toEqual([
-      ['/card', '2775'],
-      ['/card/sub', '2775'],
-      ['/card/sub/f.txt', '664'],
-    ]);
+    writeFileSync(join(root, 'secret'), 's', { mode: 0o600 });
+    writeFileSync(join(root, 'shared.txt'), 's', { mode: 0o644 });
+    symlinkSync(join(root, 'secret'), join(owned, 'link'));
+    linkSync(join(root, 'shared.txt'), join(owned, 'hard.txt'));
+    expect(Bun.spawnSync(['mkfifo', '-m', '0644', join(owned, 'fifo')]).exitCode).toBe(0);
+
+    expect(grantOwnedPathsToRunAsUser(mine, root, [owned])).toEqual({ ok: true });
+    expect([mode(owned), mode(join(owned, 'sub')), mode(join(owned, 'sub', 'f.txt'))]).toEqual(['2775', '2775', '664']);
+    expect([mode(join(root, 'secret')), mode(join(root, 'shared.txt')), mode(join(owned, 'fifo'))]).toEqual(['600', '644', '644']);
+    expect([mode(root), mode(join(root, 'cards'))]).toEqual(['755', '755']);
   });
 
-  it("names the missing group membership when chown is refused", () => {
-    const owned = join(scratch, 'card');
+  it('changes the group through the descriptor, and names the missing group membership when that is refused', () => {
+    const owned = join(root, 'card');
     mkdirSync(owned);
-    const result = grantOwnedPathsToRunAsUser(spec, [owned], {
+    const changed: string[] = [];
+    const result = grantOwnedPathsToRunAsUser(spec, root, [owned], {
       kernelUid: me,
-      chown: () => {
+      beforeChange: (path) => changed.push(path),
+      fchown: () => {
         throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
       },
     });
+    expect(changed).toEqual([owned]);
     expect(result).toEqual({
       ok: false,
       reason:
@@ -298,24 +306,70 @@ describe('grantOwnedPathsToRunAsUser', () => {
   });
 
   it('skips a path that does not exist and entries another user owns', () => {
-    const result = grantOwnedPathsToRunAsUser(spec, [join(scratch, 'missing'), scratch], {
+    mkdirSync(join(root, 'theirs'));
+    const result = grantOwnedPathsToRunAsUser(spec, root, [join(root, 'missing', 'x'), join(root, 'theirs')], {
       kernelUid: me + 1,
-      chown: () => {
+      fchown: () => {
         throw new Error('must not be called');
       },
     });
     expect(result).toEqual({ ok: true });
+  });
+
+  it('refuses an owned path outside the project root, or one reached through a symlink', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'run-as-grant-outside-'));
+    try {
+      expect(grantOwnedPathsToRunAsUser(mine, root, [outside])).toEqual({
+        ok: false,
+        reason: `owned path '${outside}' is outside the project root, so run_as does not grant it`,
+      });
+      symlinkSync(outside, join(root, 'via'));
+      mkdirSync(join(outside, 'card'), { mode: 0o755 });
+      chmodSync(join(outside, 'card'), 0o755);
+      const through = join(root, 'via', 'card');
+      expect(grantOwnedPathsToRunAsUser(mine, root, [through])).toEqual({
+        ok: false,
+        reason: `owned path '${through}' passes through a symlink or a file at 'via', so run_as does not grant it`,
+      });
+      expect(mode(join(outside, 'card'))).toBe('755');
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("says so when the kernel cannot open one of its own entries", () => {
+    if (me === 0) return; // root opens anything; the case cannot arise
+    const owned = join(root, 'card');
+    mkdirSync(owned);
+    writeFileSync(join(owned, 'w.txt'), 'x', { mode: 0o200 });
+    expect(grantOwnedPathsToRunAsUser(mine, root, [owned])).toEqual({
+      ok: false,
+      reason:
+        `the kernel cannot open owned path '${join(owned, 'w.txt')}' (EACCES) to make it writable by run_as ` +
+        `user 'agent'; give the kernel's user read access to it`,
+    });
   });
 });
 
 describe('prepareRunAsCall', () => {
   const cgroup = { mechanism: 'cgroup' as const, parent: '/sys/fs/cgroup/x' };
   const caps = () => ({ permitted: 0xc0n, inheritable: 0xc0n });
-  const base = { name: 'agent', ownedPaths: ['/p/cards/a'], declaredOutputs: ['/p/cards/a/out.json'], containment: cgroup };
-  const deps = { ...linuxDeps, capabilities: caps, kernelUid: 999, chown: () => {}, chmod: () => {} };
+  const base = { name: 'agent', projectRoot: '/p', ownedPaths: ['/p/cards/a'], declaredOutputs: ['/p/cards/a/out.json'], containment: cgroup };
+  const grants: Array<[string, readonly string[]]> = [];
+  const deps = {
+    ...linuxDeps,
+    capabilities: caps,
+    kernelUid: 999,
+    grant: (_spec: RunAsSpec, projectRoot: string, owned: readonly string[]) => {
+      grants.push([projectRoot, owned]);
+      return { ok: true as const };
+    },
+  };
 
   it('resolves the login and grants the owned paths', () => {
+    grants.length = 0;
     expect(prepareRunAsCall(base, deps)).toEqual({ ok: true, spec });
+    expect(grants).toEqual([['/p', ['/p/cards/a']]]);
   });
   it('names missing switch capabilities', () => {
     expect(prepareRunAsCall(base, { ...deps, capabilities: () => ({ permitted: 0n, inheritable: 0n }) })).toEqual({

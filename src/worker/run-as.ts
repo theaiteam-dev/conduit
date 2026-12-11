@@ -54,9 +54,21 @@
 
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, chownSync, existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fchmodSync,
+  fchownSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Containment } from './cgroup-containment';
 import { taggedTempPrefix } from './stale-temp-dirs';
 
@@ -500,8 +512,22 @@ export function removeRunAsOwnedTree(spec: RunAsSpec, path: string, helper: RunA
 
 export interface GrantOwnedPathsDeps {
   kernelUid?: number;
-  chown?: (path: string, uid: number, gid: number) => void;
-  chmod?: (path: string, mode: number) => void;
+  fchown?: (fd: number, uid: number, gid: number) => void;
+  fchmod?: (fd: number, mode: number) => void;
+  /**
+   * Test hook: runs for each entry after it is opened and checked and before
+   * its group and mode change, which is the window a racing child would use.
+   */
+  beforeChange?: (path: string) => void;
+}
+
+type GrantResult = { ok: true } | { ok: false; reason: string };
+
+const GRANT_OK: GrantResult = { ok: true };
+
+/** A name inside the directory open at `fd`, resolved through that descriptor rather than a path. */
+function underFd(fd: number, name?: string): string {
+  return name === undefined ? `/proc/self/fd/${fd}` : `/proc/self/fd/${fd}/${name}`;
 }
 
 /**
@@ -510,66 +536,164 @@ export interface GrantOwnedPathsDeps {
  * kernel's user owns is given to the target user's primary group, with group
  * read and write (and search on directories) added, and setgid on directories
  * so files created in them keep that group. The rest of the project root is
- * not touched, so the target user can write there only what its mode already
- * lets any other user write.
+ * not touched.
  *
- * Needs the kernel's user to be a member of that group: chown to a group one
- * belongs to needs no capability. Entries the target user already owns are
- * skipped (they are writable), as are symlinks (their mode means nothing) and
- * entries of any other owner. A path that does not exist is skipped: the
- * child cannot create it either, since its parent is not writable to them.
+ * The walk never follows a path twice. A child run as the same login may be
+ * running at the same time with write access to directories granted earlier
+ * (grants are not revoked), so it can rename an entry and put a symlink in its
+ * place at any moment. Every entry is therefore opened with O_NOFOLLOW through
+ * its parent's descriptor (`/proc/self/fd/<parent>/<name>`), checked with
+ * fstat, and changed with fchown and fchmod on that descriptor; a directory's
+ * entries are listed and opened through its own descriptor. A swap after the
+ * open changes nothing the walk touches, and a symlink or a swapped-in
+ * non-directory is skipped. The owned path itself is reached from the
+ * canonical project root one component at a time, the same way.
+ *
+ * Skipped: symlinks, entries that are neither regular files nor directories,
+ * entries another user owns (the login's own are writable already), a path
+ * that does not exist, and a regular file with more than one hard link, which
+ * could be a link to a kernel-owned file from outside the owned path.
+ * A failure is a sentence, and the caller holds the card: the kernel's user is
+ * not in the login's group, an owned path leaves the project root or passes
+ * through a symlink, or the kernel cannot open one of its own entries.
+ * Needs /proc/self/fd, which run_as (Linux only) always has.
  */
 export function grantOwnedPathsToRunAsUser(
   spec: RunAsSpec,
+  projectRoot: string,
   ownedPaths: readonly string[],
   deps: GrantOwnedPathsDeps = {},
-): { ok: true } | { ok: false; reason: string } {
+): GrantResult {
   const kernelUid = deps.kernelUid ?? process.getuid?.() ?? -1;
-  const chown = deps.chown ?? chownSync;
-  const chmod = deps.chmod ?? chmodSync;
+  const fchown = deps.fchown ?? fchownSync;
+  const fchmod = deps.fchmod ?? fchmodSync;
   const group = spec.user.gid;
-  const visit = (path: string): { ok: true } | { ok: false; reason: string } => {
+  const name = spec.user.name;
+
+  const changeFailed = (path: string, err: unknown): GrantResult => ({
+    ok: false,
+    reason:
+      (err as { code?: string }).code === 'EPERM'
+        ? `the kernel's user is not a member of group ${group} (the primary group of run_as user ` +
+          `'${name}'), so it cannot make owned path '${path}' writable by that user`
+        : `could not make owned path '${path}' writable by run_as user '${name}': ${(err as Error).message}`,
+  });
+
+  /** Grant the entry open at `fd` and, for a directory, everything in it. */
+  const grantOpen = (fd: number, path: string): GrantResult => {
+    const st = fstatSync(fd);
+    const dir = st.isDirectory();
+    if (!dir && !st.isFile()) return GRANT_OK;
+    if (st.uid !== kernelUid) return GRANT_OK;
+    if (!dir && st.nlink > 1) return GRANT_OK;
+    deps.beforeChange?.(path);
+    try {
+      if (st.gid !== group) fchown(fd, kernelUid, group);
+      const wanted = (dir ? st.mode | 0o2070 : st.mode | 0o060) & 0o7777;
+      if ((st.mode & 0o7777) !== wanted) fchmod(fd, wanted);
+    } catch (err) {
+      return changeFailed(path, err);
+    }
+    if (!dir) return GRANT_OK;
+    let entries: string[];
+    try {
+      entries = readdirSync(underFd(fd));
+    } catch (err) {
+      return { ok: false, reason: `could not list owned path '${path}': ${(err as Error).message}` };
+    }
+    for (const entry of entries) {
+      const result = visit(fd, entry, join(path, entry));
+      if (!result.ok) return result;
+    }
+    return GRANT_OK;
+  };
+
+  /** Open `entry` inside the directory open at `parentFd`, without following it, and grant it. */
+  const visit = (parentFd: number, entry: string, path: string): GrantResult => {
     let st;
     try {
-      st = lstatSync(path);
+      st = lstatSync(underFd(parentFd, entry));
     } catch {
-      return { ok: true };
+      return GRANT_OK;
     }
-    if (st.isSymbolicLink() || st.uid !== kernelUid) return { ok: true };
+    // Decided before the open, so a device or FIFO is never opened; re-checked on the descriptor.
+    if ((!st.isFile() && !st.isDirectory()) || st.uid !== kernelUid) return GRANT_OK;
+    let fd: number;
     try {
-      if (st.gid !== group) chown(path, kernelUid, group);
-      const wanted = st.isDirectory() ? st.mode | 0o2070 : st.mode | 0o060;
-      if ((st.mode & 0o7777) !== (wanted & 0o7777)) chmod(path, wanted & 0o7777);
+      fd = openSync(
+        underFd(parentFd, entry),
+        fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK | (st.isDirectory() ? fsConstants.O_DIRECTORY : 0),
+      );
     } catch (err) {
       const code = (err as { code?: string }).code;
+      // Removed, or replaced by a symlink or a non-directory, since the lstat: nothing of the kernel's to grant.
+      if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR') return GRANT_OK;
       return {
         ok: false,
         reason:
-          code === 'EPERM'
-            ? `the kernel's user is not a member of group ${group} (the primary group of run_as user ` +
-              `'${spec.user.name}'), so it cannot make owned path '${path}' writable by that user`
-            : `could not make owned path '${path}' writable by run_as user '${spec.user.name}': ${(err as Error).message}`,
+          `the kernel cannot open owned path '${path}' (${code ?? (err as Error).message}) to make it writable ` +
+          `by run_as user '${name}'; give the kernel's user read access to it`,
       };
     }
-    if (st.isDirectory()) {
-      let entries: string[];
-      try {
-        entries = readdirSync(path);
-      } catch (err) {
-        return { ok: false, reason: `could not list owned path '${path}': ${(err as Error).message}` };
+    try {
+      return grantOpen(fd, path);
+    } finally {
+      closeSync(fd);
+    }
+  };
+
+  let rootFd: number;
+  try {
+    rootFd = openSync(realpathSync(projectRoot), fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+  } catch (err) {
+    return { ok: false, reason: `could not open project root '${projectRoot}': ${(err as Error).message}` };
+  }
+  try {
+    for (const owned of ownedPaths) {
+      const rel = relative(resolve(projectRoot), resolve(owned));
+      if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        return { ok: false, reason: `owned path '${owned}' is outside the project root, so run_as does not grant it` };
       }
-      for (const entry of entries) {
-        const result = visit(join(path, entry));
+      if (rel === '') {
+        const result = grantOpen(rootFd, owned);
         if (!result.ok) return result;
+        continue;
+      }
+      const parts = rel.split(sep);
+      const opened: number[] = [];
+      try {
+        let dirFd = rootFd;
+        let missing = false;
+        for (const part of parts.slice(0, -1)) {
+          try {
+            dirFd = openSync(underFd(dirFd, part), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_DIRECTORY);
+          } catch (err) {
+            const code = (err as { code?: string }).code;
+            if (code === 'ENOENT') {
+              missing = true;
+              break;
+            }
+            return {
+              ok: false,
+              reason:
+                code === 'ELOOP' || code === 'ENOTDIR'
+                  ? `owned path '${owned}' passes through a symlink or a file at '${part}', so run_as does not grant it`
+                  : `could not open '${part}' on the way to owned path '${owned}': ${(err as Error).message}`,
+            };
+          }
+          opened.push(dirFd);
+        }
+        if (missing) continue;
+        const result = visit(dirFd, parts[parts.length - 1]!, owned);
+        if (!result.ok) return result;
+      } finally {
+        for (const fd of opened) closeSync(fd);
       }
     }
-    return { ok: true };
-  };
-  for (const path of ownedPaths) {
-    const result = visit(path);
-    if (!result.ok) return result;
+  } finally {
+    closeSync(rootFd);
   }
-  return { ok: true };
+  return GRANT_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -579,6 +703,8 @@ export function grantOwnedPathsToRunAsUser(
 export interface PrepareRunAsCallInput {
   /** The effective login: the station's run_as, else the adapter's engine default. */
   name: string;
+  /** The run's project root; owned paths are reached from it without following links. */
+  projectRoot: string;
   /** The card's owned paths, absolute. */
   ownedPaths: readonly string[];
   /** Where the kernel collects each declared output, absolute. */
@@ -588,6 +714,8 @@ export interface PrepareRunAsCallInput {
 }
 
 export interface PrepareRunAsCallDeps extends ResolveRunAsDeps, GrantOwnedPathsDeps {
+  /** The grant step. Replaced by unit tests on a host without /proc/self/fd. */
+  grant?: typeof grantOwnedPathsToRunAsUser;
   /** The kernel's capability sets. Defaults to /proc/self/status. */
   capabilities?: () => { permitted: bigint; inheritable: bigint } | undefined;
 }
@@ -634,7 +762,7 @@ export function prepareRunAsCall(
       };
     }
   }
-  const granted = grantOwnedPathsToRunAsUser(resolved.spec, owned, deps);
+  const granted = (deps.grant ?? grantOwnedPathsToRunAsUser)(resolved.spec, input.projectRoot, owned, deps);
   if (!granted.ok) return granted;
   return resolved;
 }

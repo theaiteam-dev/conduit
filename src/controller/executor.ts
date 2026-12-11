@@ -4415,6 +4415,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           ? { ok: false as const, reason: `adapter '${harnessAdapter.name}' cannot run its child as another user` }
           : prepareRunAsCall({
               name: effectiveRunAs,
+              projectRoot,
               ownedPaths: (card.owned_paths ?? []).map((path) => resolve(projectRoot, path)),
               declaredOutputs: declaredOutputs.map((output) => output.path),
               containment: await resolveContainment(),

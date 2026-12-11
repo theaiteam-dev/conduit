@@ -12,7 +12,7 @@
  * CONDUIT_REQUIRE_RUN_AS=1 makes them fail instead.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RUN_AS_TEST_USER_ENV, runAsRequired } from './containment-fixture-files';
@@ -20,7 +20,7 @@ import { resolveContainment } from './cgroup-containment';
 import { createRunScopedClaudeConfigDir, removeRunScopedClaudeConfigDir } from './claude-config-isolation';
 import { createRunScopedCodexHome, removeRunScopedCodexHome } from './codex-home-isolation';
 import { runHarnessProcess } from './harness-runner';
-import { lowerSwitchCapabilities, prepareRunAsCall, type RunAsSpec } from './run-as';
+import { grantOwnedPathsToRunAsUser, lowerSwitchCapabilities, prepareRunAsCall, type RunAsSpec } from './run-as';
 import { checkRunAs } from './run-as-probe';
 
 const user = process.env[RUN_AS_TEST_USER_ENV];
@@ -34,9 +34,9 @@ const run = unavailable === undefined || runAsRequired();
 if (!run) process.stderr.write(`run-as.container.test.ts: skipping: ${unavailable}\n`);
 const describeRunAs = run ? describe : describe.skip;
 
-async function specFor(ownedPaths: string[] = []): Promise<RunAsSpec> {
+async function specFor(projectRoot: string, ownedPaths: string[] = []): Promise<RunAsSpec> {
   if (unavailable !== undefined) throw new Error(`run_as is required here (CONDUIT_REQUIRE_RUN_AS=1) but unavailable: ${unavailable}`);
-  const prepared = prepareRunAsCall({ name: user!, ownedPaths, declaredOutputs: [], containment: await resolveContainment() });
+  const prepared = prepareRunAsCall({ name: user!, projectRoot, ownedPaths, declaredOutputs: [], containment: await resolveContainment() });
   if (!prepared.ok) throw new Error(`run_as prerequisites missing: ${prepared.reason}`);
   return prepared.spec;
 }
@@ -61,7 +61,7 @@ describeRunAs(`run_as in the engine image${unavailable !== undefined ? ` (${unav
   });
 
   it("control: without run_as a child reads the kernel user's environ and 0600 file; with it, neither", async () => {
-    const spec = await specFor();
+    const spec = await specFor(projectRoot);
     writeFileSync(join(projectRoot, 'secret.txt'), 'kernel-secret\n', { mode: 0o600 });
     // The kernel itself holds CAP_SETUID and CAP_SETGID, which already keeps a capability-less child of
     // its own user out of its /proc entries. The control target is therefore a process of the kernel's
@@ -93,7 +93,7 @@ describeRunAs(`run_as in the engine image${unavailable !== undefined ? ` (${unav
   });
 
   it("copies the operator's Claude credentials into a dir the user owns, leaving the operator's file as it was", async () => {
-    const spec = await specFor();
+    const spec = await specFor(projectRoot);
     const home = join(projectRoot, 'operator-home');
     mkdirSync(join(home, '.claude'), { recursive: true, mode: 0o700 });
     const credentials = join(home, '.claude', '.credentials.json');
@@ -119,7 +119,7 @@ describeRunAs(`run_as in the engine image${unavailable !== undefined ? ` (${unav
   });
 
   it("copies the operator's Codex auth.json the same way", async () => {
-    const spec = await specFor();
+    const spec = await specFor(projectRoot);
     const codexHome = join(projectRoot, 'operator-codex');
     mkdirSync(codexHome, { mode: 0o700 });
     writeFileSync(join(codexHome, 'auth.json'), '{"tokens":1}', { mode: 0o600 });
@@ -138,5 +138,69 @@ describeRunAs(`run_as in the engine image${unavailable !== undefined ? ` (${unav
     if (unavailable !== undefined) throw new Error(`run_as is required here but unavailable: ${unavailable}`);
     const result = await checkRunAs(user!);
     expect(result).toEqual({ ok: true, detail: expect.stringContaining('switch and cgroup kill verified') });
+  });
+
+  // Fix for a racing child of the same login: grants are never revoked, so such a child can write a
+  // directory granted earlier and swap an entry for a symlink between the kernel's check and its change.
+  // The hook below does that swap at exactly that moment, as the kernel's user.
+  describe('the owned-path grant against an entry swapped between check and change', () => {
+    const groupAndMode = (path: string) => {
+      const st = statSync(path);
+      return { gid: st.gid, mode: (st.mode & 0o7777).toString(8) };
+    };
+
+    it('leaves a kernel-owned 0600 file outside the owned path alone when a file is swapped for a link to it', async () => {
+      const spec = await specFor(projectRoot);
+      const owned = join(projectRoot, 'cards', 'a');
+      mkdirSync(owned, { recursive: true });
+      writeFileSync(join(owned, 'f.txt'), 'mine', { mode: 0o644 });
+      const secret = join(projectRoot, 'state.db');
+      writeFileSync(secret, 'secret', { mode: 0o600 });
+      const before = groupAndMode(secret);
+
+      let swapped = false;
+      const result = grantOwnedPathsToRunAsUser(spec, projectRoot, [owned], {
+        beforeChange: (path) => {
+          if (path !== join(owned, 'f.txt')) return;
+          renameSync(path, join(owned, 'f.moved'));
+          symlinkSync(secret, path);
+          swapped = true;
+        },
+      });
+      expect(swapped).toBe(true);
+      expect(result).toEqual({ ok: true });
+      expect(groupAndMode(secret)).toEqual(before);
+      // The change went to the file the kernel had opened, wherever it now is.
+      expect(groupAndMode(join(owned, 'f.moved'))).toEqual({ gid: spec.user.gid, mode: '664' });
+    });
+
+    it('leaves a directory outside the owned path alone when a subdirectory is swapped for a link to it', async () => {
+      const spec = await specFor(projectRoot);
+      const owned = join(projectRoot, 'cards', 'a');
+      mkdirSync(join(owned, 'sub'), { recursive: true });
+      writeFileSync(join(owned, 'sub', 'in.txt'), 'x', { mode: 0o644 });
+      const outside = join(projectRoot, 'private');
+      mkdirSync(outside, { mode: 0o700 });
+      chmodSync(outside, 0o700);
+      writeFileSync(join(outside, 'key'), 'k', { mode: 0o600 });
+      const beforeDir = groupAndMode(outside);
+      const beforeKey = groupAndMode(join(outside, 'key'));
+
+      let swapped = false;
+      const result = grantOwnedPathsToRunAsUser(spec, projectRoot, [owned], {
+        beforeChange: (path) => {
+          if (path !== join(owned, 'sub')) return;
+          renameSync(path, join(owned, 'sub.moved'));
+          symlinkSync(outside, path);
+          swapped = true;
+        },
+      });
+      expect(swapped).toBe(true);
+      expect(result).toEqual({ ok: true });
+      expect(groupAndMode(outside)).toEqual(beforeDir);
+      expect(groupAndMode(join(outside, 'key'))).toEqual(beforeKey);
+      // The walk continued through the directory it had opened.
+      expect(groupAndMode(join(owned, 'sub.moved', 'in.txt'))).toEqual({ gid: spec.user.gid, mode: '664' });
+    });
   });
 });
