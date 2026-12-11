@@ -55,6 +55,8 @@ import {
   resolveWriteConfinement,
   type WriteConfinement,
 } from '../worker/landlock-confinement';
+import { resolveContainment } from '../worker/cgroup-containment';
+import { prepareRunAsCall, type RunAsSpec } from '../worker/run-as';
 import { attemptClaim, beginWork, renewLease, reconcile } from '../dispatch/claim';
 import { checkCommandAllowed, runDeterministic, deterministicCardEnv } from '../worker/deterministic';
 import { runTransformStation, coerciveParse, computeFindingsHash } from '../worker/transform';
@@ -4398,6 +4400,39 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       prompt += describeOutputDestinations(declaredOutputs);
     }
 
+    // Issue #181: run the child as another user. The station's run_as wins over
+    // the adapter's engine default, as for the model. Absent both, nothing below
+    // runs and the call is made exactly as before. Every check (the login, the
+    // switch capabilities, the cgroup kill, outputs inside the owned paths) and
+    // the grant of the owned paths to that user's group happen here, before
+    // the first attempt, and a failure holds the card: retrying cannot fix a
+    // deployment.
+    const effectiveRunAs = stationConfig.run_as ?? harnessAdapter.runAs;
+    let runAs: RunAsSpec | undefined;
+    if (effectiveRunAs !== undefined) {
+      const prepared =
+        harnessAdapter.canRunAs !== true
+          ? { ok: false as const, reason: `adapter '${harnessAdapter.name}' cannot run its child as another user` }
+          : prepareRunAsCall({
+              name: effectiveRunAs,
+              ownedPaths: (card.owned_paths ?? []).map((path) => resolve(projectRoot, path)),
+              declaredOutputs: declaredOutputs.map((output) => output.path),
+              containment: await resolveContainment(),
+            });
+      if (!prepared.ok) {
+        if (pendingIntentKey !== null) {
+          discardIntent(stateDb, pendingIntentKey);
+        }
+        escalateToHold(
+          stateDb, db, cardId, stationId, card,
+          `harness station '${stationId}' cannot run its child as '${effectiveRunAs}': ${prepared.reason}`,
+          err, runId, true,
+        );
+        return false;
+      }
+      runAs = prepared.spec;
+    }
+
     const timeoutMs =
       stationConfig.timeout_seconds !== undefined
         ? stationConfig.timeout_seconds * 1000
@@ -4517,6 +4552,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           onEvent,
           ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
           ...(effectiveAgent !== undefined ? { agent: effectiveAgent } : {}),
+          ...(runAs !== undefined ? { runAs } : {}),
           // Issue #122, ADR-0013: an overlapped call runs write-confined to the
           // card's owned paths (plus the adapter's temp and config dirs).
           ...(overlap !== undefined
