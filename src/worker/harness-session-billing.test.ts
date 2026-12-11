@@ -85,3 +85,66 @@ describe('OwnRequestUsage.bill when assistant messages carry partial output coun
     expect(billed.modelUsage['a']!.outputTokens).toBe(2);
   });
 });
+
+describe('OwnRequestUsage.bill with no assistant messages', () => {
+  it('still bills the output the result reports, on an unknown model', () => {
+    const billed = new OwnRequestUsage().bill({
+      total_cost_usd: 1,
+      usage: { input_tokens: 0, output_tokens: 40, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    }) as { total_cost_usd: number; modelUsage: Record<string, Record<string, number>> };
+    expect(billed.modelUsage['unknown']!.outputTokens).toBe(40);
+    expect(billed.total_cost_usd).toBeCloseTo(1, 12);
+  });
+});
+
+describe('parseSessionBaseline rejects what it cannot trust', () => {
+  const good = { sessionId: 's1', totalCostUsd: 1, modelUsage: { a: { inputTokens: 1, outputTokens: 1, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 1 } } };
+  const parse = (v: unknown, id = 's1') => parseSessionBaseline(typeof v === 'string' ? v : JSON.stringify(v), id);
+
+  it('accepts a well-formed baseline for the session', () => {
+    expect(parse(good)).toBeDefined();
+  });
+
+  it.each([
+    ['no text', undefined],
+    ['text that is not JSON', 'not json {'],
+    ['JSON that is not an object', '[1,2]'],
+    ['another session\'s id', { ...good, sessionId: 's2' }],
+    ['a negative cost', { ...good, totalCostUsd: -1 }],
+    ['a non-numeric cost', { ...good, totalCostUsd: '1' }],
+    ['a non-finite token count', { ...good, modelUsage: { a: { ...good.modelUsage.a, inputTokens: 'x' } } }],
+    ['a negative token count', { ...good, modelUsage: { a: { ...good.modelUsage.a, outputTokens: -5 } } }],
+    ['a model entry that is not an object', { ...good, modelUsage: { a: 7 } }],
+    ['a modelUsage that is not an object', { ...good, modelUsage: [] }],
+  ])('treats %s as no baseline', (_name, input) => {
+    expect(input === undefined ? parseSessionBaseline(undefined, 's1') : parse(input)).toBeUndefined();
+  });
+});
+
+describe('billSinceBaseline floors and full billing', () => {
+  const baseline = baselineFromResult('s1', {
+    total_cost_usd: 5,
+    modelUsage: { a: { inputTokens: 100, outputTokens: 50, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 5 } },
+  })!;
+
+  it('bills zero, never a negative, when the reported totals are below the baseline', () => {
+    const billed = billSinceBaseline(
+      { total_cost_usd: 2, modelUsage: { a: { inputTokens: 10, outputTokens: 60, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 2 } } },
+      baseline,
+    ) as { total_cost_usd: number; modelUsage: Record<string, Record<string, number>> };
+    expect(billed.total_cost_usd).toBe(0);
+    expect(billed.modelUsage['a']!.inputTokens).toBe(0);
+    expect(billed.modelUsage['a']!.outputTokens).toBe(10);
+    expect(billed.modelUsage['a']!.costUSD).toBe(0);
+  });
+
+  it('bills a model the baseline does not know in full, and a model only in the baseline not at all', () => {
+    const billed = billSinceBaseline(
+      { total_cost_usd: 6, modelUsage: { b: { inputTokens: 7, outputTokens: 3, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 1 } } },
+      baseline,
+    ) as { total_cost_usd: number; modelUsage: Record<string, Record<string, number>> };
+    expect(billed.modelUsage['b']).toMatchObject({ inputTokens: 7, outputTokens: 3, costUSD: 1 });
+    expect(Object.keys(billed.modelUsage)).toEqual(['b']);
+    expect(billed.total_cost_usd).toBe(1);
+  });
+});

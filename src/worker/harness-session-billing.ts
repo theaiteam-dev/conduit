@@ -187,6 +187,10 @@ export class OwnRequestUsage {
     const resultOutput = resultUsage !== undefined && isCount(resultUsage.output_tokens) ? resultUsage.output_tokens : 0;
     const ownOutput = Object.values(byModel).reduce((acc, m) => acc + m.outputTokens, 0);
     if (resultOutput > ownOutput) {
+      // A call that received no assistant message with an id and usage still reports its output.
+      if (Object.keys(byModel).length === 0) {
+        byModel.unknown = { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 };
+      }
       let largest: string | undefined;
       let largestTokens = -1;
       for (const [model, m] of Object.entries(byModel)) {

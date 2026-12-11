@@ -135,35 +135,40 @@ describe('state DB v12 → v13 migration', () => {
     }
   });
 
-  it('does not stamp the version before the whole ladder has run, so an interrupted upgrade is retried', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'conduit-v13-interrupt-'));
-    try {
-      const statePath = join(dir, 'state.sqlite');
-      const journalPath = join(dir, 'journal.sqlite');
-      openConduitDB({ stateDbPath: statePath, journalDbPath: journalPath }).close();
-      const raw = new Database(statePath);
-      raw.exec('DROP TABLE harness_sessions');
-      // An index of that name makes the last migration step fail, as a crash between the steps would.
-      raw.exec('CREATE INDEX harness_sessions ON runs(holder_start_time)');
-      raw.exec('PRAGMA user_version = 11');
-      raw.close();
-
-      expect(() => openConduitDB({ stateDbPath: statePath, journalDbPath: journalPath })).toThrow();
-      const after = new Database(statePath);
-      const { user_version } = after.query('PRAGMA user_version').get() as { user_version: number };
-      expect(user_version).toBe(11);
-      after.exec('DROP INDEX harness_sessions');
-      after.close();
-
-      const retried = openConduitDB({ stateDbPath: statePath, journalDbPath: journalPath });
+  it.each([5, 9, 11, 12])(
+    'does not stamp the version before the whole ladder has run, so an interrupted upgrade from v%d is retried',
+    (from) => {
+      const dir = mkdtempSync(join(tmpdir(), 'conduit-v13-interrupt-'));
       try {
-        recordHarnessSessionId(retried, REF, 'sess-2', 1);
-        expect(readHarnessSession(retried, REF)!.sessionId).toBe('sess-2');
+        const statePath = join(dir, 'state.sqlite');
+        const journalPath = join(dir, 'journal.sqlite');
+        openConduitDB({ stateDbPath: statePath, journalDbPath: journalPath }).close();
+        const raw = new Database(statePath);
+        raw.exec('DROP TABLE harness_sessions');
+        // An index of that name makes the last migration step fail, as a crash after the earlier steps would.
+        raw.exec('CREATE INDEX harness_sessions ON runs(holder_start_time)');
+        raw.exec(`PRAGMA user_version = ${from}`);
+        raw.close();
+
+        expect(() => openConduitDB({ stateDbPath: statePath, journalDbPath: journalPath })).toThrow();
+        const after = new Database(statePath);
+        const { user_version } = after.query('PRAGMA user_version').get() as { user_version: number };
+        expect(user_version).toBe(from);
+        after.exec('DROP INDEX harness_sessions');
+        after.close();
+
+        const retried = openConduitDB({ stateDbPath: statePath, journalDbPath: journalPath });
+        try {
+          recordHarnessSessionId(retried, REF, 'sess-2', 1);
+          expect(readHarnessSession(retried, REF)!.sessionId).toBe('sess-2');
+          const v = retried.getStateDb().query('PRAGMA user_version').get() as { user_version: number };
+          expect(v.user_version).toBe(SCHEMA_VERSION);
+        } finally {
+          retried.close();
+        }
       } finally {
-        retried.close();
+        rmSync(dir, { recursive: true, force: true });
       }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+    },
+  );
 });

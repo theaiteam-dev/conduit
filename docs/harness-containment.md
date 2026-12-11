@@ -792,7 +792,10 @@ kernel stores a billing baseline, `baseline.json` (0600, read back under the sam
 rule and parsed as untrusted), beside the transcript and replaced in the same rename: what
 it has billed for the session so far. A resumed call is billed the reported totals minus
 the baseline, per model and token class and for cost, floored at zero; a model new to the
-session is billed in full. A fresh session, including the one after `session-lost`, starts
+session is billed in full. The baseline sits in the key's directory, which a harness child
+running as the same OS user can write: a serial child that rewrites it can lower or raise
+what the next resumed call is billed, so a keyed session's budget figures are not
+tamper-proof against the child. A fresh session, including the one after `session-lost`, starts
 from zero. A call that ends without a result message (a park, a timeout, a crash) reported
 nothing and is billed nothing, and it leaves the baseline as it was, so the next resumed
 call's difference includes what the interrupted turn spent. A resumed call with no readable
