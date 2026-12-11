@@ -45,6 +45,7 @@ import type {
   ImageInputDeclaration,
   StationDeliverConfig,
   SkipWhenConfig,
+  HarnessSessionConfig,
 } from '../types/kernel';
 import { findCycleNodes } from './dag-utils';
 import { validateTokenWeights } from '../control/token-weights';
@@ -142,6 +143,11 @@ interface RawWorker {
   agent?: unknown;
   /** Child flow.yaml path for a `kind: subflow` station (the original multi-flow engine work). */
   flow?: string;
+  /**
+   * Keyed session (issue #180). Untrusted: validated by validateHarnessSession
+   * in collectErrors before buildStationConfig copies it.
+   */
+  session?: unknown;
   /** Tools allowlist for a harness station's underlying agent-CLI. */
   tools?: string[];
   /** Optional waiver opting a harness station out of the `tools` allowlist. */
@@ -451,6 +457,8 @@ function buildStationConfig(
   // Issue #28: absent stays absent (no key), as for model; collectErrors has
   // already rejected a non-string or empty value.
   if (typeof w?.agent === 'string') config.agent = w.agent;
+  // Issue #180: validateHarnessSession has already rejected every malformed shape.
+  if (w?.session !== undefined) config.session = normalizeHarnessSession(w.session);
   // The original multi-flow engine work: lift the subflow child-flow reference, resolved to an absolute
   // path against the parent flow's directory (mirrors prompt_file resolution).
   if (w?.flow !== undefined) config.flow = isAbsolute(w.flow) ? w.flow : resolve(flowDir, w.flow);
@@ -2039,7 +2047,98 @@ function collectErrors(
   // ── overlap: true (issue #30, ADR-0012) ───────────────────────────────────
   errors.push(...validateOverlap(stations, yaml.defaults?.enforce_owned_paths === true, harnessRegistry));
 
+  // ── worker.session (issue #180) ───────────────────────────────────────────
+  errors.push(...validateHarnessSession(stations, yaml.flow));
+
   return errors;
+}
+
+/** The adapters that can resume a keyed session (issue #180). Every other one is rejected by name. */
+export const SESSION_CAPABLE_HARNESS_ADAPTERS: readonly string[] = ['agent-sdk'];
+
+function isRootedJsonPath(raw: unknown): raw is string {
+  return typeof raw === 'string' && raw.startsWith('$.') && raw.length > 2;
+}
+
+/**
+ * Validate every station's `worker.session` (issue #180):
+ *
+ *   - `{ key: [...] }` and nothing else; `key` is a non-empty list whose parts
+ *     are each a '$.'-rooted JSON path or a non-empty list of alternatives,
+ *     the form an ingress `run_key` part takes;
+ *   - the station is `kind: harness` on an adapter that can resume a session
+ *     (`agent-sdk` only), named in the error otherwise;
+ *   - it declares an input, which the key is read from;
+ *   - it does not set `overlap: true`, since a key is used by one invocation
+ *     at a time;
+ *   - the flow has a `flow:` name, which is part of what a session is stored
+ *     against.
+ */
+function validateHarnessSession(stations: readonly RawStation[], flowName: unknown): FlowValidationError[] {
+  const errors: FlowValidationError[] = [];
+  for (const station of stations) {
+    const raw = station.worker?.session;
+    if (raw === undefined) continue;
+    const reject = (code: string, why: string): void => {
+      errors.push({ code, message: `Station '${station.id}' sets worker.session but ${why}` });
+    };
+    const kind = resolveStationKind(station);
+    if (kind !== 'harness') {
+      reject('INVALID_HARNESS_SESSION', `is kind=${String(kind)}; only a kind: harness station can keep a session`);
+      continue;
+    }
+    const adapter = station.worker?.harness;
+    if (adapter === undefined || !SESSION_CAPABLE_HARNESS_ADAPTERS.includes(adapter)) {
+      reject(
+        'HARNESS_SESSION_UNSUPPORTED',
+        `adapter '${String(adapter)}' cannot resume a session; only ${SESSION_CAPABLE_HARNESS_ADAPTERS.join(', ')} can`,
+      );
+      continue;
+    }
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      reject('INVALID_HARNESS_SESSION', 'its value is not a mapping with a key list');
+      continue;
+    }
+    const extra = Object.keys(raw).filter((k) => k !== 'key');
+    if (extra.length > 0) {
+      reject('INVALID_HARNESS_SESSION', `it has unknown field(s) ${extra.map((k) => `'${k}'`).join(', ')}; only 'key' is allowed`);
+      continue;
+    }
+    const key = (raw as { key?: unknown }).key;
+    if (!Array.isArray(key) || key.length === 0) {
+      reject('INVALID_HARNESS_SESSION', `its key is not a non-empty list of '$.'-rooted JSON paths`);
+      continue;
+    }
+    const badPart = key.findIndex((part) => {
+      const alternatives = Array.isArray(part) ? part : [part];
+      return alternatives.length === 0 || !alternatives.every(isRootedJsonPath);
+    });
+    if (badPart !== -1) {
+      reject(
+        'INVALID_HARNESS_SESSION',
+        `key part ${badPart} (${JSON.stringify(key[badPart])}) is not a '$.'-rooted JSON path or a non-empty list of them`,
+      );
+      continue;
+    }
+    if ((station.inputs ?? []).length === 0) {
+      reject('INVALID_HARNESS_SESSION', 'declares no inputs; the key is read from its first declared input');
+      continue;
+    }
+    if (station.overlap === true) {
+      reject('INVALID_HARNESS_SESSION', 'also sets overlap: true; a session key is used by one invocation at a time');
+      continue;
+    }
+    if (typeof flowName !== 'string' || flowName.trim() === '') {
+      reject('INVALID_HARNESS_SESSION', "the flow has no 'flow:' name, which a stored session is keyed by");
+    }
+  }
+  return errors;
+}
+
+/** The validated `worker.session` as StationConfig carries it: every part as a list of alternatives. */
+function normalizeHarnessSession(raw: unknown): HarnessSessionConfig {
+  const key = (raw as { key: unknown[] }).key;
+  return { key: key.map((part) => ({ json_path: (Array.isArray(part) ? part : [part]).map(String) })) };
 }
 
 /**
