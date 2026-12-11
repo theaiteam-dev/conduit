@@ -201,6 +201,9 @@ describeRunAs(`run_as in the engine image${unavailable !== undefined ? ` (${unav
       expect(groupAndMode(join(outside, 'key'))).toEqual(beforeKey);
       // The walk continued through the directory it had opened.
       expect(groupAndMode(join(owned, 'sub.moved', 'in.txt'))).toEqual({ gid: spec.user.gid, mode: '664' });
+      // Directories keep setgid, so what the child creates in them stays in the login's group.
+      expect(groupAndMode(owned)).toEqual({ gid: spec.user.gid, mode: '2775' });
+      expect(groupAndMode(join(owned, 'sub.moved'))).toEqual({ gid: spec.user.gid, mode: '2775' });
     });
   });
 });

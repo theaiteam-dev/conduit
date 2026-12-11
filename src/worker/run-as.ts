@@ -58,7 +58,6 @@ import {
   closeSync,
   constants as fsConstants,
   existsSync,
-  fchmodSync,
   fchownSync,
   fstatSync,
   lstatSync,
@@ -523,6 +522,32 @@ export interface GrantOwnedPathsDeps {
 
 type GrantResult = { ok: true } | { ok: false; reason: string };
 
+let libcFchmod: ((fd: number, mode: number) => number) | null | undefined;
+
+/**
+ * fchmod that keeps the setgid bit. Bun's fchmodSync and chmodSync mask the
+ * mode to 0o777 (seen with Bun 1.3.11, as root too), which would leave a
+ * granted directory without setgid, so libc's fchmod is called through
+ * bun:ffi. Throws when it fails; the walk checks the result with fstat.
+ */
+function fchmodKeepingSetgid(fd: number, mode: number): void {
+  if (libcFchmod === undefined) {
+    libcFchmod = null;
+    const { dlopen, FFIType } = require('bun:ffi') as typeof import('bun:ffi');
+    for (const name of LIBC_NAMES) {
+      try {
+        const fchmod = dlopen(name, { fchmod: { args: [FFIType.i32, FFIType.u32], returns: FFIType.i32 } }).symbols.fchmod;
+        libcFchmod = (f, m) => fchmod(f, m);
+        break;
+      } catch {
+        /* try the next name */
+      }
+    }
+  }
+  if (libcFchmod === null) throw new Error('no libc to call fchmod through');
+  if (libcFchmod(fd, mode) !== 0) throw new Error(`fchmod(${mode.toString(8)}) failed`);
+}
+
 const GRANT_OK: GrantResult = { ok: true };
 
 /** A name inside the directory open at `fd`, resolved through that descriptor rather than a path. */
@@ -566,7 +591,7 @@ export function grantOwnedPathsToRunAsUser(
 ): GrantResult {
   const kernelUid = deps.kernelUid ?? process.getuid?.() ?? -1;
   const fchown = deps.fchown ?? fchownSync;
-  const fchmod = deps.fchmod ?? fchmodSync;
+  const fchmod = deps.fchmod ?? fchmodKeepingSetgid;
   const group = spec.user.gid;
   const name = spec.user.name;
 
@@ -590,7 +615,13 @@ export function grantOwnedPathsToRunAsUser(
     try {
       if (st.gid !== group) fchown(fd, kernelUid, group);
       const wanted = (dir ? st.mode | 0o2070 : st.mode | 0o060) & 0o7777;
-      if ((st.mode & 0o7777) !== wanted) fchmod(fd, wanted);
+      if ((st.mode & 0o7777) !== wanted) {
+        fchmod(fd, wanted);
+        const now = fstatSync(fd).mode & 0o7777;
+        if (deps.fchmod === undefined && now !== wanted) {
+          throw new Error(`its mode is ${now.toString(8)} after setting ${wanted.toString(8)}`);
+        }
+      }
     } catch (err) {
       return changeFailed(path, err);
     }

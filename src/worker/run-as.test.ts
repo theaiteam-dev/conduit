@@ -436,9 +436,12 @@ describeOnLinux('prepareContainedCommand with run_as under cgroup containment', 
       spec,
     );
     const procs = prepared.argv.indexOf(join(prepared.cgroup!, 'cgroup.procs'));
+    const switchArgs = buildRunAsArgv(spec, []);
     expect(prepared.argv.slice(0, 2)).toEqual(['/bin/sh', '-c']);
-    expect(prepared.argv.slice(procs + 1, procs + 10)).toEqual(buildRunAsArgv(spec, []));
-    expect(prepared.argv[procs + 9]).toBe('/usr/local/bin/llexec');
+    // umask 002 before the cgroup join, so what the child creates stays the kernel's to change (fix B).
+    expect(prepared.argv[2]).toStartWith('umask 002; ');
+    expect(prepared.argv.slice(procs + 1, procs + 1 + switchArgs.length)).toEqual(switchArgs);
+    expect(prepared.argv[procs + 1 + switchArgs.length]).toBe('/usr/local/bin/llexec');
     expect(prepared.argv.slice(-2)).toEqual([expect.stringMatching(/\/sh$/), 'arg']);
   });
 
@@ -453,6 +456,7 @@ describeOnLinux('prepareContainedCommand with run_as under cgroup containment', 
   it('leaves argv and spawn exactly as before without run_as', () => {
     const prepared = prepareContainedCommand({ mechanism: 'cgroup', parent: scratch }, ['/bin/sh'], { env: { PATH: '/usr/bin:/bin' } });
     expect(prepared.argv.some((arg) => arg.includes('setpriv'))).toBe(false);
+    expect(prepared.argv[2]).not.toContain('umask');
     expect(prepared.spawn(() => 'spawned')).toBe('spawned');
   });
 });
