@@ -33,3 +33,19 @@ export function setsidContainmentRequired(containment: Containment): boolean {
 export function writeConfinementRequired(): boolean {
   return process.env.CONDUIT_REQUIRE_LANDLOCK === '1';
 }
+
+/**
+ * The login the run_as conformance cases (issue #181) switch to. Set by
+ * scripts/run-as-container-test.sh, which creates it in the engine image;
+ * unset, the cases are registered as skipped tests that name the reason.
+ */
+export const RUN_AS_TEST_USER_ENV = 'CONDUIT_RUN_AS_TEST_USER';
+
+/**
+ * Whether the run_as cases must run rather than skip. The container script
+ * sets CONDUIT_REQUIRE_RUN_AS=1, so an image or host that lost a prerequisite
+ * (the login, the capabilities, cgroup containment) fails instead.
+ */
+export function runAsRequired(): boolean {
+  return process.env.CONDUIT_REQUIRE_RUN_AS === '1';
+}
