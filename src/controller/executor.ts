@@ -70,6 +70,7 @@ import { loadImageInput, hashImageInputs, assertImagePayloadWithinLimits } from 
 import type { ImageInput } from '../worker/image-input';
 import { renderPrompt } from '../flow/render';
 import { resolveInputPath, SEED_INPUT } from '../flow/resolve-input';
+import { prepareHarnessSession, type PreparedHarnessSession } from './harness-session';
 import {
   cardScopedArtifactNames,
   describeOutputDestinations,
@@ -4050,6 +4051,8 @@ interface HarnessArgs {
   overlap?: HarnessOverlapMember;
   /** See ExecuteStationArgs.overlapFallback. */
   overlapFallback?: string;
+  /** Run by executeHarnessStation on every exit from the body, after it returns or throws. */
+  exitHooks?: Array<() => void>;
 }
 
 /**
@@ -4094,9 +4097,12 @@ async function executeHarnessStation(args: HarnessArgs): Promise<boolean> {
   // attribution for siblings. The normal close points inside the body stay in
   // place (close is idempotent, the first end wins) so the window ends before
   // `intersecting()` is computed.
+  // Issue #180: a keyed station's session lease is released here, on every exit.
+  const exitHooks: Array<() => void> = [];
   try {
-    return await executeHarnessStationBody(args);
+    return await executeHarnessStationBody({ ...args, exitHooks });
   } finally {
+    for (const hook of exitHooks) hook();
     if (args.overlap !== undefined) args.overlap.windows.closeOpenFor(args.cardId);
   }
 }
@@ -4106,7 +4112,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     db, stateDb, runId, stationConfig, stationId, cardId, trackingAdapter, happyPathNext, terminalLanes,
     maxExecutionAttempts, projectRoot, flow, currentNow, now, runStartedAt, wallClockSeconds, maxTokens,
     getTokensSpent, onAndonTrip, harnessRegistry, foldHarnessUsage, stampHarnessActivity, sleep, err,
-    overlap, overlapFallback,
+    overlap, overlapFallback, exitHooks,
   } = args;
 
   const card = db.getCard(runId, cardId);
@@ -4408,6 +4414,31 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     const idleTimeoutMs =
       stationConfig.idle_timeout_seconds !== undefined ? stationConfig.idle_timeout_seconds * 1000 : undefined;
 
+    // ── Issue #180: a keyed station continues the session stored for its key ──
+    // The key is read and its lease taken before anything is invoked. A key
+    // that cannot be read, a store that cannot be made, or a key another
+    // process keeps holding holds the card: it never runs in a session it
+    // was not given, nor alongside another invocation of the same key.
+    let keyedSession: PreparedHarnessSession | undefined;
+    if (stationConfig.session !== undefined) {
+      const prepared = await prepareHarnessSession({
+        db, stateDb, flow, stationId, stationConfig, projectRoot, ownedPaths: card.owned_paths, timeoutMs, sleep,
+      });
+      if (!prepared.ok) {
+        if (pendingIntentKey !== null) {
+          discardIntent(stateDb, pendingIntentKey);
+        }
+        escalateToHold(
+          stateDb, db, cardId, stationId, card,
+          `harness station '${stationId}' could not take its session: ${prepared.reason}`,
+          err, runId, true,
+        );
+        return false;
+      }
+      keyedSession = prepared.session;
+      exitHooks?.push(prepared.session.release);
+    }
+
     // ── WI-566: bounded retry loop, mirroring transform.ts runTransformStation
     // (`while callsMade < maxExecutionAttempts`). Every distinct failure class
     // is counted against the SAME durable cap and retried; on exhaustion the
@@ -4517,6 +4548,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           onEvent,
           ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
           ...(effectiveAgent !== undefined ? { agent: effectiveAgent } : {}),
+          // Issue #180: read per invoke, so a retry resumes what the previous attempt stored.
+          ...(keyedSession !== undefined ? { session: keyedSession.binding() } : {}),
           // Issue #122, ADR-0013: an overlapped call runs write-confined to the
           // card's owned paths (plus the adapter's temp and config dirs).
           ...(overlap !== undefined
