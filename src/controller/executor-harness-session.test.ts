@@ -122,6 +122,7 @@ function cumulativeResult(slugDir: string, id: string, input: number): Msg {
 function result(id: string): Msg {
   return {
     type: 'result', subtype: 'success', is_error: false, session_id: id, result: 'done', total_cost_usd: 0.001,
+    modelUsage: { m: { inputTokens: 4, outputTokens: 2, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.001 } },
     usage: { input_tokens: 4, output_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
     num_turns: 1, permission_denials: [],
   };

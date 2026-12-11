@@ -772,12 +772,14 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
             // so the next resumed call's difference also bills what this interrupted turn spent. A missing
             // baseline stays missing.
             const id = sessionState.id;
-            // A result with no `modelUsage` was billed from its per-turn `usage`, which is not cumulative, so it
-            // sets no baseline: storing its cost with no model entries would make the next resumed call bill the
-            // whole session's tokens while subtracting only the cost.
+            // A result with no `modelUsage` has no cumulative totals to store, and its call was billed from
+            // `usage`: storing nothing makes the next resumed call journal `session-baseline-missing` and bill
+            // its own requests, where a zero or stale baseline would bill this call's spend again.
             const next =
-              billing.rawResult !== undefined && hasModelUsage(billing.rawResult)
-                ? baselineFromResult(id, billing.rawResult)
+              billing.rawResult !== undefined
+                ? hasModelUsage(billing.rawResult)
+                  ? baselineFromResult(id, billing.rawResult)
+                  : undefined
                 : billing.resumed
                   ? billing.baseline
                   : zeroBaseline(id);

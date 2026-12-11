@@ -148,3 +148,17 @@ describe('billSinceBaseline floors and full billing', () => {
     expect(billed.total_cost_usd).toBe(1);
   });
 });
+
+describe('OwnRequestUsage.bill across several result messages', () => {
+  it('keeps the output each result reported beyond its span\'s messages', () => {
+    const own = new OwnRequestUsage();
+    const msg = (id: string, out: number) => ({ type: 'assistant', message: { id, model: 'a', usage: { input_tokens: 1, output_tokens: out, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } });
+    const resultWith = (out: number) => ({ total_cost_usd: 1, usage: { input_tokens: 1, output_tokens: out, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } });
+    own.add(msg('m1', 2));
+    const first = own.bill(resultWith(100)) as { modelUsage: Record<string, Record<string, number>> };
+    expect(first.modelUsage['a']!.outputTokens).toBe(100);
+    own.add(msg('m2', 1));
+    const second = own.bill(resultWith(20)) as { modelUsage: Record<string, Record<string, number>> };
+    expect(second.modelUsage['a']!.outputTokens).toBe(120);
+  });
+});

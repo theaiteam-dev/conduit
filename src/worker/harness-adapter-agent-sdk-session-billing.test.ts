@@ -222,15 +222,15 @@ describe('a resumed session is billed for what the call added (issue #180)', () 
     expect(third.usage!.tokens).toBe(44 + 3);
   });
 
-  it('does not store a baseline from a result without modelUsage, so the next call bills tokens and cost alike', async () => {
+  it('stores no baseline from a result without modelUsage, so the next call bills its own requests and says so', async () => {
     const cli = fakeCli([{ requests: [req(100, 10)], noModelUsage: true }, { requests: [req(5, 5)] }]);
     const first = await invoke(cli, undefined);
     const id = first.reported[0]!;
     const second = await invoke(cli, id);
-    // The session's cumulative tokens are billed in full, and the cost agrees with them: it is not reduced by a
-    // cost baseline that has no token entries beside it.
-    expect(second.usage!.tokens).toBe(110 + 10);
-    expect(second.usage!.cost).toBeCloseTo(second.usage!.tokens * PRICE, 12);
+    // A zero or cost-only baseline would bill the first call's spend again; with none, the call's own requests
+    // are billed (10 tokens), not the session's 120.
+    expect(phases(second.events)).toEqual(['session-baseline-missing', 'start', 'end']);
+    expect(second.usage!.tokens).toBe(10);
   });
 
   it('bills a resumed call its own requests, deduplicated, when the baseline is missing, and says so', async () => {

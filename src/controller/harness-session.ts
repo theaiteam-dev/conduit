@@ -99,11 +99,6 @@ export async function prepareHarnessSession(args: PrepareHarnessSessionArgs): Pr
     return { ok: false, reason: 'the state DB is in memory, so there is no directory to keep session files next to it' };
   }
   const storeDir = harnessSessionDir(root, ref.flow, ref.station, ref.key);
-  try {
-    ensureHarnessSessionDir(storeDir, ref);
-  } catch (e) {
-    return { ok: false, reason: `cannot create its session directory '${storeDir}': ${(e as Error).message}` };
-  }
 
   const polls = Math.ceil((timeoutMs + SESSION_LEASE_WAIT_MARGIN_MS) / SESSION_LEASE_POLL_MS);
   let lastHolder: number | undefined;
@@ -122,7 +117,16 @@ export async function prepareHarnessSession(args: PrepareHarnessSessionArgs): Pr
     await sleep(SESSION_LEASE_POLL_MS);
   }
 
-  // Holding the lease: finish a swap an earlier process died in, before the session is read.
+  // Holding the lease: the directory is made here, not before the wait, because a `session drop` that ran while
+  // this call waited removed it. If it cannot be made the lease goes back, since no call will use it.
+  try {
+    ensureHarnessSessionDir(storeDir, ref);
+  } catch (e) {
+    releaseHarnessSessionLease(db, ref, pid);
+    return { ok: false, reason: `cannot create its session directory '${storeDir}': ${(e as Error).message}` };
+  }
+
+  // Finish a swap an earlier process died in, before the session is read.
   try {
     recoverInterruptedSwap(storeDir);
   } catch {

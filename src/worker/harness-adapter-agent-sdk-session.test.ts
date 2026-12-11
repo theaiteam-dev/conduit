@@ -115,6 +115,7 @@ function resultFor(sessionId: string, answer: string): Msg {
     session_id: sessionId,
     result: answer,
     total_cost_usd: 0.001,
+    modelUsage: { m: { inputTokens: 4, outputTokens: 2, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.001 } },
     usage: { input_tokens: 3, output_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 7 },
     num_turns: 1,
     permission_denials: [],

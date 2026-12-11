@@ -144,6 +144,10 @@ export function billSinceBaseline(result: Json, baseline: SessionBaseline): Json
 /** Per-request usage of the assistant messages one call received, deduplicated by message id. */
 export class OwnRequestUsage {
   private readonly byId = new Map<string, { model: string; totals: Record<TokenClass, number> }>();
+  /** Ids of the requests seen since the last result: the span a result's `usage` covers. */
+  private segmentIds = new Set<string>();
+  /** Output the results reported beyond what the messages carried, over every result so far. */
+  private extraOutput = 0;
 
   /** Record an assistant message. The SDK repeats a request's usage on each of its messages, so the last wins. */
   add(message: Json): void {
@@ -152,6 +156,7 @@ export class OwnRequestUsage {
     if (typeof inner.id !== 'string' || !isObject(inner.usage)) return;
     const u = inner.usage;
     const n = (v: unknown): number => (isCount(v) ? v : 0);
+    this.segmentIds.add(inner.id);
     this.byId.set(inner.id, {
       model: typeof inner.model === 'string' ? inner.model : 'unknown',
       totals: {
@@ -179,14 +184,17 @@ export class OwnRequestUsage {
       }
     }
     // The `usage` an assistant message carries is the request's usage as it started streaming, so its output
-    // count can be a fraction of what the request produced. The result's own `usage` is this call's, not the
-    // session's (issue #108), so when it reports more output than the requests sum to, the difference is billed
-    // too, on the model that made the most requests' worth of tokens. `modelUsage` is not used for this: on a
-    // resumed call it holds the whole session.
+    // count can be a fraction of what the request produced. A result's own `usage` covers the turns since the
+    // previous result (issue #108), so for the requests of that span the difference is output the messages
+    // missed. It is kept across results and billed on the model with the most tokens. `modelUsage` is not
+    // used for this: on a resumed call it holds the whole session.
     const resultUsage = isObject(result.usage) ? result.usage : undefined;
     const resultOutput = resultUsage !== undefined && isCount(resultUsage.output_tokens) ? resultUsage.output_tokens : 0;
-    const ownOutput = Object.values(byModel).reduce((acc, m) => acc + m.outputTokens, 0);
-    if (resultOutput > ownOutput) {
+    let segmentOutput = 0;
+    for (const id of this.segmentIds) segmentOutput += this.byId.get(id)?.totals.outputTokens ?? 0;
+    this.segmentIds = new Set();
+    this.extraOutput += Math.max(0, resultOutput - segmentOutput);
+    if (this.extraOutput > 0) {
       // A call that received no assistant message with an id and usage still reports its output.
       if (Object.keys(byModel).length === 0) {
         byModel.unknown = { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 };
@@ -201,8 +209,8 @@ export class OwnRequestUsage {
         }
       }
       if (largest !== undefined) {
-        byModel[largest]!.outputTokens += resultOutput - ownOutput;
-        ownTokens += resultOutput - ownOutput;
+        byModel[largest]!.outputTokens += this.extraOutput;
+        ownTokens += this.extraOutput;
       }
     }
     const reported = claudeResultBreakdown(result);
