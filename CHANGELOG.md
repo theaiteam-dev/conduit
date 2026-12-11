@@ -17,8 +17,10 @@ historical context, not public releases or public repository history.
   with `worker.run_as` or for every station with `CONDUIT_HARNESS_USER`
   ([#181](https://github.com/theaiteam-dev/conduit/issues/181)). The child
   then cannot read the kernel's environment or its private files, cannot
-  write in the project root outside the card's owned paths, and cannot leave
-  its cgroup. Linux only; the kernel needs `CAP_SETUID` and `CAP_SETGID`, and
+  write in the project root outside the owned paths granted to that login
+  (grants are not revoked), and cannot leave its cgroup. Under run_as,
+  authenticate with an allowlisted token or key: a refresh made from the
+  copied credentials file is lost. Linux only; the kernel needs `CAP_SETUID` and `CAP_SETGID`, and
   `conduit doctor` names any missing prerequisite. Without either setting,
   nothing changes. See docs/harness-containment.md.
 

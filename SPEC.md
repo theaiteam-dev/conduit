@@ -995,8 +995,11 @@ value that is not a login name (`INVALID_RUN_AS`), `run_as` on a station that is
 station (`RUN_AS_REQUIRES_HARNESS`), and an adapter without `canRunAs`
 (`HARNESS_ADAPTER_CANNOT_RUN_AS`). Before the first attempt the executor checks the login, the
 kernel's `CAP_SETUID` and `CAP_SETGID`, cgroup containment, and that every declared output lies
-inside the card's owned paths, then gives the owned paths to the login's primary group; any
-failure holds the card with a sentence naming the station, the login and the reason. The
+inside the card's owned paths, then gives the owned paths to the login's primary group,
+opening each entry without following links and changing it through its descriptor; any
+failure holds the card with a sentence naming the station, the login and the reason. A grant
+is not revoked. The child runs under umask 002, so the kernel can change and remove what it
+creates in an owned path. The
 adapter's spawn runs `setpriv` between the cgroup join and `llexec`, so the child runs with the
 login's ids and groups, no capabilities and `no_new_privs`, and only `cgroup.kill` ends it.
 With neither setting, the call is made as before. Gate critics are not switched.

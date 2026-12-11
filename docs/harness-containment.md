@@ -696,12 +696,27 @@ cases of the containment conformance suite, and by `src/worker/run-as.container.
   0700. This covers the state DBs and the operator's credentials when their modes are set
   that way.
 - The child can write the card's owned paths, and the OS refuses every other write in the
-  project root before the MARK_DONE check runs. The check is unchanged and stays the
-  backstop. Before each call the kernel gives each file and directory it owns under the
-  owned paths to the login's primary group, adds group read and write (and search and
-  setgid on directories), and leaves the rest of the project root alone. Declared outputs
-  must lie inside the owned paths (`output_scope: owned_dir` does this); otherwise the
-  card holds before the call, because the child could not write them.
+  project root that has not been granted (below) before the MARK_DONE check runs. The
+  check is unchanged and stays the backstop. Before each call the kernel gives each file
+  and directory it owns under the owned paths to the login's primary group, adds group
+  read and write (and search and setgid on directories), and leaves the rest of the
+  project root alone. Declared outputs must lie inside the owned paths
+  (`output_scope: owned_dir` does this); otherwise the card holds before the call,
+  because the child could not write them.
+- The grant never follows a path twice, because a child of the same login can write
+  directories granted earlier and swap an entry for a symlink at any moment. Each entry
+  is opened with `O_NOFOLLOW` through its parent's descriptor, checked with `fstat`, and
+  changed with `fchown` and `fchmod` on that descriptor, and the owned path is reached
+  from the canonical project root one component at a time the same way. It skips
+  symlinks, entries that are neither files nor directories, entries another user owns,
+  and files with more than one hard link. It holds the card, with a sentence, when an
+  owned path lies outside the project root or passes through a symlink, or when the
+  kernel cannot open one of its own entries. The container suite swaps a file and a
+  directory for symlinks between the check and the change and shows the targets
+  outside the owned path keep their group and mode.
+- The child runs under umask 002, so what it creates in an owned path is group-writable
+  and its directories keep setgid. The kernel's user, a member of the group, can change
+  and remove it afterwards, as later stations and workspace cleanup need.
 - The child cannot move itself out of its cgroup, so `cgroup.kill` ends every process it
   started, including one that called `setsid()` and ignores SIGTERM.
 - The child holds no capabilities and cannot signal the kernel or its other children.
@@ -715,6 +730,10 @@ cases of the containment conformance suite, and by `src/worker/run-as.container.
   anything else the child must not read.
 - **Writes anywhere world-writable**, such as `/tmp`, and anything the login itself owns.
 - **Two children run as the same login** can read each other's environment and files.
+- **Grants last.** A grant is not revoked after the call, and every granted owned path
+  shares the login's group. A child run as that login can therefore write any owned path
+  granted earlier, another card's included, in this run or an earlier one. The OS refuses
+  a write into a sibling card's dir only while that dir has not been granted.
 - **Gate critics** still run as the kernel's user: the critic writes `verdict.json` at the
   project root, which the switch would refuse. Deterministic stations run as the kernel's
   user, as before.
@@ -722,9 +741,14 @@ cases of the containment conformance suite, and by `src/worker/run-as.container.
   read the operator's file, so the kernel copies it instead: it reads `.credentials.json`
   (Claude) or `auth.json` (Codex) and writes a 0600 copy, owned by the login, into the
   call's run-scoped dir. The operator's file keeps its owner and mode. A token the child
-  refreshes is written to the copy and lost with it. An allowlisted
-  `CLAUDE_CODE_OAUTH_TOKEN` or API key avoids this. `codex-exec` builds no run-scoped dir:
-  its child reads the login's own `~/.codex`, or an allowlisted key.
+  refreshes is written to the copy and lost with it. If the provider rotates refresh
+  tokens on use, a refresh made from the copy could also leave the operator's stored
+  login unable to refresh; this has not been measured. Under `run_as`, authenticate with
+  an allowlisted token or key variable (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY` or `CODEX_API_KEY`). `conduit doctor`'s `run-as` probe prints a notice,
+  not a failure, naming each adapter that would authenticate from a copy. `codex-exec`
+  builds no run-scoped dir: its child reads the login's own `~/.codex`, or an allowlisted
+  key.
 - **Per adapter.** `claude-headless` and `agent-sdk` always construct the config dir under
   `run_as`, as if `_ISOLATE_CONFIG` were set, since the child cannot read the operator's
   `~/.claude`. Every run-scoped dir (config, `CODEX_HOME`, the opencode XDG root, the
