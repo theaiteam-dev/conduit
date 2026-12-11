@@ -30,6 +30,8 @@ interface FakeCliOptions {
   refuseResume?: boolean;
   /** After writing the transcript, end the call on a provider rate limit. */
   rateLimit?: boolean;
+  /** Remove the transcript before the result, so the config dir holds none for the reported id. */
+  dropTranscript?: boolean;
 }
 
 /** One fake CLI process per `query()` call. Records the options of each. */
@@ -92,6 +94,7 @@ function fakeCli(opts: FakeCliOptions = {}): { query: AgentSdkQueryFn; seen: Opt
         yield { ...resultFor(id, answer), is_error: true, api_error_status: 429, result: 'session limit reached' };
         throw new Error('Claude Code returned an error result: session limit reached');
       }
+      if (opts.dropTranscript === true) rmSync(transcript);
       yield resultFor(id, answer);
     }
     const gen = run();
@@ -338,5 +341,47 @@ describe('agent-sdk usage events carry the last request\'s context size (issue #
     const usage = events.filter((e) => e.type === 'usage');
     expect(usage).toHaveLength(1);
     expect((usage[0] as { contextTokens?: number }).contextTokens).toBe(2 + 300 + 40);
+  });
+});
+
+describe('agent-sdk keyed session: a session that could not be kept (issue #180)', () => {
+  const phases = (events: HarnessEvent[]): string[] =>
+    events.filter((e) => e.type === 'lifecycle').map((e) => (e as { phase: string }).phase);
+
+  it('emits session-not-kept after end when the config dir holds no transcript for the id, and the call still succeeds', async () => {
+    const setup = fakeCli();
+    const first = binding();
+    await adapterFor(setup.query).invoke(call('remember zebra', first.session));
+    const keptId = first.reported[0]!;
+
+    const events: HarnessEvent[] = [];
+    const second = binding(keptId);
+    const out = await adapterFor(fakeCli({ dropTranscript: true }).query).invoke(call('repeat the word', second.session, events));
+    expect('tokens' in out.usage).toBe(true);
+    expect(phases(events)).toEqual(['start', 'end', 'session-not-kept']);
+    expect(events.map((e) => e.seq)).toEqual(events.map((_, i) => i));
+    // No id is reported, and the store keeps the session from before.
+    expect(second.reported).toEqual([]);
+    expect(storedSessionPresent(storeDir, keptId)).toBe(true);
+  });
+
+  it('emits session-not-kept when copying the session out fails, and the call still succeeds', async () => {
+    // A store path that is a file: every copy into it fails.
+    const blocked = join(scratch, 'blocked-store');
+    writeFileSync(blocked, 'not a directory');
+    const events: HarnessEvent[] = [];
+    const reported: string[] = [];
+    const out = await adapterFor(fakeCli().query).invoke(
+      call('remember zebra', { storeDir: blocked, onSessionId: (id) => reported.push(id) }, events),
+    );
+    expect('tokens' in out.usage).toBe(true);
+    expect(phases(events)).toEqual(['start', 'end', 'session-not-kept']);
+    expect(reported).toEqual([]);
+  });
+
+  it('does not emit it when the session was kept', async () => {
+    const events: HarnessEvent[] = [];
+    await adapterFor(fakeCli().query).invoke(call('remember zebra', binding().session, events));
+    expect(phases(events)).toEqual(['start', 'end']);
   });
 });

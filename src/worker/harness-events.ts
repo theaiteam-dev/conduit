@@ -94,8 +94,12 @@ export type HarnessEventBody =
        * the id) and the call went on in a fresh session. When the CLI refused
        * it, the refused process's `start` and `end` precede it and the fresh
        * session's `start` follows it, under the same invocation.
+       * `session-not-kept` (issue #180) follows the closing phase when the
+       * session the call ran in could not be stored for its key (the copy
+       * failed, or no regular transcript was found for the id), so the key's
+       * next call resumes the session stored before this one.
        */
-      phase: 'start' | 'end' | 'timeout' | 'idle-timeout' | 'session-lost';
+      phase: 'start' | 'end' | 'timeout' | 'idle-timeout' | 'session-lost' | 'session-not-kept';
       /** On `end`, when the process reported one. */
       exitCode?: number;
     };

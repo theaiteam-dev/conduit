@@ -56,7 +56,10 @@
  * in the config dir is deleted with it. A stored id whose transcript is gone
  * starts a fresh session; one the CLI refuses ("No conversation found") is
  * retried once, fresh, in a new process. Both emit a `session-lost`
- * lifecycle event and neither fails the call. Without `call.session` every
+ * lifecycle event and neither fails the call. A session the adapter could not
+ * copy back (the copy failed, or the config dir held no regular transcript for
+ * the reported id) emits `session-not-kept` after `end`; the stored session
+ * stays as it was and the call's outcome does not change. Without `call.session` every
  * invocation is a fresh session, as before.
  */
 
@@ -241,21 +244,23 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         ...(callTmp !== undefined ? callTempDirEnv(callTmp, { xdg: true }) : {}),
       };
 
+      // Counts what was sent, so a fresh retry after a refused resume continues the numbering. Declared
+      // before the try so the finally can report a session it could not keep.
+      let eventsSent = 0;
+      const onEvent = call.onEvent;
+      const emit =
+        onEvent !== undefined
+          ? createHarnessEventEmitter((e) => {
+              eventsSent = e.seq + 1;
+              onEvent(e);
+            })
+          : undefined;
+
       // Every throw from here on, including one while building the options, must remove the dirs.
       try {
         // Throws before anything is spawned if the confinement cannot be built: never run unconfined.
         const spawnConfinement: SpawnWriteConfinement | undefined =
           confined !== undefined ? requireSpawnConfinement(confined, callTmp, [configDir]) : undefined;
-        // Counts what was sent, so a fresh retry after a refused resume continues the numbering.
-        let eventsSent = 0;
-        const onEvent = call.onEvent;
-        const emit =
-          onEvent !== undefined
-            ? createHarnessEventEmitter((e) => {
-                eventsSent = e.seq + 1;
-                onEvent(e);
-              })
-            : undefined;
         // Issue #180: resume only a session whose transcript is still stored; otherwise start fresh.
         let resumeId: string | undefined;
         if (session?.resumeId !== undefined) {
@@ -720,7 +725,9 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         return { outputs: [], usage };
       } finally {
         // Issue #180: keep the session the CLI reported, on every path, before its config dir goes. A copy that
-        // fails leaves the store as it was and reports no id, so the executor can tell the turn was not kept.
+        // fails, or a config dir with no regular transcript for the id, leaves the store as it was, reports no
+        // id, and is journaled as `session-not-kept`, since the next call would otherwise resume an older turn
+        // with no trace of why. The call's own outcome does not change.
         if (session !== undefined && configDir !== undefined && !sessionState.delegated && sessionState.id !== undefined) {
           let kept = false;
           try {
@@ -729,6 +736,13 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
             kept = false;
           }
           if (kept) session.onSessionId(sessionState.id);
+          else {
+            try {
+              emit?.({ type: 'lifecycle', phase: 'session-not-kept' });
+            } catch {
+              /* the event sink must not turn a billed call into a failure */
+            }
+          }
         }
         if (configDir !== undefined) removeRunScopedClaudeConfigDir(configDir);
         if (callTmp !== undefined) removeCallTempDir(callTmp);

@@ -49,7 +49,7 @@ interface Cli {
  * `rateLimitCalls` lists the 0-based calls that end on a provider cap after
  * writing their turn to the transcript.
  */
-function fakeCli(opts: { rateLimitCalls?: number[] } = {}): Cli {
+function fakeCli(opts: { rateLimitCalls?: number[]; dropTranscriptCalls?: number[] } = {}): Cli {
   const seen: Options[] = [];
   const sessions: string[] = [];
   const query: AgentSdkQueryFn = ({ prompt, options }) => {
@@ -88,6 +88,7 @@ function fakeCli(opts: { rateLimitCalls?: number[] } = {}): Cli {
         throw new Error('Claude Code returned an error result: session limit reached');
       }
       writeFileSync(join(options.cwd!, 'result.json'), JSON.stringify({ summary: answer }));
+      if (opts.dropTranscriptCalls?.includes(callIndex) === true) rmSync(transcript);
       yield result(id);
     }
     const gen = run();
@@ -307,5 +308,27 @@ describe('issue #180 — a key that cannot be used holds the card', () => {
     expect(cli.seen).toHaveLength(0);
     const reasons = db!.getCardLog('entry').filter((e) => e.kind === 'terminal').map((e) => (e as { reason: string }).reason);
     expect(reasons.join('\n')).toContain('in use by process');
+  });
+});
+
+describe('issue #180 — a session that could not be kept', () => {
+  it('journals session-not-kept, completes the card, and the next run resumes the session stored before', async () => {
+    const cli = fakeCli({ dropTranscriptCalls: [1] });
+    const registry = registryFor(cli);
+    const flow = writeFlow(registry);
+    seedCard('run-1', { repo: 'acme/repo', number: 7, ask: 'remember zebra' });
+    await runOnce('run-1', flow, registry);
+    const firstId = cli.sessions[0]!;
+
+    seedCard('run-2', { repo: 'acme/repo', number: 7, ask: 'repeat the word' });
+    await runOnce('run-2', flow, registry);
+    expect(laneOf('run-2')).toBe('done');
+    const phases = db!.getHarnessEventsForRun('run-2', 'entry').filter((e) => e.kind === 'lifecycle').map((e) => e.phase);
+    expect(phases).toEqual(['start', 'end', 'session-not-kept']);
+    expect(readHarnessSession(db!, REF)!.sessionId).toBe(firstId);
+
+    seedCard('run-3', { repo: 'acme/repo', number: 7, ask: 'repeat the word' });
+    await runOnce('run-3', flow, registry);
+    expect(cli.seen[2]!.resume).toBe(firstId);
   });
 });
