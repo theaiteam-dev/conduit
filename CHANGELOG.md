@@ -21,6 +21,9 @@ historical context, not public releases or public repository history.
   station's first input. The kernel stores the session id in the state DB and the
   session files next to it, runs one invocation per key at a time, and starts a
   fresh session with a `session-lost` journal event when the stored one is gone.
+  A session it could not store is journaled as `session-not-kept`. A re-invoked
+  call (after a rate-limit park or a failed attempt) sends its prompt again into
+  the resumed session.
   `conduit session drop <flow> <station> <key part>...` forgets a key's session.
   See `docs/harness-containment.md`.
 - The harness `usage` event carries `contextTokens`, the last request's context

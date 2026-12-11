@@ -760,9 +760,27 @@ context until the key is dropped; it is not re-checked by the gate, which sees t
 calls, not context. Size and cost grow with the transcript: the `usage` event's
 `contextTokens` reports the last request's context size, so a flow can watch it.
 
+A re-invoked call sends its prompt again into the resumed session. After a rate-limit
+park, the session already holds the parked attempt's prompt and whatever the model did
+before the cap, and the re-invocation adds the same prompt as a new turn. The same holds
+for a retry after a failed attempt, since a failed call's session is kept too. Write a
+keyed station's prompt so that seeing it twice in a row is harmless, for example by
+saying what to do when the work is already done.
+
 **Lost and refused sessions.** When the stored transcript is missing, or the CLI refuses
 the resume ("No conversation found with session ID"), the call starts a fresh session,
 journals a `lifecycle session-lost` event and continues; the new id replaces the old.
+When the kernel cannot keep a call's session (the copy back failed, or the config dir
+held no regular transcript for the reported id), it journals `lifecycle session-not-kept`
+after the call's `end`; the stored session stays as it was, so the key's next call
+resumes the older one, and the call's own outcome does not change.
+
+**Links in the config dir.** The child writes the run-scoped config dir, so the kernel
+treats every path in it as untrusted. Both copies keep only regular files and real
+directories: entries are inspected with `lstat`, files are opened with `O_NOFOLLOW` and
+checked on the open descriptor, and a symlink, FIFO, socket or device is skipped, never
+followed. A transcript that is not a regular file counts as no transcript. Modes are set
+only on the copies the kernel creates.
 `conduit session drop <flow> <station> <key part>...` removes a key's id and files, and
 is refused while an invocation holds the key.
 
