@@ -24,6 +24,7 @@ import type { HarnessAdapterConfigDef } from './harness-config';
 import type { HarnessEventSink } from './harness-events';
 import type { HarnessToolGate } from './harness-gate';
 import type { HarnessCommand, HarnessRunnerConfig, HarnessSpawnResult } from './harness-runner';
+import type { RunAsSpec } from './run-as';
 
 /** A declared input mounted into the harness invocation's working directory. */
 export interface MountedInput {
@@ -108,6 +109,15 @@ export interface HarnessInvocation {
    * set, and must not start the process at all if it cannot.
    */
   confinement?: HarnessWriteConfinement;
+  /**
+   * Run the harness child as this user (issue #181), resolved by the executor
+   * from the station's `worker.run_as` or the adapter's engine default. Set
+   * only for an adapter with `canRunAs`. The adapter switches inside its own
+   * spawn, gives the child that user's HOME, creates every run-scoped dir the
+   * child writes as that user, and must not start the process at all if it
+   * cannot.
+   */
+  runAs?: RunAsSpec;
 }
 
 /** What the executor grants a confined call (issue #122). */
@@ -295,6 +305,17 @@ export interface HarnessAdapter {
    */
   readonly canConfineWrites?: boolean;
   /**
+   * Static capability flag (issue #181): whether this adapter honours
+   * `HarnessInvocation.runAs`. Absent means false, and the loader rejects
+   * `worker.run_as` on a station that uses it, naming the adapter.
+   */
+  readonly canRunAs?: boolean;
+  /**
+   * Engine-default run_as login for this adapter's calls (issue #181), from
+   * `CONDUIT_HARNESS_USER`. A station's own `worker.run_as` wins, as for model.
+   */
+  readonly runAs?: string;
+  /**
    * Per-list expressibility negotiation (the original per-list tool-expression work): can this adapter enforce
    * THIS specific allowlist? Adapters whose containment surface is a
    * capability lattice rather than a per-tool-name flag (codex-exec's OS
@@ -420,6 +441,10 @@ export interface HarnessAdapterDefinition {
   readonly canGatePerCall?: boolean;
   /** Write-confinement capability passthrough (issue #122) — see HarnessAdapter.canConfineWrites. */
   readonly canConfineWrites?: boolean;
+  /** run_as capability passthrough (issue #181) — see HarnessAdapter.canRunAs. */
+  readonly canRunAs?: boolean;
+  /** Engine-default run_as login (issue #181) — see HarnessAdapter.runAs. */
+  readonly runAs?: string;
   /** Per-list expressibility passthrough (the original per-list tool-expression work) — see HarnessAdapter.canExpressTools. */
   canExpressTools?(tools: readonly string[]): boolean;
   readonly envAllowlist: readonly string[];
@@ -450,6 +475,7 @@ interface ShippedAdapterFactoryConfig {
   agent?: string;
   pluginDirs?: string[];
   isolateConfig?: boolean;
+  runAs?: string;
   run?: (cmd: HarnessCommand, config: HarnessRunnerConfig) => Promise<HarnessSpawnResult>;
   probe?: () => Promise<BinaryProbe>;
 }
@@ -541,6 +567,7 @@ export function buildHarnessDefinitionRegistry(
         ...(configDef.agent !== undefined ? { agent: configDef.agent } : {}),
         ...(configDef.pluginDirs !== undefined ? { pluginDirs: [...configDef.pluginDirs] } : {}),
         ...(configDef.isolateConfig !== undefined ? { isolateConfig: configDef.isolateConfig } : {}),
+        ...(configDef.runAs !== undefined ? { runAs: configDef.runAs } : {}),
         run: deps.run,
         probe: deps.probe,
       });
@@ -548,6 +575,13 @@ export function buildHarnessDefinitionRegistry(
     // Root-independent instance used ONLY to read static identity/caps and to
     // probe the binary — never invoked, so the empty sentinel root is safe.
     const identityAdapter = buildAdapter('');
+    // Issue #181: an engine default the adapter would ignore fails boot, naming it.
+    if (configDef.runAs !== undefined && identityAdapter.canRunAs !== true) {
+      throw new Error(
+        `harness registry: adapter "${configDef.name}" cannot run its child as another user, so ` +
+          `CONDUIT_HARNESS_USER cannot apply to it; remove the adapter or the variable`,
+      );
+    }
 
     const definition: HarnessAdapterDefinition = {
       name: configDef.name,
@@ -555,6 +589,8 @@ export function buildHarnessDefinitionRegistry(
       canRestrictTools: identityAdapter.canRestrictTools,
       ...(identityAdapter.canGatePerCall !== undefined ? { canGatePerCall: identityAdapter.canGatePerCall } : {}),
       ...(identityAdapter.canConfineWrites !== undefined ? { canConfineWrites: identityAdapter.canConfineWrites } : {}),
+      ...(identityAdapter.canRunAs !== undefined ? { canRunAs: identityAdapter.canRunAs } : {}),
+      ...(identityAdapter.runAs !== undefined ? { runAs: identityAdapter.runAs } : {}),
       envAllowlist: [...configDef.envAllowlist],
       command: configDef.command,
       probeBinary: () => identityAdapter.probeBinary(),
@@ -638,6 +674,8 @@ export function bindHarnessDefinitionsForIntrospection(
         canRestrictTools: def.canRestrictTools,
         ...(def.canGatePerCall !== undefined ? { canGatePerCall: def.canGatePerCall } : {}),
         ...(def.canConfineWrites !== undefined ? { canConfineWrites: def.canConfineWrites } : {}),
+        ...(def.canRunAs !== undefined ? { canRunAs: def.canRunAs } : {}),
+        ...(def.runAs !== undefined ? { runAs: def.runAs } : {}),
         // Load-time validation judges per-list expressibility (the original per-list tool-expression work), so
         // the introspection binding must carry it — omitting it here would
         // silently demote a lattice adapter back to its conservative boolean.
@@ -675,6 +713,10 @@ export interface FakeHarnessAdapterConfig {
   canGatePerCall?: boolean;
   /** Write-confinement capability fake (issue #122); absent = cannot confine. */
   canConfineWrites?: boolean;
+  /** run_as capability fake (issue #181); absent = cannot switch users. */
+  canRunAs?: boolean;
+  /** Engine-default run_as login fake (issue #181). */
+  runAs?: string;
   /** Per-list expressibility fake (the original per-list tool-expression work); absent = boolean-only adapter. */
   canExpressTools?: (tools: readonly string[]) => boolean;
   binaryPresent?: boolean;
@@ -691,6 +733,8 @@ export function makeFakeHarnessAdapter(config: FakeHarnessAdapterConfig = {}): {
     canRestrictTools = true,
     canGatePerCall,
     canConfineWrites,
+    canRunAs,
+    runAs,
     canExpressTools,
     binaryPresent = true,
     results = [],
@@ -703,6 +747,8 @@ export function makeFakeHarnessAdapter(config: FakeHarnessAdapterConfig = {}): {
     canRestrictTools,
     ...(canGatePerCall !== undefined ? { canGatePerCall } : {}),
     ...(canConfineWrites !== undefined ? { canConfineWrites } : {}),
+    ...(canRunAs !== undefined ? { canRunAs } : {}),
+    ...(runAs !== undefined ? { runAs } : {}),
     ...(canExpressTools !== undefined ? { canExpressTools } : {}),
     async probeBinary(): Promise<BinaryProbe> {
       return { present: binaryPresent };

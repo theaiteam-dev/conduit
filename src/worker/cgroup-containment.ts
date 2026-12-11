@@ -35,6 +35,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, statfsSync
 import { join, resolve } from 'node:path';
 import { isOwnerPairGone, isPidAlive, processStartTime, tryOwnerTag } from './owner-tag';
 import { buildConfinedArgv, type SpawnWriteConfinement } from './landlock-confinement';
+import { buildRunAsArgv, RUN_AS_FAILED_CODE, withSwitchCapabilities, type RunAsSpec } from './run-as';
 
 export { processStartTime };
 
@@ -457,7 +458,17 @@ let cgroupSequence = 0;
 export interface ContainedCommand {
   argv: string[];
   cgroup: string | undefined;
+  /**
+   * Make the spawn: call `spawn`, which must spawn `argv` synchronously, and
+   * return what it returns. Under run_as (issue #181) the kernel's switch
+   * capabilities are in the ambient set for exactly that call, so the wrapper
+   * and setpriv hold them; otherwise it only calls `spawn`.
+   */
+  spawn<T>(spawn: () => T): T;
 }
+
+const plainSpawn = <T>(spawn: () => T): T => spawn();
+const switchingSpawn = <T>(spawn: () => T): T => withSwitchCapabilities(spawn);
 
 /**
  * Where Bun.spawn would look a bare command name up: the child env's PATH when
@@ -480,6 +491,15 @@ function lookupPath(env: Record<string, string | undefined> | undefined): string
  * and execs llexec, and llexec execs the command, so every process the
  * command starts is both in the cgroup and confined.
  *
+ * With `runAs` (issue #181), the command also runs through setpriv as that
+ * user (./run-as.ts builds its argv), after the cgroup wrapper and before
+ * llexec: the wrapper joins the cgroup as the kernel's user, setpriv switches
+ * and execs llexec or the command. It needs cgroup containment, because the
+ * kernel cannot signal another user's processes and `cgroup.kill` is then the
+ * only way to end them; under process-group containment it throws before
+ * anything is created. The caller must make the spawn through the returned
+ * `spawn`.
+ *
  * The command is resolved to an absolute path here, against the same PATH
  * Bun.spawn would use, because the wrapper shell would otherwise resolve it
  * against its own default PATH. A command that is not found throws the same
@@ -490,8 +510,20 @@ export function prepareContainedCommand(
   argv: readonly string[],
   spawnOptions: { cwd?: string; env?: Record<string, string | undefined> },
   confinement?: SpawnWriteConfinement,
+  runAs?: RunAsSpec,
 ): ContainedCommand {
-  if (containment.mechanism === 'process-group' && confinement === undefined) return { argv: [...argv], cgroup: undefined };
+  if (runAs !== undefined && containment.mechanism !== 'cgroup') {
+    throw Object.assign(
+      new Error(
+        `run_as '${runAs.user.name}' needs cgroup containment, because the kernel cannot end another user's ` +
+          `processes without it, and this host has only the process-group kill (${containment.reason})`,
+      ),
+      { code: RUN_AS_FAILED_CODE },
+    );
+  }
+  if (containment.mechanism === 'process-group' && confinement === undefined) {
+    return { argv: [...argv], cgroup: undefined, spawn: plainSpawn };
+  }
 
   const [command, ...args] = argv;
   if (command === undefined) throw new Error('prepareContainedCommand: empty argv');
@@ -507,11 +539,12 @@ export function prepareContainedCommand(
     }
     throw Object.assign(new Error(`Executable not found in $PATH: "${command}"`), { code: 'ENOENT' });
   }
-  const inner =
+  const confined =
     confinement !== undefined
       ? buildConfinedArgv(confinement.helper, confinement.writable, [resolved, ...args])
       : [resolved, ...args];
-  if (containment.mechanism === 'process-group') return { argv: inner, cgroup: undefined };
+  const inner = runAs !== undefined ? buildRunAsArgv(runAs, confined) : confined;
+  if (containment.mechanism === 'process-group') return { argv: inner, cgroup: undefined, spawn: plainSpawn };
 
   cgroupSequence += 1;
   const cgroup = join(containment.parent, `${CGROUP_PREFIX}${ownerTag()}-${cgroupSequence}`);
@@ -523,5 +556,6 @@ export function prepareContainedCommand(
   return {
     argv: [WRAPPER_SHELL, '-c', WRAPPER_SCRIPT, join(cgroup, 'cgroup.procs'), ...inner],
     cgroup,
+    spawn: runAs !== undefined ? switchingSpawn : plainSpawn,
   };
 }

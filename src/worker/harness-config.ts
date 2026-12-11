@@ -7,6 +7,7 @@
  */
 
 import { isAbsolute } from 'node:path';
+import { HARNESS_USER_ENV, RUN_AS_NAME_RE } from './run-as';
 
 export type HarnessConfigResult =
   | { ok: true; defs: HarnessAdapterConfigDef[] }
@@ -29,6 +30,12 @@ export interface HarnessAdapterConfigDef {
    * #29). From `_ISOLATE_CONFIG`: `1`/`true` or `0`/`false`.
    */
   isolateConfig?: boolean;
+  /**
+   * Engine-default run_as login for this adapter's calls (issue #181). From
+   * `CONDUIT_HARNESS_USER`, which applies to every configured adapter. A
+   * station's own `worker.run_as` wins.
+   */
+  runAs?: string;
 }
 
 const BOOLEAN_VALUES: Record<string, boolean> = { '1': true, true: true, '0': false, false: false };
@@ -51,6 +58,17 @@ export function parseHarnessConfig(env: Record<string, string | undefined>): Har
   }
 
   const names = splitCsv(adaptersRaw);
+
+  // Issue #181: one engine default for every adapter. Syntax only here; the
+  // login is looked up at dispatch and by `conduit doctor`.
+  const harnessUserRaw = env[HARNESS_USER_ENV];
+  let harnessUser: string | undefined;
+  if (harnessUserRaw !== undefined && harnessUserRaw.trim() !== '') {
+    harnessUser = harnessUserRaw.trim();
+    if (!RUN_AS_NAME_RE.test(harnessUser)) {
+      return { ok: false, error: `harness config: ${HARNESS_USER_ENV} "${harnessUser}" is not a valid login name` };
+    }
+  }
 
   const prefixToNames = new Map<string, string[]>();
   for (const name of names) {
@@ -142,6 +160,8 @@ export function parseHarnessConfig(env: Record<string, string | undefined>): Har
       }
       def.isolateConfig = isolate;
     }
+
+    if (harnessUser !== undefined) def.runAs = harnessUser;
 
     defs.push(def);
   }

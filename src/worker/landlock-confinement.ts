@@ -36,6 +36,7 @@
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { createRunAsTempDir, ensureRunAsOwnedDirs, removeRunAsOwnedTree, type RunAsSpec } from './run-as';
 import { CALL_TMP_PREFIX, taggedTempPrefix } from './stale-temp-dirs';
 
 /** Exit status of llexec for every failure before it execs the command. Kept in step with llexec.c. */
@@ -365,6 +366,8 @@ export interface CallTempDir {
   root: string;
   cache: string;
   state: string;
+  /** Issue #181: the user the dir belongs to when the call runs as another user; removed as them. */
+  runAs?: RunAsSpec;
 }
 
 /**
@@ -385,8 +388,23 @@ export function callTempDirEnv(dir: CallTempDir, options: { xdg: boolean }): Rec
   };
 }
 
-/** Create a fresh per-call temp dir under the OS temp dir. */
-export function createCallTempDir(): CallTempDir {
+/**
+ * Create a fresh per-call temp dir under the OS temp dir. With `runAs` (issue
+ * #181) it and its two subdirs are created as that user, who must write them.
+ */
+export function createCallTempDir(runAs?: RunAsSpec): CallTempDir {
+  if (runAs !== undefined) {
+    const owned = createRunAsTempDir(runAs, CALL_TMP_PREFIX);
+    const dir: CallTempDir = { root: owned, cache: join(owned, 'cache'), state: join(owned, 'state'), runAs };
+    try {
+      ensureRunAsOwnedDirs(runAs, [dir.cache, dir.state], { exclusive: true });
+    } catch (err) {
+      removeRunAsOwnedTree(runAs, owned);
+      throw err;
+    }
+    createdTempDirs.add(owned);
+    return dir;
+  }
   const root = mkdtempSync(join(tmpdir(), taggedTempPrefix(CALL_TMP_PREFIX)));
   try {
     const cache = join(root, 'cache');
@@ -404,6 +422,7 @@ export function createCallTempDir(): CallTempDir {
 /** Remove a dir made by createCallTempDir. Ignores a dir this module did not create. */
 export function removeCallTempDir(dir: CallTempDir): void {
   if (!createdTempDirs.has(dir.root)) return;
-  rmSync(dir.root, { recursive: true, force: true });
+  if (dir.runAs !== undefined) removeRunAsOwnedTree(dir.runAs, dir.root);
+  else rmSync(dir.root, { recursive: true, force: true });
   createdTempDirs.delete(dir.root);
 }

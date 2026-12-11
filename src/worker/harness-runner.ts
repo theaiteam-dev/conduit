@@ -40,6 +40,7 @@ import { resolve, sep } from 'node:path';
 import { existsSync, statSync } from 'node:fs';
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
 import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
+import { applyRunAsEnv, type RunAsSpec } from './run-as';
 
 /** The command + argv to spawn (no shell — array form, per the Law-lite pattern). */
 export interface HarnessCommand {
@@ -102,6 +103,12 @@ export interface HarnessRunnerConfig {
    * process-wide detection in ./cgroup-containment.ts.
    */
   containment?: Containment;
+  /**
+   * Run the command as this user (issue #181): through setpriv inside the
+   * cgroup wrapper, with HOME set to the user's home. Needs cgroup
+   * containment; see ./run-as.ts.
+   */
+  runAs?: RunAsSpec;
 }
 
 /**
@@ -256,21 +263,24 @@ export async function runHarnessProcess(
 ): Promise<HarnessSpawnResult> {
   const resolvedCwd = resolveConfinedCwd(config.projectRoot, config.cwd);
   const childEnv = {
-    ...buildHarnessChildEnv(config.envAllowlist ?? [], config.sourceEnv ?? process.env),
+    ...applyRunAsEnv(buildHarnessChildEnv(config.envAllowlist ?? [], config.sourceEnv ?? process.env), config.runAs),
     ...config.injectedEnv,
   };
 
   const containment = config.containment ?? (await resolveContainment());
-  const contained = prepareContainedCommand(containment, [cmd.command, ...cmd.args], {
-    cwd: resolvedCwd,
-    env: childEnv,
-  });
+  const contained = prepareContainedCommand(
+    containment,
+    [cmd.command, ...cmd.args],
+    { cwd: resolvedCwd, env: childEnv },
+    undefined,
+    config.runAs,
+  );
   const { cgroup } = contained;
 
   const startedAt = Date.now();
   let proc: ReturnType<typeof spawnHarness>;
   try {
-    proc = spawnHarness(contained.argv, resolvedCwd, childEnv);
+    proc = contained.spawn(() => spawnHarness(contained.argv, resolvedCwd, childEnv));
   } catch (err) {
     if (cgroup !== undefined) await removeCgroup(cgroup);
     throw err;
