@@ -8,7 +8,10 @@
  * it writes itself into another, and writing `1` to `cgroup.kill` (Linux 5.14+)
  * SIGKILLs all of them. Descendants run as the kernel's user, who can write the
  * parent cgroup, so a command that deliberately moves itself there escapes; see
- * docs/harness-containment.md.
+ * docs/harness-containment.md. A harness child run with `run_as` (issue #181,
+ * ./run-as.ts) cannot, since the parent belongs to the kernel's user, and
+ * `cgroup.kill` reaches it whatever user it runs as. That is why
+ * `prepareContainedCommand` refuses `run_as` on the process-group fallback.
  *
  * Mechanism, per spawn:
  *
