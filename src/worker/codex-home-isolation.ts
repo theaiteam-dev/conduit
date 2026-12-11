@@ -41,6 +41,11 @@ const createdHomes = new Map<string, RunAsSpec | undefined>();
  */
 export const CODEX_AUTH_ENV_VARS: readonly string[] = ['OPENAI_API_KEY', 'CODEX_API_KEY'];
 
+/** Whether an allowlisted key authenticates the child, so no auth.json is needed (issue #181's doctor notice). */
+export function codexAuthVarAllowlisted(sourceEnv: Record<string, string | undefined>, envAllowlist: readonly string[]): boolean {
+  return CODEX_AUTH_ENV_VARS.some((name) => envAllowlist.includes(name) && (sourceEnv[name] ?? '').trim().length > 0);
+}
+
 /** The operator's own codex home as the kernel sees it: CODEX_HOME, else $HOME/.codex. */
 export function operatorCodexHome(sourceEnv: Record<string, string | undefined>): string | undefined {
   const explicit = sourceEnv.CODEX_HOME;

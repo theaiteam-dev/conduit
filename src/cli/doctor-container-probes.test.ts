@@ -580,6 +580,13 @@ describe('conduit doctor: run_as (issue #181)', () => {
     expect(await main(['doctor'], makeDeps({ prereqs: [probe] }))).toBe(0);
   });
 
+  it('passes with the credentials-copy notice appended, never failing on it', async () => {
+    const probe = buildRunAsProbe(['conduit-agent'], async () => ({ ok: true, detail: 'checked' }), () => 'notice: copied');
+    expect(await probe.check()).toEqual({ ok: true, detail: 'checked; notice: copied' });
+    expect(await main(['doctor'], makeDeps({ prereqs: [probe] }))).toBe(0);
+    expect(io.lines.join('\n') + io.errors.join('\n')).toContain('notice: copied');
+  });
+
   it("lists the logins a flow's stations name", () => {
     const flow = { stations: { a: { run_as: 'x-user' }, b: {}, c: { run_as: 'y-user' } } } as unknown as FlowConfig;
     expect(flowRunAsUsers(flow)).toEqual(['x-user', 'y-user']);

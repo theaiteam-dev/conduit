@@ -63,6 +63,11 @@ function authenticatingValue(name: string, value: string | undefined): boolean {
   return USE_FLAG_VARS.has(name) ? TRUTHY_VALUES.has(trimmed.toLowerCase()) : true;
 }
 
+/** Whether an allowlisted variable authenticates the child, so no credentials file is needed (issue #181's doctor notice). */
+export function claudeAuthVarAllowlisted(sourceEnv: Record<string, string | undefined>, envAllowlist: readonly string[]): boolean {
+  return CLAUDE_AUTH_ENV_VARS.some((name) => envAllowlist.includes(name) && authenticatingValue(name, sourceEnv[name]));
+}
+
 /** The operator's own config dir as the kernel sees it: CLAUDE_CONFIG_DIR, else $HOME/.claude. */
 export function operatorClaudeConfigDir(sourceEnv: Record<string, string | undefined>): string | undefined {
   const explicit = sourceEnv.CLAUDE_CONFIG_DIR;

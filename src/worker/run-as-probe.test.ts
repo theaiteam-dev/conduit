@@ -5,7 +5,7 @@
  * run-as.container.test.ts.
  */
 import { describe, it, expect } from 'bun:test';
-import { checkRunAs, type RunAsProbeDeps } from './run-as-probe';
+import { checkRunAs, credentialCopyNotice, type RunAsProbeDeps } from './run-as-probe';
 import { SWITCH_CAPS_MISSING } from './run-as';
 
 const CAPS = 0xc0n; // CAP_SETGID (6) and CAP_SETUID (7)
@@ -92,5 +92,40 @@ describe('checkRunAs: what conduit doctor says (issue #181)', () => {
       }),
     );
     expect(ran).toBe(false);
+  });
+});
+
+describe('credentialCopyNotice: the doctor notice for copied credentials (issue #181)', () => {
+  const claude = { name: 'claude-headless', envAllowlist: ['HOME'] };
+  const codexApp = { name: 'codex-app-server', envAllowlist: ['HOME'] };
+
+  it('names each adapter that would authenticate from a copy, its file and the variables to allowlist', () => {
+    const notice = credentialCopyNotice([claude, codexApp, { name: 'codex-exec', envAllowlist: [] }], {});
+    expect(notice).toBe(
+      "notice: under run_as, claude-headless (.credentials.json; allowlist CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY), " +
+        "codex-app-server (auth.json; allowlist OPENAI_API_KEY or CODEX_API_KEY) authenticate from a copy of the operator's " +
+        'credentials file. A token the child refreshes is lost with the copy, and if the provider rotates refresh tokens ' +
+        "on use, a refresh made from the copy could leave the operator's stored login unable to refresh. Authenticate " +
+        'with an allowlisted token or key variable instead',
+    );
+  });
+
+  it('says nothing for an adapter with an allowlisted, set token or key', () => {
+    expect(
+      credentialCopyNotice(
+        [
+          { name: 'claude-headless', envAllowlist: ['CLAUDE_CODE_OAUTH_TOKEN'] },
+          { name: 'codex-app-server', envAllowlist: ['OPENAI_API_KEY'] },
+        ],
+        { CLAUDE_CODE_OAUTH_TOKEN: 't', OPENAI_API_KEY: 'k' },
+      ),
+    ).toBeUndefined();
+    // Allowlisted but unset still copies.
+    expect(credentialCopyNotice([{ name: 'agent-sdk', envAllowlist: ['ANTHROPIC_API_KEY'] }], {})).toContain('agent-sdk');
+  });
+
+  it('limits itself to the adapters named', () => {
+    expect(credentialCopyNotice([claude, codexApp], {}, ['codex-app-server'])).not.toContain('claude-headless');
+    expect(credentialCopyNotice([claude], {}, ['opencode'])).toBeUndefined();
   });
 });

@@ -26,7 +26,7 @@ import { parseWorkerMessage, serializeWorkerMessage } from '../worker/ipc-protoc
 import { startWorkerMain } from '../worker/worker-entry';
 import { protectProcessEnvironment } from './non-dumpable';
 import { HARNESS_USER_ENV, lowerSwitchCapabilities, passSwitchCapabilities } from '../worker/run-as';
-import { checkRunAs } from '../worker/run-as-probe';
+import { checkRunAs, credentialCopyNotice } from '../worker/run-as-probe';
 import { openConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
 import { validateRunId } from '../run/run-id';
 import { registerRun, computeFingerprint } from '../run/run-registry';
@@ -520,6 +520,7 @@ export function buildWriteConfinementProbe(
 export function buildRunAsProbe(
   names: readonly string[],
   check: (name: string) => Promise<{ ok: true; detail: string } | { ok: false; reason: string }> = (name) => checkRunAs(name),
+  notice: () => string | undefined = () => undefined,
 ): PrereqProbe {
   return {
     name: 'run-as',
@@ -530,9 +531,17 @@ export function buildRunAsProbe(
         if (!result.ok) return { ok: false, detail: `run_as '${name}': ${result.reason}` };
         details.push(result.detail);
       }
-      return { ok: true, detail: details.join('; ') };
+      // Issue #181: a notice, not a failure, when a child would authenticate from a copied credentials file.
+      const extra = notice();
+      return { ok: true, detail: [...details, ...(extra !== undefined ? [extra] : [])].join('; ') };
     },
   };
+}
+
+/** The credentials-copy notice for the configured adapters (issue #181), limited to `adapters` when given. */
+function runAsCredentialNotice(adapters?: readonly string[]): string | undefined {
+  const parsed = parseHarnessConfig(process.env);
+  return parsed.ok ? credentialCopyNotice(parsed.defs, process.env, adapters) : undefined;
 }
 
 /** The run_as logins a flow's harness stations name (issue #181). */
@@ -3091,7 +3100,9 @@ export function buildProductionDeps(): CliDeps {
     buildProcessContainmentProbe(),
     buildWriteConfinementProbe(),
     // Issue #181: only when an engine default is configured, so doctor's output is otherwise unchanged.
-    ...(process.env[HARNESS_USER_ENV]?.trim() ? [buildRunAsProbe([process.env[HARNESS_USER_ENV]!.trim()])] : []),
+    ...(process.env[HARNESS_USER_ENV]?.trim()
+      ? [buildRunAsProbe([process.env[HARNESS_USER_ENV]!.trim()], undefined, () => runAsCredentialNotice())]
+      : []),
     {
       name: 'model_api_key',
       check: () => {
@@ -3213,7 +3224,15 @@ export function buildProductionDeps(): CliDeps {
       buildFlowPrereqsProbe(flow.prerequisites ?? []),
       buildModelEndpointProbe(process.env.CONDUIT_BASE_URL),
       // Issue #181: the logins this flow's stations name, when any do.
-      ...(flowRunAsUsers(flow).length > 0 ? [buildRunAsProbe(flowRunAsUsers(flow))] : []),
+      ...(flowRunAsUsers(flow).length > 0
+        ? [
+            buildRunAsProbe(flowRunAsUsers(flow), undefined, () =>
+              runAsCredentialNotice(
+                Object.values(flow.stations).flatMap((s) => (s.run_as !== undefined && s.harness !== undefined ? [s.harness] : [])),
+              ),
+            ),
+          ]
+        : []),
     ],
     // Real worker pool: one Bun subprocess per dispatched card (see buildWorkerPool).
     makeWorkerPool: (args) => buildWorkerPool(args, io),

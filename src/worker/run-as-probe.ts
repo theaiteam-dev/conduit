@@ -15,6 +15,9 @@
  *      SIGTERM ignored is gone after the kernel kills the invocation.
  */
 
+import type { HarnessAdapterConfigDef } from './harness-config';
+import { claudeAuthVarAllowlisted } from './claude-config-isolation';
+import { CODEX_AUTH_ENV_VARS, codexAuthVarAllowlisted } from './codex-home-isolation';
 import { existsSync, readFileSync } from 'node:fs';
 import { killContained } from './process-group';
 import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
@@ -163,4 +166,39 @@ export async function checkRunAs(name: string, deps: RunAsProbeDeps = {}): Promi
   const ended = await (deps.endToEnd ?? probeRunAsEndToEnd)(spec, containment);
   if (!ended.ok) return ended;
   return { ok: true, detail: `${name} (uid ${spec.user.uid}, gid ${spec.user.gid}): switch and cgroup kill verified` };
+}
+
+/** Adapters whose run_as child authenticates from a copy of the operator's credentials file, and that file. */
+const COPYING_ADAPTERS: Record<string, { file: string; allowlisted: typeof claudeAuthVarAllowlisted; vars: readonly string[] }> = {
+  'claude-headless': { file: '.credentials.json', allowlisted: claudeAuthVarAllowlisted, vars: ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'] },
+  'agent-sdk': { file: '.credentials.json', allowlisted: claudeAuthVarAllowlisted, vars: ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'] },
+  'codex-app-server': { file: 'auth.json', allowlisted: codexAuthVarAllowlisted, vars: CODEX_AUTH_ENV_VARS },
+};
+
+/**
+ * The doctor notice for run_as (issue #181): which configured adapters, among
+ * `adapters` (all when absent), would authenticate their run_as child from a
+ * copy of the operator's credentials file because no token or key variable is
+ * allowlisted. A notice, not a failure: the copy works, but a token the child
+ * refreshes is lost with it. Undefined when none would.
+ */
+export function credentialCopyNotice(
+  defs: readonly HarnessAdapterConfigDef[],
+  sourceEnv: Record<string, string | undefined>,
+  adapters?: readonly string[],
+): string | undefined {
+  const copying = defs.filter(
+    (def) =>
+      (adapters === undefined || adapters.includes(def.name)) &&
+      COPYING_ADAPTERS[def.name] !== undefined &&
+      !COPYING_ADAPTERS[def.name]!.allowlisted(sourceEnv, def.envAllowlist),
+  );
+  if (copying.length === 0) return undefined;
+  const which = copying.map((def) => `${def.name} (${COPYING_ADAPTERS[def.name]!.file}; allowlist ${COPYING_ADAPTERS[def.name]!.vars.join(' or ')})`);
+  return (
+    `notice: under run_as, ${which.join(', ')} authenticate from a copy of the operator's credentials file. ` +
+    'A token the child refreshes is lost with the copy, and if the provider rotates refresh tokens on use, a ' +
+    "refresh made from the copy could leave the operator's stored login unable to refresh. Authenticate with an " +
+    'allowlisted token or key variable instead'
+  );
 }
