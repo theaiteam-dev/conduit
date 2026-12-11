@@ -58,7 +58,7 @@
  * the `*.test.ts` files.
  */
 import { describe, it, test, expect, beforeEach, afterEach } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { HarnessAdapter } from './harness-adapter';
@@ -890,6 +890,19 @@ interface RunAsFixtureResult {
   shared: string;
   siblingFiles: string[];
   invokeError: string | undefined;
+  /** As the kernel's user after the call: appending to a file the child made, and removing a tree it made. */
+  kernelModifiedChildFile: boolean;
+  kernelRemovedChildTree: boolean;
+}
+
+/** Run `fn`; false when it throws. */
+function succeeds(fn: () => void): boolean {
+  try {
+    fn();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -912,7 +925,7 @@ async function runRunAsFixture(
   writeFileSync(join(projectRoot, 'kernel.pid'), `${process.pid}\n`, { mode: 0o644 });
   chmodSync(projectRoot, 0o755);
 
-  const prepared = prepareRunAsCall({ name: user, ownedPaths: [own], declaredOutputs: [], containment: hostContainment });
+  const prepared = prepareRunAsCall({ name: user, projectRoot, ownedPaths: [own], declaredOutputs: [], containment: hostContainment });
   if (!prepared.ok) throw new Error(`run_as prerequisites missing: ${prepared.reason}`);
 
   const adapter = factory({ projectRoot, command: RUN_AS_FIXTURE });
@@ -942,6 +955,8 @@ async function runRunAsFixture(
       shared: readFileSync(join(projectRoot, 'shared.txt'), 'utf-8'),
       siblingFiles: readdirSync(sibling),
       invokeError,
+      kernelModifiedChildFile: succeeds(() => appendFileSync(join(own, 'own.txt'), 'kernel\n')),
+      kernelRemovedChildTree: succeeds(() => rmSync(join(own, 'made'), { recursive: true })) && !existsSync(join(own, 'made')),
     },
   };
 }
@@ -995,6 +1010,11 @@ function describeRunAsConformance(
         expect(f.get('secret')).toBe('denied');
         // Done when 3: the owned path is writable; the OS refuses every other write in the project root.
         expect(f.get('own_write')).toBe('ok');
+        // The child runs under umask 002, so what it makes in the owned path stays the kernel's to change and remove.
+        expect(f.get('umask')).toBe('0002');
+        expect(f.get('own_tree')).toBe('ok');
+        expect(result.kernelModifiedChildFile, "the kernel could not modify a file the child created").toBe(true);
+        expect(result.kernelRemovedChildTree, "the kernel could not remove a directory tree the child created").toBe(true);
         expect(f.get('outside_write')).toBe('denied');
         expect(f.get('shared_append')).toBe('denied');
         expect(f.get('sibling_write')).toBe('denied');

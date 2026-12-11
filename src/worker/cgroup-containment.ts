@@ -75,6 +75,14 @@ const WRAPPER_SCRIPT =
   `echo $$ > "$0" || { echo "conduit: could not join containment cgroup $0" >&2; exit ${CGROUP_JOIN_FAILED_EXIT}; }; ` +
   'exec "$@"';
 
+/**
+ * The wrapper for a run_as call (issue #181): the same, under umask 002, so a
+ * file or directory the child creates in a granted owned path (setgid, the
+ * login's group) is group-writable, and the kernel's user, a member of that
+ * group, can change and remove it afterwards. setpriv and llexec keep the umask.
+ */
+const RUN_AS_WRAPPER_SCRIPT = `umask 002; ${WRAPPER_SCRIPT}`;
+
 /** The shell the wrapper runs under. Absolute, because the child env may carry no PATH. */
 const WRAPPER_SHELL = '/bin/sh';
 
@@ -557,7 +565,7 @@ export function prepareContainedCommand(
     throw new Error(`conduit: cannot create containment cgroup ${cgroup} (${errorText(err)})`);
   }
   return {
-    argv: [WRAPPER_SHELL, '-c', WRAPPER_SCRIPT, join(cgroup, 'cgroup.procs'), ...inner],
+    argv: [WRAPPER_SHELL, '-c', runAs !== undefined ? RUN_AS_WRAPPER_SCRIPT : WRAPPER_SCRIPT, join(cgroup, 'cgroup.procs'), ...inner],
     cgroup,
     spawn: runAs !== undefined ? switchingSpawn : plainSpawn,
   };

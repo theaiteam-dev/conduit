@@ -32,6 +32,7 @@ record uid "$(id -u)"
 record gid "$(id -g)"
 record groups "$(id -G)"
 record home "$HOME"
+record umask "$(umask)"
 for field in CapInh CapPrm CapEff CapBnd CapAmb NoNewPrivs; do
   record "$field" "$(awk -v f="$field:" '$1 == f { print $2 }' /proc/self/status)"
 done
@@ -40,6 +41,8 @@ kernel=$(cat kernel.pid)
 attempt kernel_environ cat "/proc/$kernel/environ"
 attempt secret cat secret.txt
 attempt own_write sh -c 'echo own > cards/a/own.txt'
+# Left for the suite to change and remove as the kernel's user.
+attempt own_tree sh -c 'mkdir -p cards/a/made/inner && echo inner > cards/a/made/inner/f.txt'
 attempt outside_write sh -c 'echo outside > outside.txt'
 attempt shared_append sh -c 'echo appended >> shared.txt'
 attempt sibling_write sh -c 'echo sibling > cards/b/sibling.txt'
