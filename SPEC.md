@@ -1043,7 +1043,13 @@ rate-limit park does not end a session: the re-invocation resumes it. A re-invok
 after a park or a failed attempt, sends its prompt again into the resumed session, which
 already holds the earlier attempt's turn, so a keyed station's prompt must tolerate being
 seen twice. A call whose session the kernel could not store journals `lifecycle
-session-not-kept`, keeps the previously stored session, and keeps its own outcome. Sessions are not part
+session-not-kept`, keeps the previously stored session, and keeps its own outcome. A resumed
+call is billed what it added to the session: the CLI's reported session totals minus the
+totals already billed, which the kernel stores with the session, per model, token class and
+cost, floored at zero. A call that ends without reporting totals is billed nothing and leaves
+the stored totals unchanged, so the next resumed call bills what it spent. Without stored
+totals a resumed call is billed its own requests and journals `lifecycle
+session-baseline-missing`. Sessions are not part
 of the binding stamp, and a checkpoint skip on resume does not invoke the harness or touch
 the session. `conduit session drop` removes a key's session. Storage and readers are in
 [`docs/harness-containment.md`](docs/harness-containment.md).

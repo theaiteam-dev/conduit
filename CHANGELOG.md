@@ -23,7 +23,8 @@ historical context, not public releases or public repository history.
   fresh session with a `session-lost` journal event when the stored one is gone.
   A session it could not store is journaled as `session-not-kept`. A re-invoked
   call (after a rate-limit park or a failed attempt) sends its prompt again into
-  the resumed session.
+  the resumed session. A resumed call is billed only what it added, not the
+  session totals the CLI reports on resume.
   `conduit session drop <flow> <station> <key part>...` forgets a key's session.
   See `docs/harness-containment.md`.
 - The harness `usage` event carries `contextTokens`, the last request's context

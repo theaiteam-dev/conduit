@@ -780,7 +780,26 @@ treats every path in it as untrusted. Both copies keep only regular files and re
 directories: entries are inspected with `lstat`, files are opened with `O_NOFOLLOW` and
 checked on the open descriptor, and a symlink, FIFO, socket or device is skipped, never
 followed. A transcript that is not a regular file counts as no transcript. Modes are set
-only on the copies the kernel creates.
+only on the copies the kernel creates. One race remains: a directory can be swapped for a
+link between its `lstat` and the read of its entries, because Node has no `openat` walk;
+it needs a process of the child's still running after the call, which containment kills
+except for a `setsid` descendant under the process-group fallback.
+
+**How a resumed call is billed.** On `--resume` the CLI reports `modelUsage` and
+`total_cost_usd` as the whole session's running totals, earlier invocations included. The
+kernel stores a billing baseline, `baseline.json` (0600, read back under the same no-link
+rule and parsed as untrusted), beside the transcript and replaced in the same rename: what
+it has billed for the session so far. A resumed call is billed the reported totals minus
+the baseline, per model and token class and for cost, floored at zero; a model new to the
+session is billed in full. A fresh session, including the one after `session-lost`, starts
+from zero. A call that ends without a result message (a park, a timeout, a crash) reported
+nothing and is billed nothing, and it leaves the baseline as it was, so the next resumed
+call's difference includes what the interrupted turn spent. A resumed call with no readable
+baseline journals `lifecycle session-baseline-missing` and is billed its own requests (each
+assistant message's usage, once per request), which leaves out the side-task requests only
+`modelUsage` reports; its cost is the reported total scaled by its share of the reported
+tokens. The returned usage, the budget folds and the journaled usage event all get the
+billed figure. The baseline never enters the child's config dir.
 `conduit session drop <flow> <station> <key part>...` removes a key's id and files, and
 is refused while an invocation holds the key.
 
