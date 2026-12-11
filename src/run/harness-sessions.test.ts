@@ -86,6 +86,22 @@ describe('dropHarnessSession', () => {
   });
 });
 
+describe('a lease whose pid was reused', () => {
+  const recycled = { isPidAlive: () => true, processStartTime: () => 999 };
+
+  it('is taken over when the live pid started at another time than the holder recorded', () => {
+    expect(acquireHarnessSessionLease(db, REF, 111, 20, alive).acquired).toBe(true);
+    // Another process now has pid 111, started later: the recorded holder is gone.
+    expect(acquireHarnessSessionLease(db, REF, 222, 21, recycled)).toMatchObject({ acquired: true });
+  });
+
+  it('is not taken over while the pid still has the recorded start time, and drop refuses it too', () => {
+    acquireHarnessSessionLease(db, REF, 111, 20, alive);
+    expect(acquireHarnessSessionLease(db, REF, 222, 21, alive)).toMatchObject({ acquired: false, holderPid: 111 });
+    expect(dropHarnessSession(db, REF, recycled)).toMatchObject({ dropped: true });
+  });
+});
+
 describe('dropHarnessSession removeFiles', () => {
   it('runs inside the write transaction, for a known key and for one with no row', () => {
     const inTx: boolean[] = [];

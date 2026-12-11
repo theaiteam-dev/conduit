@@ -75,6 +75,8 @@ function resolveSessionKey(args: PrepareHarnessSessionArgs): { ok: true; parts: 
   let doc: unknown;
   try {
     const path = resolveInputPath(inputName, projectRoot, ownedPaths, stationConfig.input_scope?.owned_dir);
+    // Synchronous on purpose: a station input is a small JSON document, and the key must be known before the
+    // lease is asked for, with nothing else running in between.
     doc = JSON.parse(readFileSync(path, 'utf-8'));
   } catch (e) {
     return { ok: false, reason: `cannot read its session key from input '${inputName}': ${(e as Error).message}` };

@@ -162,3 +162,25 @@ describe('OwnRequestUsage.bill across several result messages', () => {
     expect(second.modelUsage['a']!.outputTokens).toBe(120);
   });
 });
+
+describe('OwnRequestUsage.bill cost scaling', () => {
+  const msgUsage = { input_tokens: 50, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+
+  it('bills no cost when the result has no usable token breakdown, rather than the whole reported total', () => {
+    const own = new OwnRequestUsage();
+    own.add({ type: 'assistant', message: { id: 'm1', model: 'a', usage: msgUsage } });
+    for (const result of [{ total_cost_usd: 9 }, { total_cost_usd: 9, usage: 'bad' }]) {
+      const billed = own.bill(result) as { total_cost_usd: number; modelUsage: Record<string, Record<string, number>> };
+      expect(billed.total_cost_usd).toBe(0);
+      expect(billed.modelUsage['a']!.costUSD).toBe(0);
+    }
+  });
+
+  it('never bills more than the reported total when the messages sum to more tokens than the result reports', () => {
+    const own = new OwnRequestUsage();
+    own.add({ type: 'assistant', message: { id: 'm1', model: 'a', usage: msgUsage } });
+    const reported = { total_cost_usd: 3, usage: { input_tokens: 10, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } };
+    const billed = own.bill(reported) as { total_cost_usd: number };
+    expect(billed.total_cost_usd).toBe(3);
+  });
+});

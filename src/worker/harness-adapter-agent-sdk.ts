@@ -666,7 +666,8 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           session !== undefined &&
           result?.subtype !== 'success' &&
           RESUME_REFUSED_RE.test(
-            [st.stderrTail, iteratorError instanceof Error ? iteratorError.message : String(iteratorError ?? ''), result?.result ?? '',
+            // Not `result.result`: that is the agent's own text, which may quote the phrase.
+            [st.stderrTail, iteratorError instanceof Error ? iteratorError.message : String(iteratorError ?? ''),
               JSON.stringify((result as { errors?: unknown } | null)?.errors ?? '')].join('\n'),
           )
         ) {

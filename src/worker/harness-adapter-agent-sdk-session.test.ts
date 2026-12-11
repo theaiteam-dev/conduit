@@ -28,6 +28,8 @@ type Msg = Record<string, unknown>;
 interface FakeCliOptions {
   /** Refuse every resume with the real CLI's message, whatever is on disk. */
   refuseResume?: boolean;
+  /** Fail the call with an error result whose agent text quotes the CLI's refusal phrase. */
+  quotesRefusal?: boolean;
   /** After writing the transcript, end the call on a provider rate limit. */
   rateLimit?: boolean;
   /** Remove the transcript before the result, so the config dir holds none for the reported id. */
@@ -85,6 +87,13 @@ function fakeCli(opts: FakeCliOptions = {}): { query: AgentSdkQueryFn; seen: Opt
           usage: { input_tokens: 3, cache_read_input_tokens: contextTokens, cache_creation_input_tokens: 7, output_tokens: 2 },
         },
       };
+      if (opts.quotesRefusal === true) {
+        yield {
+          ...resultFor(id, answer), is_error: true, subtype: 'error_during_execution',
+          result: 'The CLI said: No conversation found with session ID: abc',
+        };
+        throw new Error('Claude Code returned an error result: the agent failed');
+      }
       if (opts.rateLimit === true) {
         yield {
           type: 'rate_limit_event',
@@ -264,6 +273,19 @@ describe('agent-sdk keyed session: a session that cannot be resumed (issue #180)
     expect(storedSessionPresent(storeDir, second.reported[0]!)).toBe(true);
     expect(storedSessionPresent(storeDir, oldId)).toBe(false);
     expect(cli.configDirs.every((d) => !existsSync(d))).toBe(true);
+  });
+});
+
+describe('agent-sdk keyed session: the refusal phrase in the agent\'s own text (issue #180)', () => {
+  it('does not retry in a fresh session when only the result text quotes the refusal', async () => {
+    const first = binding();
+    await adapterFor(fakeCli().query).invoke(call('remember zebra', first.session));
+    const oldId = first.reported[0]!;
+    const cli = fakeCli({ quotesRefusal: true });
+    const events: HarnessEvent[] = [];
+    await adapterFor(cli.query).invoke(call('repeat the word', binding(oldId).session, events)).catch(() => undefined);
+    expect(cli.seen).toHaveLength(1);
+    expect(events.some((e) => e.type === 'lifecycle' && e.phase === 'session-lost')).toBe(false);
   });
 });
 

@@ -161,6 +161,7 @@ describe('a resumed session is billed for what the call added (issue #180)', () 
     const cli = fakeCli([
       { requests: [req(100, 10, 0, 500)] },
       { requests: [req(5, 20, 500, 40), req(6, 30, 540, 50)] },
+      { requests: [req(1, 1)] },
     ]);
     const first = await invoke(cli, undefined);
     expect(first.usage!.tokens).toBe(610);
@@ -180,8 +181,9 @@ describe('a resumed session is billed for what the call added (issue #180)', () 
     expect(ev[0]!.costUsd).toBeCloseTo(1191 * PRICE, 12);
     expect(phases(second.events)).toEqual(['start', 'end']);
 
-    // A third call is billed against the second's totals, not the first's.
-    const third = await invoke(fakeCli([{ requests: [req(1, 1)] }]), id);
+    // A third call, on the same CLI whose session totals keep growing, is billed against the second's totals.
+    const third = await invoke(cli, id);
+    expect(cli.seen[2]!.resume).toBe(id);
     expect(third.usage!.tokens).toBe(2);
   });
 
