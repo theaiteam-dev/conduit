@@ -169,6 +169,27 @@ describe('harnessEventRow', () => {
   });
 });
 
+describe('usage rows carry the context size (issue #180)', () => {
+  const stamp = { seq: 2, attempt: 0, invocationId: 'inv-x' };
+  const breakdown = { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 3, cacheCreationInputTokens: 4 };
+
+  it('copies contextTokens onto the row, and omits it when the event has none', () => {
+    expect(harnessEventRow({ type: 'usage', tokens: 10, breakdown, contextTokens: 8, ...stamp }, SCOPE, 5)).toMatchObject({
+      kind: 'usage',
+      contextTokens: 8,
+    });
+    expect(harnessEventRow({ type: 'usage', tokens: 10, breakdown, ...stamp }, SCOPE, 5)).not.toHaveProperty('contextTokens');
+  });
+
+  it('prints the context size beside the tokens', () => {
+    expect(formatHarnessEvent(storedEvent({ kind: 'usage', tokens: 10, contextTokens: 8 }))).toContain('tokens=10 context=8');
+  });
+
+  it('prints a session-lost lifecycle row by its phase', () => {
+    expect(formatHarnessEvent(storedEvent({ kind: 'lifecycle', phase: 'session-lost' }))).toContain('lifecycle session-lost');
+  });
+});
+
 describe('pathFromToolInput', () => {
   it('reads file_path, notebook_path or path, and nothing else', () => {
     expect(pathFromToolInput({ file_path: '/a', content: 'x' })).toBe('/a');
@@ -198,7 +219,7 @@ function storedEvent(over: Partial<StoredHarnessEvent> & Pick<StoredHarnessEvent
   return {
     runId: 'r1', cardId: 'c1', station: 'coder', attempt: 0, invocationId: 'inv-a', seq: 0, atMs: 5,
     toolCallId: null, toolName: null, path: null, exitCode: null, isError: null,
-    tokens: null, breakdown: null, costUsd: null, rateLimitStatus: null, rateLimitWindows: null, phase: null,
+    tokens: null, breakdown: null, costUsd: null, contextTokens: null, rateLimitStatus: null, rateLimitWindows: null, phase: null,
     decision: null, gateCode: null, agentId: null, reason: null,
     ...over,
   };

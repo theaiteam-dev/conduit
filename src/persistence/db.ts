@@ -453,6 +453,9 @@ CREATE TABLE IF NOT EXISTS harness_events (
   cache_read_input_tokens      INTEGER,
   cache_creation_input_tokens  INTEGER,
   cost_usd                     REAL,
+  -- Issue #180: on usage, the context size of the invocation's last
+  -- main-thread request (uncached input + cache reads + cache writes).
+  context_tokens               INTEGER,
   rate_limit_status            TEXT,
   rate_limit_windows_json      TEXT,
   phase                        TEXT,
@@ -720,9 +723,11 @@ export interface HarnessEventRowInput {
   tokens?: number;
   breakdown?: UsageBreakdown;
   costUsd?: number;
+  /** On usage (issue #180): the context size of the last main-thread request. */
+  contextTokens?: number;
   rateLimitStatus?: string;
   rateLimitWindows?: RateLimitWindow[];
-  /** On lifecycle: start, end, timeout or idle-timeout. */
+  /** On lifecycle: start, end, timeout, idle-timeout or session-lost. */
   phase?: string;
   /** On gate-decision (issue #21): the gate's answer, its code, the subagent id, and a sanitised reason. */
   decision?: string;
@@ -749,6 +754,7 @@ export interface StoredHarnessEvent {
   tokens: number | null;
   breakdown: UsageBreakdown | null;
   costUsd: number | null;
+  contextTokens: number | null;
   rateLimitStatus: string | null;
   rateLimitWindows: RateLimitWindow[] | null;
   phase: string | null;
@@ -1067,6 +1073,7 @@ interface RawHarnessEventRow {
   cache_read_input_tokens: number | null;
   cache_creation_input_tokens: number | null;
   cost_usd: number | null;
+  context_tokens: number | null;
   rate_limit_status: string | null;
   rate_limit_windows_json: string | null;
   phase: string | null;
@@ -1768,12 +1775,12 @@ class ConduitDBImpl implements ConduitDB {
            (run_id, card_id, station, attempt, invocation_id, seq, kind,
             tool_call_id, tool_name, path, exit_code, is_error,
             tokens, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cost_usd,
-            rate_limit_status, rate_limit_windows_json, phase, decision, gate_code, agent_id, reason, at_ms)
+            context_tokens, rate_limit_status, rate_limit_windows_json, phase, decision, gate_code, agent_id, reason, at_ms)
          VALUES
            ($run_id, $card_id, $station, $attempt, $invocation_id, $seq, $kind,
             $tool_call_id, $tool_name, $path, $exit_code, $is_error,
             $tokens, $input_tokens, $output_tokens, $cache_read_input_tokens, $cache_creation_input_tokens, $cost_usd,
-            $rate_limit_status, $rate_limit_windows_json, $phase, $decision, $gate_code, $agent_id, $reason, $at_ms)`,
+            $context_tokens, $rate_limit_status, $rate_limit_windows_json, $phase, $decision, $gate_code, $agent_id, $reason, $at_ms)`,
       ));
     const params = {
       $run_id: event.runId,
@@ -1794,6 +1801,7 @@ class ConduitDBImpl implements ConduitDB {
       $cache_read_input_tokens: event.breakdown?.cacheReadInputTokens ?? null,
       $cache_creation_input_tokens: event.breakdown?.cacheCreationInputTokens ?? null,
       $cost_usd: event.costUsd ?? null,
+      $context_tokens: event.contextTokens ?? null,
       $rate_limit_status: event.rateLimitStatus ?? null,
       $rate_limit_windows_json: event.rateLimitWindows === undefined ? null : JSON.stringify(event.rateLimitWindows),
       $phase: event.phase ?? null,
@@ -1812,7 +1820,7 @@ class ConduitDBImpl implements ConduitDB {
         `SELECT run_id, card_id, station, attempt, invocation_id, seq, kind,
                 tool_call_id, tool_name, path, exit_code, is_error,
                 tokens, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cost_usd,
-                rate_limit_status, rate_limit_windows_json, phase, decision, gate_code, agent_id, reason, at_ms
+                context_tokens, rate_limit_status, rate_limit_windows_json, phase, decision, gate_code, agent_id, reason, at_ms
          FROM harness_events
          WHERE run_id = $run_id AND card_id = $card_id
          ORDER BY id ASC`,
@@ -1843,6 +1851,7 @@ class ConduitDBImpl implements ConduitDB {
               cacheCreationInputTokens: r.cache_creation_input_tokens ?? 0,
             },
       costUsd: r.cost_usd,
+      contextTokens: r.context_tokens,
       rateLimitStatus: r.rate_limit_status,
       rateLimitWindows:
         r.rate_limit_windows_json === null
@@ -3273,6 +3282,8 @@ export function openConduitDB({
     'ALTER TABLE harness_events ADD COLUMN gate_code TEXT',
     'ALTER TABLE harness_events ADD COLUMN agent_id TEXT',
     'ALTER TABLE harness_events ADD COLUMN reason TEXT',
+    // Issue #180: the usage event's context size. Nullable, no backfill.
+    'ALTER TABLE harness_events ADD COLUMN context_tokens INTEGER',
   ]) {
     try {
       journalDb.exec(column);
