@@ -46,6 +46,8 @@ export interface RunAsProbeDeps extends ResolveRunAsDeps {
   /** The kernel's supplementary and primary groups. */
   groups?: () => number[];
   /** Run step 5. Injected by tests that cannot switch users. */
+  /** Whether /proc can be read. Injected by tests of the host without one. */
+  procPresent?: () => boolean;
   endToEnd?: (spec: RunAsSpec, containment: Containment & { mechanism: 'cgroup' }) => Promise<{ ok: true } | { ok: false; reason: string }>;
 }
 
@@ -186,7 +188,7 @@ export async function checkRunAs(name: string, deps: RunAsProbeDeps = {}): Promi
         `cannot make a card's owned paths writable by that user`,
     };
   }
-  if (!existsSync('/proc/self/status') && deps.endToEnd === undefined) {
+  if (!(deps.procPresent ?? (() => existsSync('/proc/self/status')))() && deps.endToEnd === undefined) {
     return { ok: false, reason: 'no /proc to check the probe process against' };
   }
   const ended = await (deps.endToEnd ?? probeRunAsEndToEnd)(spec, containment);

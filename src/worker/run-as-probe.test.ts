@@ -130,6 +130,15 @@ describe('credentialCopyNotice: the doctor notice for copied credentials (issue 
   });
 });
 
+describe('checkRunAs on a host without /proc (issue #181)', () => {
+  it('fails closed, naming why, rather than reporting a switch it could not check', async () => {
+    expect(await checkRunAs('conduit-agent', host({ endToEnd: undefined, procPresent: () => false }))).toEqual({
+      ok: false,
+      reason: 'no /proc to check the probe process against',
+    });
+  });
+});
+
 describe('the end-to-end probe helpers (issue #181)', () => {
   it('reads the pid only from a complete first line, so a chunk that ends inside the digits is not a pid', () => {
     expect(parseProbePid('1234\n')).toBe(1234);

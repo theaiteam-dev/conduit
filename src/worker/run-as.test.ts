@@ -538,7 +538,7 @@ describeOnLinux('prepareContainedCommand with run_as under cgroup containment', 
   it('makes the spawn with the switch capabilities, refusing to spawn when they cannot be raised', () => {
     // The case needs a test process without the switch capabilities (root, or the deployment's user, has them).
     const held = readCapabilitySets();
-    if (held !== undefined && holdsSwitchCapabilities(held) && process.getuid?.() === 0) {
+    if (held !== undefined && holdsSwitchCapabilities(held)) {
       process.stderr.write('run-as.test.ts: skipping the refused-spawn case: this process can raise CAP_SETUID and CAP_SETGID\n');
       return;
     }
