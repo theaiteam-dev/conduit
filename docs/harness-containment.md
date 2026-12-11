@@ -751,8 +751,9 @@ into the call's run-scoped `CLAUDE_CONFIG_DIR`, so the child reads its own sessi
 and copies the transcript back when the call ends; the run-scoped dir is deleted as for
 any isolated call. A keyed call always gets a run-scoped config dir, whatever
 `CONDUIT_HARNESS_AGENT_SDK_ISOLATE_CONFIG` says, so it loads no operator plugin, user
-agent, user settings or user `CLAUDE.md`. Running the child as a different OS user
-(`run_as`, issue #181) changes who owns these files and is described with that option.
+agent, user settings or user `CLAUDE.md`. Keyed sessions are not supported when the child
+runs as a different OS user (`run_as`): the kernel cannot read a config dir another user
+owns. That case is tracked in issue #182.
 
 **What resuming carries.** A resumed session replays every earlier turn for the key.
 Text a previous call took in, such as an issue body, is part of every later call's

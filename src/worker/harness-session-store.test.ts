@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   ensureHarnessSessionDir, harnessSessionDir, harnessSessionsRoot, isValidSessionId, persistSession,
-  removeHarnessSessionDir, stageStoredSession, storedSessionPresent, swapInSession,
+  removeHarnessSessionDir, readStoredBaselineText, recoverInterruptedSwap, stageStoredSession, storedSessionPresent, swapInSession,
 } from './harness-session-store';
 
 let scratch: string;
@@ -292,5 +292,72 @@ describe('swapInSession (issue #180)', () => {
         chmodSync(join(scratch, n, 'locked'), 0o700);
       }
     }
+  });
+});
+
+describe('recoverInterruptedSwap (issue #180)', () => {
+  it('moves the previous session back when a swap died between its renames, and removes dead leftovers', () => {
+    const store = join(scratch, 'store');
+    mkdirSync(join(store, 'session.old-aa'), { recursive: true });
+    writeFileSync(join(store, 'session.old-aa', 'marker'), 'previous');
+    mkdirSync(join(store, 'session.new-bb'));
+    recoverInterruptedSwap(store);
+    expect(readFileSync(join(store, 'session', 'marker'), 'utf-8')).toBe('previous');
+    expect(readdirSync(store)).toEqual(['session']);
+  });
+
+  it('leaves a present session alone and only removes the leftovers', () => {
+    const store = join(scratch, 'store');
+    mkdirSync(join(store, 'session'), { recursive: true });
+    writeFileSync(join(store, 'session', 'marker'), 'current');
+    mkdirSync(join(store, 'session.old-aa'));
+    recoverInterruptedSwap(store);
+    expect(readFileSync(join(store, 'session', 'marker'), 'utf-8')).toBe('current');
+    expect(readdirSync(store)).toEqual(['session']);
+  });
+
+  it('does nothing for a directory that is missing or clean', () => {
+    recoverInterruptedSwap(join(scratch, 'nowhere'));
+    const store = join(scratch, 'clean');
+    mkdirSync(store);
+    recoverInterruptedSwap(store);
+    expect(readdirSync(store)).toEqual([]);
+  });
+});
+
+describe('persistSession with a baseline (issue #180)', () => {
+  it('writes baseline.json beside the transcript with mode 0600, and readStoredBaselineText reads it back', () => {
+    const config = configDirWith(ID, 'turn 1');
+    const store = join(scratch, 'store');
+    mkdirSync(store);
+    expect(persistSession(config, store, ID, '{"sessionId":"x"}\n')).toBe(true);
+    expect(readdirSync(join(store, 'session')).sort()).toEqual(['baseline.json', 'projects']);
+    expect(statSync(join(store, 'session', 'baseline.json')).mode & 0o777).toBe(0o600);
+    expect(readStoredBaselineText(store)).toBe('{"sessionId":"x"}\n');
+  });
+
+  it('replaces the previous baseline with the new one in the same swap', () => {
+    const config = configDirWith(ID, 'turn 1');
+    const store = join(scratch, 'store');
+    mkdirSync(store);
+    persistSession(config, store, ID, 'first\n');
+    persistSession(config, store, ID, 'second\n');
+    expect(readStoredBaselineText(store)).toBe('second\n');
+    expect(readdirSync(store)).toEqual(['session']);
+  });
+
+  it('reads no baseline when there is none, when it is a link, or when it is far too large', () => {
+    const config = configDirWith(ID, 'turn 1');
+    const store = join(scratch, 'store');
+    mkdirSync(store);
+    persistSession(config, store, ID);
+    expect(readStoredBaselineText(store)).toBeUndefined();
+    const target = join(scratch, 'elsewhere.json');
+    writeFileSync(target, 'secret');
+    symlinkSync(target, join(store, 'session', 'baseline.json'));
+    expect(readStoredBaselineText(store)).toBeUndefined();
+    rmSync(join(store, 'session', 'baseline.json'));
+    writeFileSync(join(store, 'session', 'baseline.json'), 'x'.repeat(70 * 1024));
+    expect(readStoredBaselineText(store)).toBeUndefined();
   });
 });

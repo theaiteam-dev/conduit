@@ -210,9 +210,12 @@ describe('agent-sdk keyed session: two invocations with one key (issue #180)', (
     const cli = fakeCli();
     const first = binding();
     await adapterFor(cli.query).invoke(call('remember zebra', first.session));
-    const files = readdirSync(join(storeDir, 'session', 'projects'), { recursive: true }) as string[];
+    // The complement, exactly: nothing else from the config dir (plugins, settings, credentials) is kept.
+    expect(readdirSync(storeDir).sort()).toEqual(['key.json', 'session']);
+    expect(readdirSync(join(storeDir, 'session')).sort()).toEqual(['baseline.json', 'projects']);
+    const files = (readdirSync(join(storeDir, 'session', 'projects'), { recursive: true }) as string[]).map(String);
+    expect(files).toHaveLength(2);
     expect(files.filter((f) => f.endsWith('.jsonl'))).toEqual([expect.stringContaining(`${first.reported[0]}.jsonl`)]);
-    expect(existsSync(join(storeDir, 'key.json'))).toBe(true);
   });
 });
 

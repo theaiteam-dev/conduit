@@ -304,6 +304,7 @@ CREATE INDEX IF NOT EXISTS idx_run_pass_events_run ON run_pass_events(run_id, pa
 -- length of one invocation, so two invocations never use one key at once; the
 -- holder is identified as for the run lease (pid and process start time).
 -- The session's files live on disk (worker/harness-session-store.ts).
+-- updated_at and lease_acquired_at are epoch seconds, as the run lease's are.
 CREATE TABLE IF NOT EXISTS harness_sessions (
   flow              TEXT NOT NULL,
   station           TEXT NOT NULL,
@@ -3040,7 +3041,6 @@ export function openConduitDB({
       )
     `);
 
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   if (needsV6ToV7Migration) {
@@ -3065,7 +3065,6 @@ export function openConduitDB({
         if (!msg.includes('duplicate column name')) throw err;
       }
     }
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   if (needsV7ToV8Migration) {
@@ -3086,7 +3085,6 @@ export function openConduitDB({
       const msg = err instanceof Error ? err.message : String(err);
       if (!msg.includes('duplicate column name')) throw err;
     }
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   if (needsV8ToV9Migration) {
@@ -3109,7 +3107,6 @@ export function openConduitDB({
         if (!msg.includes('duplicate column name') && !msg.includes('no such table')) throw err;
       }
     }
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   if (needsV9ToV10Migration) {
@@ -3136,7 +3133,6 @@ export function openConduitDB({
       const msg = err instanceof Error ? err.message : String(err);
       if (!msg.includes('no such table')) throw err;
     }
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   if (needsV10ToV11Migration) {
@@ -3159,7 +3155,6 @@ export function openConduitDB({
       );
       CREATE INDEX IF NOT EXISTS idx_run_pass_events_run ON run_pass_events(run_id, pass);
     `);
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   if (needsV11ToV12Migration) {
@@ -3172,7 +3167,6 @@ export function openConduitDB({
       const msg = err instanceof Error ? err.message : String(err);
       if (!msg.includes('duplicate column name')) throw err;
     }
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   if (needsV12ToV13Migration) {
@@ -3191,6 +3185,9 @@ export function openConduitDB({
         PRIMARY KEY (flow, station, session_key)
       );
     `);
+    // The only stamp on the migration ladder. Every migratable DB passes through this branch, and stamping in an
+    // earlier branch would mark the DB current before the later migrations ran, so an interrupted upgrade would
+    // never be retried.
     stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 

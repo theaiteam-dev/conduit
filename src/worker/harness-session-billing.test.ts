@@ -61,3 +61,27 @@ describe('OwnRequestUsage.bill per-model cost', () => {
     expect(b).toBeGreaterThan(a);
   });
 });
+
+describe('OwnRequestUsage.bill when assistant messages carry partial output counts', () => {
+  it('bills the output the result reports for this call, not the fraction the messages carried', () => {
+    const own = new OwnRequestUsage();
+    own.add({ type: 'assistant', message: { id: 'm1', model: 'a', usage: { input_tokens: 10, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } });
+    own.add({ type: 'assistant', message: { id: 'm2', model: 'a', usage: { input_tokens: 20, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } });
+    // The session's modelUsage holds earlier calls too; only `usage` is this call's.
+    const result = {
+      total_cost_usd: 1,
+      usage: { input_tokens: 20, output_tokens: 720, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      modelUsage: { a: { inputTokens: 500, outputTokens: 9000, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 } },
+    };
+    const billed = own.bill(result) as { modelUsage: Record<string, Record<string, number>> };
+    expect(billed.modelUsage['a']!.inputTokens).toBe(30);
+    expect(billed.modelUsage['a']!.outputTokens).toBe(720);
+  });
+
+  it('keeps the messages\' own output when it is already the larger', () => {
+    const own = new OwnRequestUsage();
+    own.add(assistant('m1', 'a'));
+    const billed = own.bill({ total_cost_usd: 1, usage: { ...usage, output_tokens: 1 } }) as { modelUsage: Record<string, Record<string, number>> };
+    expect(billed.modelUsage['a']!.outputTokens).toBe(2);
+  });
+});

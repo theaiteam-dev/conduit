@@ -273,6 +273,33 @@ export function persistSession(
 }
 
 /**
+ * Finish a swap a crash interrupted. A process that died between the two
+ * renames of `swapInSession` leaves no `session/` and the previous one under
+ * `session.old-*`: the newest of those is moved back, and the leftovers of
+ * dead swaps (`session.old-*`, `session.new-*`) are removed. Call it while
+ * holding the key's lease, so no swap of this key is running.
+ */
+export function recoverInterruptedSwap(dir: string): void {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  const leftovers = names.filter((n) => n.startsWith(`${SESSION_SUBDIR}.old-`) || n.startsWith(`${SESSION_SUBDIR}.new-`));
+  if (leftovers.length === 0) return;
+  const current = join(dir, SESSION_SUBDIR);
+  const keep = existsSync(current)
+    ? undefined
+    : leftovers
+        .filter((n) => n.startsWith(`${SESSION_SUBDIR}.old-`))
+        .map((n) => ({ n, t: lstatSync(join(dir, n), { throwIfNoEntry: false })?.mtimeMs ?? 0 }))
+        .sort((a, b) => b.t - a.t)[0]?.n;
+  if (keep !== undefined) renameSync(join(dir, keep), current);
+  for (const n of leftovers) if (n !== keep) rmSync(join(dir, n), { recursive: true, force: true });
+}
+
+/**
  * Put `staging` in place of `current`. The old session is moved aside first and
  * moved back when the second rename fails, so a failure leaves the old session
  * where it was. Removing the old copy after the swap is cleanup: its failure

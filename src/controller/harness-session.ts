@@ -27,7 +27,7 @@ import type { FlowConfig, StationConfig } from '../types/kernel';
 import type { HarnessSessionBinding } from '../worker/harness-adapter';
 import { resolveInputPath } from '../flow/resolve-input';
 import { resolveRunKey } from '../ingress/run-key';
-import { ensureHarnessSessionDir, harnessSessionDir, harnessSessionsRoot } from '../worker/harness-session-store';
+import { ensureHarnessSessionDir, harnessSessionDir, harnessSessionsRoot, recoverInterruptedSwap } from '../worker/harness-session-store';
 import type { LeaseLiveness } from '../run/run-lock';
 import {
   acquireHarnessSessionLease, harnessSessionKeyJson, readHarnessSession, recordHarnessSessionId,
@@ -122,6 +122,13 @@ export async function prepareHarnessSession(args: PrepareHarnessSessionArgs): Pr
     await sleep(SESSION_LEASE_POLL_MS);
   }
 
+  // Holding the lease: finish a swap an earlier process died in, before the session is read.
+  try {
+    recoverInterruptedSwap(storeDir);
+  } catch {
+    /* a session that cannot be recovered is started fresh and journaled as session-lost */
+  }
+
   let released = false;
   return {
     ok: true,
@@ -133,7 +140,7 @@ export async function prepareHarnessSession(args: PrepareHarnessSessionArgs): Pr
         return {
           storeDir,
           ...(resumeId !== undefined ? { resumeId } : {}),
-          onSessionId: (id) => recordHarnessSessionId(db, ref, id, nowMs()),
+          onSessionId: (id) => recordHarnessSessionId(db, ref, id, Math.floor(nowMs() / 1000)),
         };
       },
       release(): void {

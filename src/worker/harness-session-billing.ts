@@ -178,6 +178,29 @@ export class OwnRequestUsage {
         ownTokens += totals[c];
       }
     }
+    // The `usage` an assistant message carries is the request's usage as it started streaming, so its output
+    // count can be a fraction of what the request produced. The result's own `usage` is this call's, not the
+    // session's (issue #108), so when it reports more output than the requests sum to, the difference is billed
+    // too, on the model that made the most requests' worth of tokens. `modelUsage` is not used for this: on a
+    // resumed call it holds the whole session.
+    const resultUsage = isObject(result.usage) ? result.usage : undefined;
+    const resultOutput = resultUsage !== undefined && isCount(resultUsage.output_tokens) ? resultUsage.output_tokens : 0;
+    const ownOutput = Object.values(byModel).reduce((acc, m) => acc + m.outputTokens, 0);
+    if (resultOutput > ownOutput) {
+      let largest: string | undefined;
+      let largestTokens = -1;
+      for (const [model, m] of Object.entries(byModel)) {
+        const t = CLASSES.reduce((acc, c) => acc + m[c], 0);
+        if (t > largestTokens) {
+          largest = model;
+          largestTokens = t;
+        }
+      }
+      if (largest !== undefined) {
+        byModel[largest]!.outputTokens += resultOutput - ownOutput;
+        ownTokens += resultOutput - ownOutput;
+      }
+    }
     const reported = claudeResultBreakdown(result);
     const reportedTokens =
       reported === undefined ? 0 : CLASSES.reduce((acc, c) => acc + reported[c], 0);
