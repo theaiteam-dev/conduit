@@ -1,0 +1,640 @@
+/**
+ * Run a harness child as a different OS user from the kernel (issue #181).
+ *
+ * A harness child that runs as the kernel's user can read every file that user
+ * can, reach any unix socket that authenticates by that uid, and change every
+ * file the deterministic stations write. With `run_as` (a station's
+ * `worker.run_as`, or the engine default `CONDUIT_HARNESS_USER`) the adapter's
+ * spawn switches to another login immediately before the CLI runs.
+ *
+ * The switch. The child is started through `setpriv` (util-linux), chained
+ * inside the cgroup wrapper (./cgroup-containment.ts `prepareContainedCommand`)
+ * and before llexec when the call is write-confined:
+ *
+ *   /bin/sh -c 'join cgroup; exec "$@"' <procs> setpriv --reuid --regid
+ *     --init-groups --inh-caps=-all --ambient-caps=-all --no-new-privs --
+ *     [llexec <writable> --] <cli> ...
+ *
+ * setpriv sets the real, effective and saved uid and gid, the login's
+ * supplementary groups, clears the inheritable and ambient capability sets and
+ * sets no_new_privs, then execs. The CLI therefore starts with empty
+ * permitted, effective, inheritable and ambient sets, and no_new_privs stops it
+ * gaining any through a setuid or file-capability binary.
+ *
+ * Where setpriv gets CAP_SETUID and CAP_SETGID. The kernel is not root. The
+ * deployment starts it with both capabilities in its permitted, inheritable and
+ * ambient sets (`setpriv --inh-caps=+setuid,+setgid --ambient-caps=+setuid,+setgid`).
+ * An ambient capability is handed to every program a process execs, so at
+ * start the kernel lowers those two from its ambient set
+ * (`lowerSwitchCapabilities`): its deterministic stations, harness calls
+ * without run_as and every other child then start with none. Around the one
+ * synchronous spawn that needs them, `withSwitchCapabilities` raises them into
+ * the ambient set and lowers them again before returning. Capabilities are
+ * per thread, and the spawn is made by the thread that raised them.
+ *
+ * Termination. A process of another user cannot be signalled by an
+ * unprivileged kernel, so `run_as` requires cgroup containment: `cgroup.kill`
+ * is written by the kernel, which owns the invocation's cgroup, and it kills
+ * every process in the cgroup whatever its uid. The process-group kill is
+ * still sent and fails with EPERM, which is ignored as before. The child cannot
+ * leave the cgroup either: moving a process needs write access to the parent
+ * cgroup's `cgroup.procs`, which belongs to the kernel's user.
+ *
+ * Files the child must own. Without CAP_CHOWN the kernel cannot give a file to
+ * another user, so a run-scoped dir the child writes (a constructed config
+ * dir, a per-call temp dir) is created by a short helper that runs as the
+ * target user through the same switch (`ensureRunAsOwnedDirs`), and removed
+ * the same way (`removeRunAsOwnedTree`). A credentials file the child needs is
+ * copied into such a dir by the kernel, which can read it, through the same
+ * helper (`writeRunAsOwnedFile`): a link would need the operator's file to be
+ * readable by the target user.
+ *
+ * Linux only.
+ */
+
+import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, chownSync, existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import type { Containment } from './cgroup-containment';
+import { taggedTempPrefix } from './stale-temp-dirs';
+
+/** A login the kernel can switch a child to. */
+export interface RunAsUser {
+  name: string;
+  uid: number;
+  gid: number;
+  home: string;
+}
+
+/** What a spawn needs to switch: the login and the setpriv binary that performs the switch. */
+export interface RunAsSpec {
+  user: RunAsUser;
+  setpriv: string;
+}
+
+/**
+ * Login names `run_as` accepts: the portable shadow-utils set, a lowercase
+ * letter or underscore, then letters, digits, `_`, `-` and `.`, at most 32.
+ */
+export const RUN_AS_NAME_RE = /^[a-z_][a-z0-9_.-]{0,31}$/;
+
+/** Engine-config variable naming the default run_as login for every harness station. */
+export const HARNESS_USER_ENV = 'CONDUIT_HARNESS_USER';
+
+/** Error code a run_as failure carries, so the executor can hold the card rather than retry. */
+export const RUN_AS_FAILED_CODE = 'harness-run-as-failed';
+
+export type RunAsResolution = { ok: true; spec: RunAsSpec } | { ok: false; reason: string };
+
+/** Parse one `/etc/passwd`-format line. Undefined when it is not one. */
+export function parsePasswdEntry(line: string): RunAsUser | undefined {
+  const fields = line.trim().split(':');
+  if (fields.length < 7) return undefined;
+  const [name, , uidText, gidText, , home] = fields;
+  if (name === undefined || uidText === undefined || gidText === undefined || home === undefined) return undefined;
+  if (!/^\d+$/.test(uidText) || !/^\d+$/.test(gidText)) return undefined;
+  return { name, uid: Number(uidText), gid: Number(gidText), home };
+}
+
+/** The passwd line for `name`: `getent passwd`, which also reads NSS sources, else /etc/passwd. */
+function defaultLookup(name: string): string | undefined {
+  const getent = Bun.which('getent', { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' });
+  if (getent !== null) {
+    const result = spawnSync(getent, ['passwd', name], { encoding: 'utf8', env: {}, timeout: 5_000 });
+    if (result.status === 0) return result.stdout.split('\n')[0];
+    return undefined;
+  }
+  try {
+    return readFileSync('/etc/passwd', 'utf8')
+      .split('\n')
+      .find((line) => line.startsWith(`${name}:`));
+  } catch {
+    return undefined;
+  }
+}
+
+export interface ResolveRunAsDeps {
+  platform?: string;
+  /** The passwd line for a name, or undefined. */
+  lookup?: (name: string) => string | undefined;
+  /** The kernel's own uid. */
+  kernelUid?: number;
+  /** Locate setpriv. */
+  findSetpriv?: () => string | null;
+}
+
+/** setpriv on the usual system paths; the kernel's PATH is not trusted to find it. */
+function defaultFindSetpriv(): string | null {
+  return Bun.which('setpriv', { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' });
+}
+
+/**
+ * Resolve a `run_as` login to the uid, gid and home the switch uses. Every
+ * failure is a sentence naming what is missing.
+ */
+export function resolveRunAs(name: string, deps: ResolveRunAsDeps = {}): RunAsResolution {
+  const platform = deps.platform ?? process.platform;
+  if (platform !== 'linux') {
+    return { ok: false, reason: `run_as needs Linux, and this kernel runs on ${platform}` };
+  }
+  if (!RUN_AS_NAME_RE.test(name)) {
+    return { ok: false, reason: `'${name}' is not a valid login name for run_as` };
+  }
+  const line = (deps.lookup ?? defaultLookup)(name);
+  const user = line !== undefined ? parsePasswdEntry(line) : undefined;
+  if (user === undefined || user.name !== name) {
+    return { ok: false, reason: `no login named '${name}' exists on this host (run_as names a user from the passwd database)` };
+  }
+  if (user.uid === 0 || user.gid === 0) {
+    return { ok: false, reason: `login '${name}' has uid ${user.uid} and gid ${user.gid}; run_as must name a user that is not root and is not in group 0` };
+  }
+  const kernelUid = deps.kernelUid ?? process.getuid?.() ?? -1;
+  if (user.uid === kernelUid) {
+    return { ok: false, reason: `login '${name}' is the kernel's own user (uid ${user.uid}); run_as must name a different user` };
+  }
+  if (!isAbsolute(user.home)) {
+    return { ok: false, reason: `login '${name}' has no absolute home directory in the passwd database ('${user.home}')` };
+  }
+  const setpriv = (deps.findSetpriv ?? defaultFindSetpriv)();
+  if (setpriv === null) {
+    return { ok: false, reason: 'setpriv (util-linux) was not found in /usr/bin, /bin, /usr/sbin or /sbin, and run_as switches users through it' };
+  }
+  return { ok: true, spec: { user, setpriv } };
+}
+
+/**
+ * The argv that runs `argv` as `spec.user`. Numeric ids, so the switch cannot
+ * resolve a different entry than the one checked here.
+ */
+export function buildRunAsArgv(spec: RunAsSpec, argv: readonly string[]): string[] {
+  return [
+    spec.setpriv,
+    `--reuid=${spec.user.uid}`,
+    `--regid=${spec.user.gid}`,
+    '--init-groups',
+    '--inh-caps=-all',
+    '--ambient-caps=-all',
+    '--no-new-privs',
+    '--',
+    ...argv,
+  ];
+}
+
+/**
+ * The child env under run_as: HOME is the target user's home. An adapter that
+ * builds its own run-scoped HOME (opencode) overrides it afterwards.
+ */
+export function applyRunAsEnv(env: Record<string, string>, spec: RunAsSpec | undefined): Record<string, string> {
+  if (spec === undefined) return env;
+  return { ...env, HOME: spec.user.home };
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities
+// ---------------------------------------------------------------------------
+
+const PR_CAP_AMBIENT = 47;
+const PR_CAP_AMBIENT_IS_SET = 1;
+const PR_CAP_AMBIENT_RAISE = 2;
+const PR_CAP_AMBIENT_LOWER = 3;
+export const CAP_SETGID = 6;
+export const CAP_SETUID = 7;
+const SWITCH_CAPS = [CAP_SETUID, CAP_SETGID] as const;
+
+/** The ambient-set operations the switch needs. Injected by tests. */
+export interface AmbientCapabilityOps {
+  isSet(cap: number): boolean;
+  /** False when the cap is not in both the permitted and inheritable sets. */
+  raise(cap: number): boolean;
+  lower(cap: number): void;
+}
+
+const LIBC_NAMES = ['libc.so.6', `libc.musl-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}.so.1`];
+
+let libcOps: AmbientCapabilityOps | { error: string } | undefined;
+
+/** prctl through libc, opened once. An error when there is no libc to call it through. */
+function defaultAmbientOps(): AmbientCapabilityOps | { error: string } {
+  if (libcOps !== undefined) return libcOps;
+  if (process.platform !== 'linux') {
+    libcOps = { error: `capabilities are Linux-only (platform ${process.platform})` };
+    return libcOps;
+  }
+  // Imported lazily: bun:ffi is only needed on the Linux path.
+  const { dlopen, FFIType } = require('bun:ffi') as typeof import('bun:ffi');
+  const errors: string[] = [];
+  for (const name of LIBC_NAMES) {
+    try {
+      // prctl is variadic; on Linux x86_64 and aarch64 its integer arguments
+      // are passed in registers either way (as in ../cli/non-dumpable.ts).
+      const lib = dlopen(name, {
+        prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+      });
+      const prctl = lib.symbols.prctl;
+      libcOps = {
+        isSet: (cap) => prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, cap, 0, 0) === 1,
+        raise: (cap) => prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap, 0, 0) === 0,
+        lower: (cap) => {
+          prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, cap, 0, 0);
+        },
+      };
+      return libcOps;
+    } catch (err) {
+      errors.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  libcOps = { error: `no libc to call prctl through (${errors.join('; ')})` };
+  return libcOps;
+}
+
+/**
+ * Called once at kernel start: take CAP_SETUID and CAP_SETGID out of the
+ * ambient set, so no child inherits them. A no-op when they are not there,
+ * which is every deployment that does not grant them.
+ */
+export function lowerSwitchCapabilities(ops?: AmbientCapabilityOps): void {
+  const resolved = ops ?? defaultAmbientOps();
+  if ('error' in resolved) return;
+  for (const cap of SWITCH_CAPS) if (resolved.isSet(cap)) resolved.lower(cap);
+}
+
+/** The sentence a missing switch capability produces. */
+export const SWITCH_CAPS_MISSING =
+  'the kernel cannot switch users: CAP_SETUID and CAP_SETGID must be in its permitted and inheritable ' +
+  'capability sets (start it with setpriv --inh-caps=+setuid,+setgid --ambient-caps=+setuid,+setgid)';
+
+/**
+ * Run `fn`, a synchronous spawn, with CAP_SETUID and CAP_SETGID in the ambient
+ * set, so the program it execs (the cgroup wrapper, then setpriv) holds them.
+ * Lowered again before this returns or throws. Throws, without calling `fn`,
+ * when they cannot be raised.
+ */
+export function withSwitchCapabilities<T>(fn: () => T, ops?: AmbientCapabilityOps): T {
+  const resolved = ops ?? defaultAmbientOps();
+  if ('error' in resolved) {
+    throw Object.assign(new Error(`run_as: ${SWITCH_CAPS_MISSING}: ${resolved.error}`), { code: RUN_AS_FAILED_CODE });
+  }
+  try {
+    for (const cap of SWITCH_CAPS) {
+      if (!resolved.raise(cap)) {
+        throw Object.assign(new Error(`run_as: ${SWITCH_CAPS_MISSING}`), { code: RUN_AS_FAILED_CODE });
+      }
+    }
+    return fn();
+  } finally {
+    for (const cap of SWITCH_CAPS) resolved.lower(cap);
+  }
+}
+
+/**
+ * For the kernel's own child kernels (a subflow run, a run the ingress
+ * listener launches, a resume): pass CAP_SETUID and CAP_SETGID on when this
+ * kernel holds them, so their harness stations can switch too. A kernel that
+ * does not hold them spawns exactly as before.
+ */
+export function passSwitchCapabilities<T>(fn: () => T, ops?: AmbientCapabilityOps): T {
+  const resolved = ops ?? defaultAmbientOps();
+  if ('error' in resolved) return fn();
+  const raised: number[] = [];
+  try {
+    for (const cap of SWITCH_CAPS) {
+      if (!resolved.raise(cap)) return fn();
+      raised.push(cap);
+    }
+    return fn();
+  } finally {
+    for (const cap of raised) resolved.lower(cap);
+  }
+}
+
+/** The kernel's capability sets, from /proc/self/status. Undefined off Linux. */
+export function readCapabilitySets(
+  status: () => string = () => readFileSync('/proc/self/status', 'utf8'),
+): { permitted: bigint; inheritable: bigint; effective: bigint } | undefined {
+  let text: string;
+  try {
+    text = status();
+  } catch {
+    return undefined;
+  }
+  const read = (field: string): bigint | undefined => {
+    const match = new RegExp(`^${field}:\\s*([0-9a-fA-F]+)`, 'm').exec(text);
+    return match?.[1] !== undefined ? BigInt(`0x${match[1]}`) : undefined;
+  };
+  const permitted = read('CapPrm');
+  const inheritable = read('CapInh');
+  const effective = read('CapEff');
+  if (permitted === undefined || inheritable === undefined || effective === undefined) return undefined;
+  return { permitted, inheritable, effective };
+}
+
+/** Whether `sets` holds both switch capabilities where withSwitchCapabilities needs them. */
+export function holdsSwitchCapabilities(sets: { permitted: bigint; inheritable: bigint }): boolean {
+  return SWITCH_CAPS.every((cap) => {
+    const bit = 1n << BigInt(cap);
+    return (sets.permitted & bit) !== 0n && (sets.inheritable & bit) !== 0n;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Files the target user owns
+// ---------------------------------------------------------------------------
+
+/** Run a short helper as the target user. Synchronous, so a finally block can call it. */
+export type RunAsHelper = (
+  spec: RunAsSpec,
+  argv: readonly string[],
+  input?: Buffer,
+) => { status: number | null; stderr: string; stdout?: string };
+
+export const defaultRunAsHelper: RunAsHelper = (spec, argv, input) =>
+  withSwitchCapabilities(() => {
+    const full = buildRunAsArgv(spec, argv);
+    const result = spawnSync(full[0]!, full.slice(1), {
+      cwd: '/',
+      env: { PATH: '/usr/bin:/bin', HOME: spec.user.home },
+      ...(input !== undefined ? { input } : {}),
+      stdio: [input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      timeout: 30_000,
+    });
+    return {
+      status: result.status,
+      stdout: result.stdout?.toString('utf8') ?? '',
+      stderr: result.stderr?.toString('utf8').trim() ?? (result.error?.message ?? ''),
+    };
+  });
+
+let activeHelper: RunAsHelper = defaultRunAsHelper;
+
+/**
+ * Replace the helper the ownership functions use by default, for unit tests on
+ * a host that cannot switch users; no argument restores the real one. The
+ * container suite (run-as.container.test.ts) runs the real one.
+ */
+export function setRunAsHelperForTesting(helper?: RunAsHelper): void {
+  activeHelper = helper ?? defaultRunAsHelper;
+}
+
+function helperFailure(action: string, spec: RunAsSpec, result: { status: number | null; stderr: string }): Error {
+  return Object.assign(
+    new Error(`run_as: could not ${action} as '${spec.user.name}' (exit ${String(result.status)}${result.stderr !== '' ? `: ${result.stderr}` : ''})`),
+    { code: RUN_AS_FAILED_CODE },
+  );
+}
+
+/**
+ * The check `verifyOwned` runs as the target user for entries the kernel
+ * cannot see: a path inside a 0700 directory that user owns. `[ -O ]` is true
+ * when the effective uid owns the path; `find -prune -perm 0700` prints it only
+ * when its mode is exactly 0700. Each path is `$1`, never shell text.
+ */
+const VERIFY_DIR_SCRIPT =
+  'for p; do [ -d "$p" ] && [ ! -L "$p" ] && [ -O "$p" ] && [ -n "$(find "$p" -prune -perm 0700)" ] || { echo "$p"; exit 1; }; done';
+const VERIFY_FILE_SCRIPT =
+  'for p; do [ -f "$p" ] && [ ! -L "$p" ] && [ -O "$p" ] && [ -n "$(find "$p" -prune -perm 0600)" ] || { echo "$p"; exit 1; }; done';
+
+function notOwned(spec: RunAsSpec, path: string, kind: 'dir' | 'file'): Error {
+  const what = kind === 'dir' ? 'a directory' : 'a file';
+  const mode = kind === 'dir' ? '0700' : '0600';
+  return Object.assign(new Error(`run_as: '${path}' is not ${what} owned by '${spec.user.name}' with mode ${mode}, so it is not used`), {
+    code: RUN_AS_FAILED_CODE,
+  });
+}
+
+/**
+ * Throw unless each of `paths` is a real directory (or file) owned by the
+ * target user, mode 0700 (0600), not a symlink. Checked with lstat from the
+ * kernel when it can see the path. A path inside a directory only the target
+ * user can search is checked by the helper instead, as that user.
+ */
+function verifyOwned(spec: RunAsSpec, paths: readonly string[], kind: 'dir' | 'file', helper: RunAsHelper): void {
+  const hidden: string[] = [];
+  for (const path of paths) {
+    let st;
+    try {
+      st = lstatSync(path);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EACCES') {
+        hidden.push(path);
+        continue;
+      }
+      throw Object.assign(new Error(`run_as: '${path}' is missing after it was created as '${spec.user.name}' (${(err as Error).message})`), { code: RUN_AS_FAILED_CODE });
+    }
+    const typeOk = kind === 'dir' ? st.isDirectory() : st.isFile();
+    const modeOk = (st.mode & 0o777) === (kind === 'dir' ? 0o700 : 0o600);
+    if (!typeOk || st.isSymbolicLink() || st.uid !== spec.user.uid || !modeOk) throw notOwned(spec, path, kind);
+  }
+  if (hidden.length === 0) return;
+  const result = helper(spec, ['/bin/sh', '-c', kind === 'dir' ? VERIFY_DIR_SCRIPT : VERIFY_FILE_SCRIPT, 'sh', ...hidden]);
+  if (result.status !== 0) throw notOwned(spec, result.stdout?.trim() || hidden[0]!, kind);
+}
+
+/**
+ * Make each of `paths` a directory owned by the target user, mode 0700. The
+ * one place ownership of a directory the child writes is established: a
+ * constructed config dir, its subdirectories, a per-call temp dir, and any
+ * directory a later change keeps across calls (session files) go through it.
+ *
+ * Created by a helper running as that user, so each path's parent must be
+ * writable by them (the OS temp dir, or another dir made here). With
+ * `exclusive`, a path that already exists is an error; without it, an existing
+ * directory is accepted when the target user owns it, and set to 0700.
+ * Verified with lstat afterwards: a symlink, a non-directory or another
+ * owner is refused.
+ */
+export function ensureRunAsOwnedDirs(
+  spec: RunAsSpec,
+  paths: readonly string[],
+  options: { exclusive?: boolean } = {},
+  helper: RunAsHelper = activeHelper,
+): void {
+  if (paths.length === 0) return;
+  for (const path of paths) {
+    if (!isAbsolute(path)) throw new Error(`run_as: '${path}' is not an absolute path`);
+  }
+  const made = helper(spec, ['/bin/mkdir', ...(options.exclusive === true ? [] : ['-p']), '-m', '0700', '--', ...paths]);
+  if (made.status !== 0) throw helperFailure(`create ${paths.join(', ')}`, spec, made);
+  if (options.exclusive !== true) {
+    // mkdir -p leaves an existing directory's mode alone. A link is refused by the check below.
+    const chmod = helper(spec, ['/bin/chmod', '0700', ...paths]);
+    if (chmod.status !== 0) throw helperFailure(`set the mode of ${paths.join(', ')}`, spec, chmod);
+  }
+  verifyOwned(spec, paths, 'dir', helper);
+}
+
+/** A fresh, tagged temp dir owned by the target user, named like the kernel's own run-scoped dirs. */
+export function createRunAsTempDir(spec: RunAsSpec, prefix: string, helper: RunAsHelper = activeHelper): string {
+  const path = join(tmpdir(), `${taggedTempPrefix(prefix)}${randomBytes(6).toString('base64url').replace(/[-_]/g, 'x')}`);
+  ensureRunAsOwnedDirs(spec, [path], { exclusive: true }, helper);
+  return path;
+}
+
+/**
+ * Write `data` to a new file at `path`, owned by the target user, mode 0600.
+ * The kernel reads the source (an operator credentials file) and the helper
+ * writes it, so the source's own permissions are unchanged. An existing file is
+ * not overwritten (noclobber).
+ */
+export function writeRunAsOwnedFile(spec: RunAsSpec, path: string, data: Buffer, helper: RunAsHelper = activeHelper): void {
+  const result = helper(spec, ['/bin/sh', '-c', 'umask 077 && set -C && exec cat > "$0"', path], data);
+  if (result.status !== 0) throw helperFailure(`write ${path}`, spec, result);
+  verifyOwned(spec, [path], 'file', helper);
+}
+
+/**
+ * Remove a tree the target user owns, as that user. `rm -rf` does not follow
+ * links, and as that user it can remove nothing the user could not. Throws
+ * when the path is still there afterwards.
+ */
+export function removeRunAsOwnedTree(spec: RunAsSpec, path: string, helper: RunAsHelper = activeHelper): void {
+  if (!existsSync(path)) return;
+  const result = helper(spec, ['/bin/rm', '-rf', '--', path]);
+  if (result.status !== 0 || existsSync(path)) throw helperFailure(`remove ${path}`, spec, result);
+}
+
+// ---------------------------------------------------------------------------
+// The workspace
+// ---------------------------------------------------------------------------
+
+export interface GrantOwnedPathsDeps {
+  kernelUid?: number;
+  chown?: (path: string, uid: number, gid: number) => void;
+  chmod?: (path: string, mode: number) => void;
+}
+
+/**
+ * Make the card's owned paths writable by the target user before the call,
+ * and nothing else. Each file and directory under each owned path that the
+ * kernel's user owns is given to the target user's primary group, with group
+ * read and write (and search on directories) added, and setgid on directories
+ * so files created in them keep that group. The rest of the project root is
+ * not touched, so the target user can write there only what its mode already
+ * lets any other user write.
+ *
+ * Needs the kernel's user to be a member of that group: chown to a group one
+ * belongs to needs no capability. Entries the target user already owns are
+ * skipped (they are writable), as are symlinks (their mode means nothing) and
+ * entries of any other owner. A path that does not exist is skipped: the
+ * child cannot create it either, since its parent is not writable to them.
+ */
+export function grantOwnedPathsToRunAsUser(
+  spec: RunAsSpec,
+  ownedPaths: readonly string[],
+  deps: GrantOwnedPathsDeps = {},
+): { ok: true } | { ok: false; reason: string } {
+  const kernelUid = deps.kernelUid ?? process.getuid?.() ?? -1;
+  const chown = deps.chown ?? chownSync;
+  const chmod = deps.chmod ?? chmodSync;
+  const group = spec.user.gid;
+  const visit = (path: string): { ok: true } | { ok: false; reason: string } => {
+    let st;
+    try {
+      st = lstatSync(path);
+    } catch {
+      return { ok: true };
+    }
+    if (st.isSymbolicLink() || st.uid !== kernelUid) return { ok: true };
+    try {
+      if (st.gid !== group) chown(path, kernelUid, group);
+      const wanted = st.isDirectory() ? st.mode | 0o2070 : st.mode | 0o060;
+      if ((st.mode & 0o7777) !== (wanted & 0o7777)) chmod(path, wanted & 0o7777);
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      return {
+        ok: false,
+        reason:
+          code === 'EPERM'
+            ? `the kernel's user is not a member of group ${group} (the primary group of run_as user ` +
+              `'${spec.user.name}'), so it cannot make owned path '${path}' writable by that user`
+            : `could not make owned path '${path}' writable by run_as user '${spec.user.name}': ${(err as Error).message}`,
+      };
+    }
+    if (st.isDirectory()) {
+      let entries: string[];
+      try {
+        entries = readdirSync(path);
+      } catch (err) {
+        return { ok: false, reason: `could not list owned path '${path}': ${(err as Error).message}` };
+      }
+      for (const entry of entries) {
+        const result = visit(join(path, entry));
+        if (!result.ok) return result;
+      }
+    }
+    return { ok: true };
+  };
+  for (const path of ownedPaths) {
+    const result = visit(path);
+    if (!result.ok) return result;
+  }
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+export interface PrepareRunAsCallInput {
+  /** The effective login: the station's run_as, else the adapter's engine default. */
+  name: string;
+  /** The card's owned paths, absolute. */
+  ownedPaths: readonly string[];
+  /** Where the kernel collects each declared output, absolute. */
+  declaredOutputs: readonly string[];
+  /** The containment mechanism the call will spawn under. */
+  containment: Containment;
+}
+
+export interface PrepareRunAsCallDeps extends ResolveRunAsDeps, GrantOwnedPathsDeps {
+  /** The kernel's capability sets. Defaults to /proc/self/status. */
+  capabilities?: () => { permitted: bigint; inheritable: bigint } | undefined;
+}
+
+function isWithin(path: string, root: string): boolean {
+  const rel = relative(root, path);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+/**
+ * Everything the executor checks before it invokes a call with run_as, in the
+ * order an operator fixes them: the login, the switch capabilities, the kill
+ * mechanism, that every declared output is inside the card's owned paths (the
+ * only paths the child can write), and then the grant of those paths. Each
+ * failure is a sentence naming what is missing; the executor holds the card
+ * with it.
+ */
+export function prepareRunAsCall(
+  input: PrepareRunAsCallInput,
+  deps: PrepareRunAsCallDeps = {},
+): { ok: true; spec: RunAsSpec } | { ok: false; reason: string } {
+  const resolved = resolveRunAs(input.name, deps);
+  if (!resolved.ok) return resolved;
+  const caps = (deps.capabilities ?? (() => readCapabilitySets()))();
+  if (caps === undefined || !holdsSwitchCapabilities(caps)) {
+    return { ok: false, reason: SWITCH_CAPS_MISSING };
+  }
+  if (input.containment.mechanism !== 'cgroup') {
+    return {
+      ok: false,
+      reason:
+        `the kernel cannot end a process it starts as '${input.name}' on this host: run_as needs cgroup ` +
+        `containment, and only the process-group kill is available (${input.containment.reason})`,
+    };
+  }
+  const owned = input.ownedPaths.map((path) => resolve(path));
+  for (const output of input.declaredOutputs) {
+    if (!owned.some((root) => isWithin(resolve(output), root))) {
+      return {
+        ok: false,
+        reason:
+          `declared output '${output}' is outside the card's owned paths, and a child run as '${input.name}' ` +
+          `can write only those (declare the output with output_scope: owned_dir, or inside an owned path)`,
+      };
+    }
+  }
+  const granted = grantOwnedPathsToRunAsUser(resolved.spec, owned, deps);
+  if (!granted.ok) return granted;
+  return resolved;
+}

@@ -1,0 +1,166 @@
+/**
+ * `conduit doctor`'s run_as check (issue #181): for one login, whether the
+ * kernel can start a child as that user and end it again.
+ *
+ * In order, each failure a sentence naming what is missing:
+ *
+ *   1. the login exists and is usable (./run-as.ts `resolveRunAs`);
+ *   2. the kernel holds CAP_SETUID and CAP_SETGID where the switch needs them;
+ *   3. cgroup containment is available, since `cgroup.kill` is how the kernel
+ *      ends another user's processes;
+ *   4. the kernel's user is a member of the login's primary group, which the
+ *      grant of a card's owned paths needs;
+ *   5. a real child, started through the same spawn path a harness call uses,
+ *      runs as that uid, and a descendant it starts in a new session with
+ *      SIGTERM ignored is gone after the kernel kills the invocation.
+ */
+
+import { existsSync, readFileSync } from 'node:fs';
+import { killContained } from './process-group';
+import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
+import {
+  holdsSwitchCapabilities,
+  readCapabilitySets,
+  resolveRunAs,
+  SWITCH_CAPS_MISSING,
+  type ResolveRunAsDeps,
+  type RunAsSpec,
+} from './run-as';
+
+/** How long the probe waits for each step. */
+const PROBE_STEP_MS = 3_000;
+
+/**
+ * The probe child: a shell that starts a descendant in a new session with
+ * SIGTERM ignored (as a daemonizing tool or a Claude Code Bash-tool command
+ * would), prints the descendant's pid, and waits.
+ */
+const PROBE_SCRIPT = `setsid /bin/sh -c 'trap "" TERM; echo $$; exec sleep 30' & wait`;
+
+export interface RunAsProbeDeps extends ResolveRunAsDeps {
+  capabilities?: () => { permitted: bigint; inheritable: bigint } | undefined;
+  containment?: () => Promise<Containment>;
+  /** The kernel's supplementary and primary groups. */
+  groups?: () => number[];
+  /** Run step 5. Injected by tests that cannot switch users. */
+  endToEnd?: (spec: RunAsSpec, containment: Containment & { mechanism: 'cgroup' }) => Promise<{ ok: true } | { ok: false; reason: string }>;
+}
+
+function procUid(pid: number): number | undefined {
+  try {
+    const match = /^Uid:\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'));
+    return match?.[1] !== undefined ? Number(match[1]) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function procAlive(pid: number): boolean {
+  // A zombie is dead for this purpose: it runs nothing and holds nothing.
+  try {
+    return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+async function waitFor(predicate: () => boolean, budgetMs: number): Promise<boolean> {
+  const deadline = Date.now() + budgetMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await Bun.sleep(25);
+  }
+  return predicate();
+}
+
+/** Step 5: start a real child as the user and end it, through the harness spawn path. */
+export async function probeRunAsEndToEnd(
+  spec: RunAsSpec,
+  containment: Containment,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  let contained;
+  try {
+    contained = prepareContainedCommand(containment, ['/bin/sh', '-c', PROBE_SCRIPT], { cwd: '/', env: { PATH: '/usr/bin:/bin' } }, undefined, spec);
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message };
+  }
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = contained.spawn(() =>
+      Bun.spawn(contained.argv, { cwd: '/', env: { PATH: '/usr/bin:/bin', HOME: spec.user.home }, stdout: 'pipe', stderr: 'pipe', detached: true }),
+    );
+  } catch (err) {
+    if (contained.cgroup !== undefined) await removeCgroup(contained.cgroup);
+    return { ok: false, reason: `the kernel could not start a process as '${spec.user.name}': ${(err as Error).message}` };
+  }
+  let ended = false;
+  const end = async (): Promise<void> => {
+    if (ended) return;
+    ended = true;
+    killContained(proc.pid, contained.cgroup);
+    await Promise.race([proc.exited, Bun.sleep(PROBE_STEP_MS)]);
+    if (contained.cgroup !== undefined) await removeCgroup(contained.cgroup);
+  };
+  try {
+    const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+    const first = await Promise.race([reader.read(), Bun.sleep(PROBE_STEP_MS).then(() => undefined)]);
+    reader.releaseLock();
+    const pid = first?.value !== undefined ? Number(new TextDecoder().decode(first.value).trim().split('\n')[0]) : NaN;
+    if (!Number.isInteger(pid) || pid <= 0) {
+      const stderr = await Promise.race([new Response(proc.stderr as ReadableStream).text(), Bun.sleep(500).then(() => '')]);
+      return {
+        ok: false,
+        reason: `the kernel could not start a process as '${spec.user.name}'${stderr.trim() !== '' ? `: ${stderr.trim().slice(0, 300)}` : ''}`,
+      };
+    }
+    const uid = procUid(pid);
+    if (uid !== spec.user.uid) {
+      return { ok: false, reason: `a process started as '${spec.user.name}' ran as uid ${String(uid)}, not ${spec.user.uid}` };
+    }
+    await end();
+    if (!(await waitFor(() => !procAlive(pid), PROBE_STEP_MS))) {
+      return {
+        ok: false,
+        reason:
+          `the kernel cannot end a process it starts as '${spec.user.name}': a descendant in its own session ` +
+          `that ignores SIGTERM (pid ${pid}) was still running after the invocation was killed`,
+      };
+    }
+    return { ok: true };
+  } finally {
+    await end();
+  }
+}
+
+/** Steps 1 to 5 for one login. */
+export async function checkRunAs(name: string, deps: RunAsProbeDeps = {}): Promise<{ ok: true; detail: string } | { ok: false; reason: string }> {
+  const resolved = resolveRunAs(name, deps);
+  if (!resolved.ok) return resolved;
+  const { spec } = resolved;
+  const caps = (deps.capabilities ?? (() => readCapabilitySets()))();
+  if (caps === undefined || !holdsSwitchCapabilities(caps)) return { ok: false, reason: SWITCH_CAPS_MISSING };
+  const containment = await (deps.containment ?? resolveContainment)();
+  if (containment.mechanism !== 'cgroup') {
+    return {
+      ok: false,
+      reason:
+        `the kernel cannot end a process it starts as '${name}': run_as needs cgroup containment, and this ` +
+        `host has only the process-group kill (${containment.reason})`,
+    };
+  }
+  const groups = (deps.groups ?? (() => [...(process.getgroups?.() ?? []), process.getgid?.() ?? -1]))();
+  if (!groups.includes(spec.user.gid)) {
+    return {
+      ok: false,
+      reason:
+        `the kernel's user is not a member of group ${spec.user.gid}, the primary group of '${name}', so it ` +
+        `cannot make a card's owned paths writable by that user`,
+    };
+  }
+  if (!existsSync('/proc/self/status') && deps.endToEnd === undefined) {
+    return { ok: false, reason: 'no /proc to check the probe process against' };
+  }
+  const ended = await (deps.endToEnd ?? probeRunAsEndToEnd)(spec, containment);
+  if (!ended.ok) return ended;
+  return { ok: true, detail: `${name} (uid ${spec.user.uid}, gid ${spec.user.gid}): switch and cgroup kill verified` };
+}

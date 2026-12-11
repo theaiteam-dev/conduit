@@ -1,0 +1,404 @@
+/**
+ * Issue #181: argument and config handling for run_as. Nothing here switches
+ * users; the OS-level claims are in run-as.container.test.ts, which runs in
+ * the engine image.
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  CAP_SETGID,
+  CAP_SETUID,
+  RUN_AS_FAILED_CODE,
+  SWITCH_CAPS_MISSING,
+  applyRunAsEnv,
+  buildRunAsArgv,
+  ensureRunAsOwnedDirs,
+  grantOwnedPathsToRunAsUser,
+  holdsSwitchCapabilities,
+  lowerSwitchCapabilities,
+  parsePasswdEntry,
+  passSwitchCapabilities,
+  prepareRunAsCall,
+  readCapabilitySets,
+  removeRunAsOwnedTree,
+  resolveRunAs,
+  withSwitchCapabilities,
+  writeRunAsOwnedFile,
+  type AmbientCapabilityOps,
+  type RunAsHelper,
+  type RunAsSpec,
+} from './run-as';
+import { prepareContainedCommand } from './cgroup-containment';
+
+const AGENT_LINE = 'agent:x:998:997:agent user:/home/agent:/bin/false';
+const linuxDeps = {
+  platform: 'linux',
+  lookup: (name: string) => (name === 'agent' ? AGENT_LINE : undefined),
+  kernelUid: 999,
+  findSetpriv: () => '/usr/bin/setpriv',
+};
+const spec: RunAsSpec = { user: { name: 'agent', uid: 998, gid: 997, home: '/home/agent' }, setpriv: '/usr/bin/setpriv' };
+
+describe('parsePasswdEntry', () => {
+  it('reads name, uid, gid and home', () => {
+    expect(parsePasswdEntry(AGENT_LINE)).toEqual({ name: 'agent', uid: 998, gid: 997, home: '/home/agent' });
+  });
+  it('refuses a line that is not a passwd entry', () => {
+    expect(parsePasswdEntry('agent:x:abc:1:g:/h:/s')).toBeUndefined();
+    expect(parsePasswdEntry('too:few')).toBeUndefined();
+  });
+});
+
+describe('resolveRunAs', () => {
+  it('resolves an existing unprivileged login', () => {
+    expect(resolveRunAs('agent', linuxDeps)).toEqual({ ok: true, spec });
+  });
+  it.each([
+    ['off Linux', 'agent', { platform: 'darwin' }, 'run_as needs Linux, and this kernel runs on darwin'],
+    ['a bad name', 'Agent;rm', {}, "'Agent;rm' is not a valid login name for run_as"],
+    ['a missing login', 'nobody2', {}, "no login named 'nobody2' exists on this host"],
+    ['root', 'agent', { lookup: () => 'agent:x:0:0::/root:/bin/sh' }, 'must name a user that is not root and is not in group 0'],
+    ['group 0', 'agent', { lookup: () => 'agent:x:5:0::/home/a:/bin/sh' }, 'must name a user that is not root and is not in group 0'],
+    ['the kernel user', 'agent', { kernelUid: 998 }, "login 'agent' is the kernel's own user (uid 998)"],
+    ['a relative home', 'agent', { lookup: () => 'agent:x:5:5::home:/bin/sh' }, 'no absolute home directory'],
+    ['no setpriv', 'agent', { findSetpriv: () => null }, 'setpriv (util-linux) was not found'],
+  ])('refuses %s with a sentence naming it', (_label, name, over, text) => {
+    const result = resolveRunAs(name, { ...linuxDeps, ...over });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain(text);
+  });
+});
+
+describe('buildRunAsArgv', () => {
+  it('switches all three ids by number, sets the login groups, clears inheritable and ambient caps, sets no_new_privs', () => {
+    expect(buildRunAsArgv(spec, ['/usr/bin/claude', '-p', 'x'])).toEqual([
+      '/usr/bin/setpriv', '--reuid=998', '--regid=997', '--init-groups',
+      '--inh-caps=-all', '--ambient-caps=-all', '--no-new-privs', '--',
+      '/usr/bin/claude', '-p', 'x',
+    ]);
+  });
+});
+
+describe('applyRunAsEnv', () => {
+  it("replaces HOME with the user's home and keeps the rest", () => {
+    expect(applyRunAsEnv({ HOME: '/home/conduit', PATH: '/bin' }, spec)).toEqual({ HOME: '/home/agent', PATH: '/bin' });
+  });
+  it('returns the env untouched without run_as', () => {
+    const env = { HOME: '/home/conduit' };
+    expect(applyRunAsEnv(env, undefined)).toBe(env);
+  });
+});
+
+/** Ambient-set ops that record what happened, with the caps a test says can be raised. */
+function fakeOps(raisable: number[], set: number[] = []) {
+  const log: string[] = [];
+  const ambient = new Set(set);
+  const ops: AmbientCapabilityOps = {
+    isSet: (cap) => ambient.has(cap),
+    raise: (cap) => {
+      log.push(`raise ${cap}`);
+      if (!raisable.includes(cap)) return false;
+      ambient.add(cap);
+      return true;
+    },
+    lower: (cap) => {
+      log.push(`lower ${cap}`);
+      ambient.delete(cap);
+    },
+  };
+  return { ops, log, ambient };
+}
+
+describe('switch capabilities', () => {
+  it('raises both caps for the call only, and lowers them after', () => {
+    const { ops, ambient } = fakeOps([CAP_SETUID, CAP_SETGID]);
+    const seen = withSwitchCapabilities(() => [...ambient].sort(), ops);
+    expect(seen).toEqual([CAP_SETGID, CAP_SETUID].sort());
+    expect(ambient.size).toBe(0);
+  });
+  it('lowers them when the spawn throws', () => {
+    const { ops, ambient } = fakeOps([CAP_SETUID, CAP_SETGID]);
+    expect(() => withSwitchCapabilities(() => { throw new Error('spawn failed'); }, ops)).toThrow('spawn failed');
+    expect(ambient.size).toBe(0);
+  });
+  it('throws, without spawning, when a cap cannot be raised', () => {
+    const { ops, ambient } = fakeOps([CAP_SETUID]);
+    let called = false;
+    try {
+      withSwitchCapabilities(() => { called = true; }, ops);
+      throw new Error('expected a throw');
+    } catch (err) {
+      expect((err as Error).message).toContain(SWITCH_CAPS_MISSING);
+      expect((err as { code?: string }).code).toBe(RUN_AS_FAILED_CODE);
+    }
+    expect(called).toBe(false);
+    expect(ambient.size).toBe(0);
+  });
+  it('passSwitchCapabilities spawns anyway when the kernel does not hold them', () => {
+    const { ops, ambient } = fakeOps([]);
+    expect(passSwitchCapabilities(() => 'spawned', ops)).toBe('spawned');
+    expect(ambient.size).toBe(0);
+  });
+  it('passSwitchCapabilities passes them on when the kernel holds them', () => {
+    const { ops, ambient } = fakeOps([CAP_SETUID, CAP_SETGID]);
+    expect(passSwitchCapabilities(() => ambient.size, ops)).toBe(2);
+    expect(ambient.size).toBe(0);
+  });
+  it('lowerSwitchCapabilities takes only the two switch caps out of the ambient set', () => {
+    const { ops, ambient } = fakeOps([], [CAP_SETUID, CAP_SETGID, 10]);
+    lowerSwitchCapabilities(ops);
+    expect([...ambient]).toEqual([10]);
+  });
+  it('lowerSwitchCapabilities does nothing when they are not there', () => {
+    const { ops, log } = fakeOps([], []);
+    lowerSwitchCapabilities(ops);
+    expect(log).toEqual([]);
+  });
+  it('reads the capability sets from /proc/self/status and checks both caps in permitted and inheritable', () => {
+    const sets = readCapabilitySets(() => 'CapInh:\t00000000000000c0\nCapPrm:\t00000000000000c0\nCapEff:\t00000000000000c0\n');
+    expect(sets).toEqual({ permitted: 0xc0n, inheritable: 0xc0n, effective: 0xc0n });
+    expect(holdsSwitchCapabilities(sets!)).toBe(true);
+    expect(holdsSwitchCapabilities({ permitted: 0xc0n, inheritable: 0x40n })).toBe(false);
+    expect(holdsSwitchCapabilities({ permitted: 0x80n, inheritable: 0xc0n })).toBe(false);
+  });
+});
+
+describe('files the target user owns', () => {
+  let scratch: string;
+  const me = process.getuid!();
+  const meSpec: RunAsSpec = { user: { name: 'me', uid: me, gid: process.getgid!(), home: '/tmp' }, setpriv: '/usr/bin/setpriv' };
+  /** Runs the helper's argv as this user, recording it: the switch itself is not under test here. */
+  function recordingHelper(): { helper: RunAsHelper; calls: Array<{ argv: string[]; input?: string }> } {
+    const calls: Array<{ argv: string[]; input?: string }> = [];
+    const helper: RunAsHelper = (_spec, argv, input) => {
+      calls.push({ argv: [...argv], ...(input !== undefined ? { input: input.toString('utf8') } : {}) });
+      const result = Bun.spawnSync([...argv], { ...(input !== undefined ? { stdin: input } : {}), stderr: 'pipe' });
+      return { status: result.exitCode, stderr: result.stderr.toString() };
+    };
+    return { helper, calls };
+  }
+
+  beforeEach(() => {
+    scratch = mkdtempSync(join(tmpdir(), 'run-as-test-'));
+  });
+  afterEach(() => {
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  it('creates dirs with mkdir -m 0700 as the user, exclusively when asked, and verifies them', () => {
+    const { helper, calls } = recordingHelper();
+    const a = join(scratch, 'a');
+    ensureRunAsOwnedDirs(meSpec, [a], { exclusive: true }, helper);
+    expect(calls).toEqual([{ argv: ['/bin/mkdir', '-m', '0700', '--', a] }]);
+    expect(() => ensureRunAsOwnedDirs(meSpec, [a], { exclusive: true }, helper)).toThrow("could not create");
+  });
+
+  it('accepts an existing dir without exclusive, and sets it to 0700', () => {
+    const { helper, calls } = recordingHelper();
+    const a = join(scratch, 'a');
+    mkdirSync(a, { mode: 0o755 });
+    ensureRunAsOwnedDirs(meSpec, [a], {}, helper);
+    expect(calls.map((c) => c.argv)).toEqual([
+      ['/bin/mkdir', '-p', '-m', '0700', '--', a],
+      ['/bin/chmod', '0700', a],
+    ]);
+  });
+
+  it('refuses a dir owned by someone other than the user', () => {
+    const { helper } = recordingHelper();
+    const other: RunAsSpec = { ...meSpec, user: { ...meSpec.user, uid: me + 1 } };
+    expect(() => ensureRunAsOwnedDirs(other, [join(scratch, 'b')], { exclusive: true }, helper)).toThrow(
+      'is not a directory owned by',
+    );
+  });
+
+  it('refuses a symlink in place of the dir', () => {
+    const { helper } = recordingHelper();
+    const target = join(scratch, 'target');
+    mkdirSync(target, { mode: 0o700 });
+    const link = join(scratch, 'link');
+    symlinkSync(target, link);
+    expect(() => ensureRunAsOwnedDirs(meSpec, [link], {}, helper)).toThrow('is not a directory owned by');
+  });
+
+  it('writes a file through the helper with umask 077 and noclobber, data on stdin', () => {
+    const { helper, calls } = recordingHelper();
+    const file = join(scratch, 'creds.json');
+    writeRunAsOwnedFile(meSpec, file, Buffer.from('{"token":1}'), helper);
+    expect(calls).toEqual([{ argv: ['/bin/sh', '-c', 'umask 077 && set -C && exec cat > "$0"', file], input: '{"token":1}' }]);
+    expect(Bun.file(file).size).toBe(11);
+    expect(() => writeRunAsOwnedFile(meSpec, file, Buffer.from('x'), helper)).toThrow('could not write');
+  });
+
+  it('removes a tree with rm -rf as the user, and throws if it survives', () => {
+    const { helper, calls } = recordingHelper();
+    const dir = join(scratch, 'tree');
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'f'), 'x');
+    removeRunAsOwnedTree(meSpec, dir, helper);
+    expect(calls).toEqual([{ argv: ['/bin/rm', '-rf', '--', dir] }]);
+    const stubborn = join(scratch, 'stubborn');
+    mkdirSync(stubborn);
+    expect(() => removeRunAsOwnedTree(meSpec, stubborn, () => ({ status: 0, stderr: '' }))).toThrow('could not remove');
+  });
+});
+
+describe('grantOwnedPathsToRunAsUser', () => {
+  let scratch: string;
+  const me = process.getuid!();
+  beforeEach(() => {
+    scratch = mkdtempSync(join(tmpdir(), 'run-as-grant-'));
+  });
+  afterEach(() => {
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  it("gives the kernel's own entries to the user's group with group write, setgid on dirs, and skips links", () => {
+    const owned = join(scratch, 'card');
+    mkdirSync(join(owned, 'sub'), { recursive: true, mode: 0o755 });
+    writeFileSync(join(owned, 'sub', 'f.txt'), 'x', { mode: 0o644 });
+    symlinkSync('/etc/passwd', join(owned, 'link'));
+    const chowns: Array<[string, number, number]> = [];
+    const chmods: Array<[string, number]> = [];
+    const result = grantOwnedPathsToRunAsUser(spec, [owned], {
+      kernelUid: me,
+      chown: (p, u, g) => chowns.push([p, u, g]),
+      chmod: (p, m) => chmods.push([p, m]),
+    });
+    expect(result).toEqual({ ok: true });
+    expect(chowns.map(([p, u, g]) => [p.slice(scratch.length), u, g])).toEqual([
+      ['/card', me, 997],
+      ['/card/sub', me, 997],
+      ['/card/sub/f.txt', me, 997],
+    ]);
+    expect(chmods.map(([p, m]) => [p.slice(scratch.length), m.toString(8)])).toEqual([
+      ['/card', '2775'],
+      ['/card/sub', '2775'],
+      ['/card/sub/f.txt', '664'],
+    ]);
+  });
+
+  it("names the missing group membership when chown is refused", () => {
+    const owned = join(scratch, 'card');
+    mkdirSync(owned);
+    const result = grantOwnedPathsToRunAsUser(spec, [owned], {
+      kernelUid: me,
+      chown: () => {
+        throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+      },
+    });
+    expect(result).toEqual({
+      ok: false,
+      reason:
+        `the kernel's user is not a member of group 997 (the primary group of run_as user 'agent'), so it ` +
+        `cannot make owned path '${owned}' writable by that user`,
+    });
+  });
+
+  it('skips a path that does not exist and entries another user owns', () => {
+    const result = grantOwnedPathsToRunAsUser(spec, [join(scratch, 'missing'), scratch], {
+      kernelUid: me + 1,
+      chown: () => {
+        throw new Error('must not be called');
+      },
+    });
+    expect(result).toEqual({ ok: true });
+  });
+});
+
+describe('prepareRunAsCall', () => {
+  const cgroup = { mechanism: 'cgroup' as const, parent: '/sys/fs/cgroup/x' };
+  const caps = () => ({ permitted: 0xc0n, inheritable: 0xc0n });
+  const base = { name: 'agent', ownedPaths: ['/p/cards/a'], declaredOutputs: ['/p/cards/a/out.json'], containment: cgroup };
+  const deps = { ...linuxDeps, capabilities: caps, kernelUid: 999, chown: () => {}, chmod: () => {} };
+
+  it('resolves the login and grants the owned paths', () => {
+    expect(prepareRunAsCall(base, deps)).toEqual({ ok: true, spec });
+  });
+  it('names missing switch capabilities', () => {
+    expect(prepareRunAsCall(base, { ...deps, capabilities: () => ({ permitted: 0n, inheritable: 0n }) })).toEqual({
+      ok: false,
+      reason: SWITCH_CAPS_MISSING,
+    });
+  });
+  it('names a host where the kernel cannot end the child', () => {
+    const result = prepareRunAsCall({ ...base, containment: { mechanism: 'process-group', reason: 'read-only /sys/fs/cgroup' } }, deps);
+    expect(result).toEqual({
+      ok: false,
+      reason:
+        "the kernel cannot end a process it starts as 'agent' on this host: run_as needs cgroup containment, " +
+        'and only the process-group kill is available (read-only /sys/fs/cgroup)',
+    });
+  });
+  it('refuses a declared output outside the owned paths, since the child cannot write it', () => {
+    const result = prepareRunAsCall({ ...base, declaredOutputs: ['/p/result.json'] }, deps);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain("declared output '/p/result.json' is outside the card's owned paths");
+  });
+  it('refuses an output beside an owned dir that only shares its name prefix', () => {
+    const result = prepareRunAsCall({ ...base, declaredOutputs: ['/p/cards/ab/out.json'] }, deps);
+    expect(result.ok).toBe(false);
+  });
+});
+
+describe('prepareContainedCommand with run_as: refused without cgroups', () => {
+  it('refuses process-group containment before creating anything, naming why', () => {
+    try {
+      prepareContainedCommand({ mechanism: 'process-group', reason: 'no cgroup v2' }, ['/bin/true'], {}, undefined, spec);
+      throw new Error('expected a throw');
+    } catch (err) {
+      expect((err as Error).message).toBe(
+        "run_as 'agent' needs cgroup containment, because the kernel cannot end another user's processes " +
+          'without it, and this host has only the process-group kill (no cgroup v2)',
+      );
+      expect((err as { code?: string }).code).toBe(RUN_AS_FAILED_CODE);
+    }
+  });
+});
+
+// The cgroup's name carries the kernel's start time from /proc, so these build a cgroup argv only on Linux.
+const describeOnLinux = process.platform === 'linux' ? describe : describe.skip;
+if (process.platform !== 'linux') {
+  process.stderr.write('run-as.test.ts: skipping the cgroup argv tests: they need /proc (Linux only)\n');
+}
+
+describeOnLinux('prepareContainedCommand with run_as under cgroup containment', () => {
+  let scratch: string;
+  beforeEach(() => {
+    scratch = mkdtempSync(join(tmpdir(), 'run-as-cg-'));
+  });
+  afterEach(() => {
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  it('puts setpriv after the cgroup wrapper and before llexec', () => {
+    const prepared = prepareContainedCommand(
+      { mechanism: 'cgroup', parent: scratch },
+      ['/bin/sh', 'arg'],
+      { env: { PATH: '/usr/bin:/bin' } },
+      { helper: '/usr/local/bin/llexec', writable: ['/p/cards/a'] },
+      spec,
+    );
+    const procs = prepared.argv.indexOf(join(prepared.cgroup!, 'cgroup.procs'));
+    expect(prepared.argv.slice(0, 2)).toEqual(['/bin/sh', '-c']);
+    expect(prepared.argv.slice(procs + 1, procs + 10)).toEqual(buildRunAsArgv(spec, []));
+    expect(prepared.argv[procs + 9]).toBe('/usr/local/bin/llexec');
+    expect(prepared.argv.slice(-2)).toEqual([expect.stringMatching(/\/sh$/), 'arg']);
+  });
+
+  it('makes the spawn with the switch capabilities, refusing to spawn when they cannot be raised', () => {
+    const prepared = prepareContainedCommand({ mechanism: 'cgroup', parent: scratch }, ['/bin/sh'], { env: { PATH: '/usr/bin:/bin' } }, undefined, spec);
+    // This test process holds no CAP_SETUID/CAP_SETGID (and off Linux has no ambient set at all).
+    let spawned = false;
+    expect(() => prepared.spawn(() => { spawned = true; })).toThrow(SWITCH_CAPS_MISSING);
+    expect(spawned).toBe(false);
+  });
+
+  it('leaves argv and spawn exactly as before without run_as', () => {
+    const prepared = prepareContainedCommand({ mechanism: 'cgroup', parent: scratch }, ['/bin/sh'], { env: { PATH: '/usr/bin:/bin' } });
+    expect(prepared.argv.some((arg) => arg.includes('setpriv'))).toBe(false);
+    expect(prepared.spawn(() => 'spawned')).toBe('spawned');
+  });
+});
