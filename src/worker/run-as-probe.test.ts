@@ -5,7 +5,7 @@
  * run-as.container.test.ts.
  */
 import { describe, it, expect } from 'bun:test';
-import { checkRunAs, credentialCopyNotice, type RunAsProbeDeps } from './run-as-probe';
+import { checkRunAs, credentialCopyNotice, parseProbePid, printable, procAlive, type RunAsProbeDeps } from './run-as-probe';
 import { SWITCH_CAPS_MISSING } from './run-as';
 
 const CAPS = 0xc0n; // CAP_SETGID (6) and CAP_SETUID (7)
@@ -127,5 +127,26 @@ describe('credentialCopyNotice: the doctor notice for copied credentials (issue 
   it('limits itself to the adapters named', () => {
     expect(credentialCopyNotice([claude, codexApp], {}, ['codex-app-server'])).not.toContain('claude-headless');
     expect(credentialCopyNotice([claude], {}, ['opencode'])).toBeUndefined();
+  });
+});
+
+describe('the end-to-end probe helpers (issue #181)', () => {
+  it('reads the pid only from a complete first line, so a chunk that ends inside the digits is not a pid', () => {
+    expect(parseProbePid('1234\n')).toBe(1234);
+    expect(parseProbePid('12')).toBeNaN();
+    expect(parseProbePid('')).toBeNaN();
+    expect(parseProbePid('garbage\n')).toBeNaN();
+    expect(parseProbePid('-5\n')).toBeNaN();
+  });
+  it('replaces control characters in what the child printed, ESC included', () => {
+    expect(printable('  bad \u001b[2K\u001b]0;x\u0007 line\n')).toBe('bad ?[2K?]0;x? line');
+    expect(printable('x'.repeat(400))).toHaveLength(300);
+  });
+  it('treats a zombie and a missing entry as gone, and anything else, an unreadable entry included, as alive', () => {
+    const status = (state: string) => () => `Name:\tsh\nState:\t${state}\n`;
+    expect(procAlive(1, status('S (sleeping)'))).toBe(true);
+    expect(procAlive(1, status('Z (zombie)'))).toBe(false);
+    expect(procAlive(1, () => { throw Object.assign(new Error('gone'), { code: 'ENOENT' }); })).toBe(false);
+    expect(procAlive(1, () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); })).toBe(true);
   });
 });

@@ -251,6 +251,27 @@ describe('files the target user owns', () => {
     expect(existsSync(created[0]!)).toBe(false);
   });
 
+  it('removes a tree inside a directory the kernel cannot search, and does not call it a survivor', () => {
+    if (me === 0) return; // root searches everything; the case cannot arise
+    const { helper } = recordingHelper();
+    const parent = join(scratch, 'closed');
+    const inner = join(parent, 'tree');
+    mkdirSync(inner, { recursive: true });
+    chmodSync(parent, 0o000);
+    try {
+      expect(() => lstatSync(inner)).toThrow(); // the kernel gets EACCES, as for a login's 0700 dir
+      // The helper (this user, standing in for the login) can search it once the mode is restored.
+      removeRunAsOwnedTree(meSpec, inner, (s, argv, input) => {
+        chmodSync(parent, 0o700);
+        const result = helper(s, argv, input);
+        chmodSync(parent, 0o000);
+        return result;
+      });
+    } finally {
+      chmodSync(parent, 0o700);
+    }
+  });
+
   it('removes a tree with rm -rf as the user, and throws if it survives', () => {
     const { helper, calls } = recordingHelper();
     const dir = join(scratch, 'tree');

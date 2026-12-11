@@ -58,10 +58,22 @@ function procUid(pid: number): number | undefined {
   }
 }
 
-function procAlive(pid: number): boolean {
+/** The pid on the first complete line of the probe child's stdout, or NaN when there is none yet. */
+export function parseProbePid(text: string): number {
+  const line = text.includes('\n') ? text.split('\n')[0]!.trim() : '';
+  return /^[0-9]+$/.test(line) ? Number(line) : NaN;
+}
+
+/** Child output echoed into doctor's text: control characters (ESC included) replaced, so it cannot rewrite the terminal. */
+export function printable(text: string, max = 300): string {
+  // eslint-disable-next-line no-control-regex
+  return text.trim().replace(/[\u0000-\u001f\u007f-\u009f]/g, '?').slice(0, max);
+}
+
+export function procAlive(pid: number, read: (path: string) => string = (path) => readFileSync(path, 'utf8')): boolean {
   // A zombie is dead for this purpose: it runs nothing and holds nothing.
   try {
-    return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, 'utf8'));
+    return !/^State:\s+Z/m.test(read(`/proc/${pid}/status`));
   } catch (err) {
     // Only a missing entry means the process is gone. Any other read failure is unknown, and the probe fails closed.
     return (err as NodeJS.ErrnoException).code !== 'ENOENT';
@@ -122,13 +134,12 @@ export async function probeRunAsEndToEnd(
       await reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
-    const firstLine = text.includes('\n') ? text.split('\n')[0]!.trim() : '';
-    const pid = firstLine !== '' ? Number(firstLine) : NaN;
+    const pid = parseProbePid(text);
     if (!Number.isInteger(pid) || pid <= 0) {
       const stderr = await Promise.race([new Response(proc.stderr as ReadableStream).text(), Bun.sleep(500).then(() => '')]);
       return {
         ok: false,
-        reason: `the kernel could not start a process as '${spec.user.name}'${stderr.trim() !== '' ? `: ${stderr.trim().slice(0, 300)}` : ''}`,
+        reason: `the kernel could not start a process as '${spec.user.name}'${printable(stderr) !== '' ? `: ${printable(stderr)}` : ''}`,
       };
     }
     const uid = procUid(pid);

@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { openConduitDB, type ConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
-import { ensureCheckpointSchema, getIntentStatus } from '../checkpoint/checkpoint';
+import { ensureCheckpointSchema, readCheckpoint } from '../checkpoint/checkpoint';
 import { loadFlow } from '../flow/load';
 import type { FlowConfig } from '../types/kernel';
 import { runExecutor } from './executor';
@@ -144,6 +144,8 @@ describeRunAs(`issue #181: run_as output collection through the executor${unavai
     writeFileSync(join(dir, 'kernel-state.json'), JSON.stringify({ summary: 'kernel-secret' }), { mode: 0o600 });
     await run(writeFlow(registry, user), registry);
     expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('done');
+    // What was collected is what the child wrote, not just some valid output.
+    expect(readCheckpoint(db.getStateDb(), { flow: '1', card: 'entry', station: 'coder', attempt: 0 })?.output.payload).toEqual({ summary: 'from the child' });
   });
 
   it("does not follow an output the child left as a link to a kernel-readable file: the output is missing, the card scraps", async () => {
