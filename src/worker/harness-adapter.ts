@@ -108,6 +108,30 @@ export interface HarnessInvocation {
    * set, and must not start the process at all if it cannot.
    */
   confinement?: HarnessWriteConfinement;
+  /**
+   * A keyed session to continue (issue #180). Set by the executor only for a
+   * station that declares `worker.session`, which the loader allows only on
+   * `agent-sdk`. Absent: a fresh session whose files are deleted with the call.
+   */
+  session?: HarnessSessionBinding;
+}
+
+/** What the executor hands an adapter for a keyed session (issue #180). */
+export interface HarnessSessionBinding {
+  /**
+   * The key's directory (harness-session-store.ts `harnessSessionDir`), which
+   * exists. The adapter copies the stored session in from it before the call
+   * and the call's session back to it afterwards.
+   */
+  storeDir: string;
+  /** The session id stored for the key. Absent: start a fresh session. */
+  resumeId?: string;
+  /**
+   * Called once, when the call ends on any path (success or throw), with the
+   * id of the session whose files are now in `storeDir`. Not called when the
+   * call produced no session the store could keep.
+   */
+  onSessionId(id: string): void;
 }
 
 /** What the executor grants a confined call (issue #122). */

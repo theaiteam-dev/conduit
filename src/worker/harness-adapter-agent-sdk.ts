@@ -46,7 +46,18 @@
  * with `HARNESS_GATE_HOLD_CODE`, and the executor holds the card, as it does
  * when it cannot resolve the agent at dispatch.
  *
- * Not implemented here: session resume. Every invocation is a fresh session.
+ * Keyed sessions (issue #180). An invocation with `call.session` continues the
+ * session stored for its key. The call always gets a run-scoped config dir, as
+ * a confined call does, so it loads no operator plugin, agent, settings or
+ * CLAUDE.md. Before the call, the stored transcript is copied into that dir
+ * (harness-session-store.ts) and its id passed as `resume`; after the call, on
+ * every path, the session the CLI reported is copied back to the key's
+ * directory and its id handed to `call.session.onSessionId`. Everything else
+ * in the config dir is deleted with it. A stored id whose transcript is gone
+ * starts a fresh session; one the CLI refuses ("No conversation found") is
+ * retried once, fresh, in a new process. Both emit a `session-lost`
+ * lifecycle event and neither fails the call. Without `call.session` every
+ * invocation is a fresh session, as before.
  */
 
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
@@ -69,6 +80,7 @@ import {
 import { buildHarnessChildEnv } from './harness-runner';
 import { resolveClaudePluginAgent } from './claude-plugin-agents';
 import { createRunScopedClaudeConfigDir, removeRunScopedClaudeConfigDir } from './claude-config-isolation';
+import { persistSession, stageStoredSession, storedSessionPresent } from './harness-session-store';
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
 import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
 import { existsSync, statSync } from 'node:fs';
@@ -128,6 +140,20 @@ const HOLD_STOP_WAIT_MS = 5_000;
 const AGENT_NOT_LOADED: GateDenyCode = 'agent_not_loaded';
 /** Bytes of the child's stderr kept for rate-limit detection and error detail. */
 const STDERR_TAIL_BYTES = 2_000;
+/** What the CLI says when it cannot resume a session id (measured with Claude Code 2.1.293). */
+const RESUME_REFUSED_RE = /No conversation found with session ID/i;
+
+/** Tokens a main-thread assistant message's request carried as context, or undefined without usage. */
+function requestContextTokens(m: Record<string, unknown>): number | undefined {
+  if (m.parent_tool_use_id !== null && m.parent_tool_use_id !== undefined) return undefined;
+  const message = m.message;
+  if (typeof message !== 'object' || message === null) return undefined;
+  const usage = (message as Record<string, unknown>).usage;
+  if (typeof usage !== 'object' || usage === null) return undefined;
+  const u = usage as Record<string, unknown>;
+  const n = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  return n(u.input_tokens) + n(u.cache_read_input_tokens) + n(u.cache_creation_input_tokens);
+}
 
 function fail(reason: string, code?: string, detail?: Record<string, unknown>): never {
   throw Object.assign(new Error(`agent-sdk: ${reason}`), code !== undefined ? { code } : {}, detail ?? {});
@@ -157,7 +183,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         : { present: false, detail: resolved.error };
     });
 
-  return {
+  const adapter: HarnessAdapter = {
     name: 'agent-sdk',
     reportsUsage: true,
     canRestrictTools: true,
@@ -189,13 +215,17 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
 
       // Built before the dir exists: nothing between the dir's creation and the try below can throw.
       const baseEnv = buildHarnessChildEnv(config.envAllowlist, sourceEnv);
+      // Issue #180: a keyed session always runs in a run-scoped config dir, where its files are staged.
+      const session = call.session;
+      // The session the CLI reported, and whether a fresh retry took the call over. Read by the finally.
+      const sessionState: { id: string | undefined; delegated: boolean } = { id: undefined, delegated: false };
       // Issue #122: a write-confined call always gets a run-scoped config dir, since the operator's own
       // is not in its writable set, and a per-call temp dir that TMPDIR and the XDG cache and state dirs
       // point at (the CLI writes version locks and logs under them).
       const confined = call.confinement;
       // Throws before anything is spawned when the child could not authenticate.
       const configDir =
-        config.isolateConfig === true || confined !== undefined
+        config.isolateConfig === true || confined !== undefined || session !== undefined
           ? createRunScopedClaudeConfigDir(sourceEnv, config.envAllowlist)
           : undefined;
       let callTmp: CallTempDir | undefined;
@@ -216,7 +246,26 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         // Throws before anything is spawned if the confinement cannot be built: never run unconfined.
         const spawnConfinement: SpawnWriteConfinement | undefined =
           confined !== undefined ? requireSpawnConfinement(confined, callTmp, [configDir]) : undefined;
-        const emit = call.onEvent !== undefined ? createHarnessEventEmitter(call.onEvent) : undefined;
+        // Counts what was sent, so a fresh retry after a refused resume continues the numbering.
+        let eventsSent = 0;
+        const onEvent = call.onEvent;
+        const emit =
+          onEvent !== undefined
+            ? createHarnessEventEmitter((e) => {
+                eventsSent = e.seq + 1;
+                onEvent(e);
+              })
+            : undefined;
+        // Issue #180: resume only a session whose transcript is still stored; otherwise start fresh.
+        let resumeId: string | undefined;
+        if (session?.resumeId !== undefined) {
+          if (storedSessionPresent(session.storeDir, session.resumeId)) {
+            stageStoredSession(session.storeDir, configDir!);
+            resumeId = session.resumeId;
+          } else {
+            emit?.({ type: 'lifecycle', phase: 'session-lost' });
+          }
+        }
         const abortController = new AbortController();
         // Mutated from callbacks, so held in an object: a bare `let` would be narrowed to its initial value.
         const st: {
@@ -427,11 +476,14 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           ...(model !== undefined ? { model } : {}),
           ...(agent !== undefined ? { agent } : {}),
           ...(pluginDirs.length > 0 ? { plugins: pluginDirs.map((path) => ({ type: 'local' as const, path })) } : {}),
+          ...(resumeId !== undefined ? { resume: resumeId } : {}),
         };
 
         // Stream state.
         let result: ClaudeResultPayload | null = null;
         let assistantError: string | undefined;
+        // Issue #180: the context size of the last main-thread request, stamped on each usage event.
+        let contextTokens: number | undefined;
         const windowsByName = new Map<string, RateLimitWindow>();
         let rateLimitStatus: string | undefined;
         let rateLimitOverage: boolean | undefined;
@@ -505,6 +557,12 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
                 break;
               }
             }
+            // The init message names the session; any later message carries the same id.
+            if (typeof m.session_id === 'string') {
+              if (m.type === 'system' && m.subtype === 'init') sessionState.id = m.session_id;
+              else sessionState.id ??= m.session_id;
+            }
+            if (m.type === 'assistant') contextTokens = requestContextTokens(m) ?? contextTokens;
             if (m.type === 'result') result = m as unknown as ClaudeResultPayload;
             else if (m.type === 'assistant' && typeof m.error === 'string') assistantError = m.error;
             else if (m.type === 'rate_limit_event' && typeof m.rate_limit_info === 'object' && m.rate_limit_info !== null) {
@@ -514,7 +572,9 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
               if (typeof info.isUsingOverage === 'boolean') rateLimitOverage = info.isUsingOverage;
               for (const w of rateLimitWindowsFromInfo(info)) windowsByName.set(w.name, w);
             }
-            for (const event of mapClaudeStreamMessage(m, index)) emit?.(event);
+            for (const event of mapClaudeStreamMessage(m, index)) {
+              emit?.(event.type === 'usage' && contextTokens !== undefined ? { ...event, contextTokens } : event);
+            }
             index += 1;
           }
         } catch (err) {
@@ -558,6 +618,27 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
               ? { type: 'lifecycle', phase: 'timeout' }
               : { type: 'lifecycle', phase: 'end', ...(exitCode !== undefined ? { exitCode } : {}) },
         );
+
+        // Issue #180: the CLI refused the stored id. Start the same call over in a fresh session, once, in a
+        // new process and config dir. The refused attempt billed nothing (it ended before any request).
+        if (
+          resumeId !== undefined &&
+          session !== undefined &&
+          result?.subtype !== 'success' &&
+          RESUME_REFUSED_RE.test(
+            [st.stderrTail, iteratorError instanceof Error ? iteratorError.message : String(iteratorError ?? ''), result?.result ?? '',
+              JSON.stringify((result as { errors?: unknown } | null)?.errors ?? '')].join('\n'),
+          )
+        ) {
+          emit?.({ type: 'lifecycle', phase: 'session-lost' });
+          sessionState.delegated = true;
+          const offset = eventsSent;
+          return await adapter.invoke({
+            ...call,
+            session: { ...session, resumeId: undefined },
+            ...(onEvent !== undefined ? { onEvent: (e) => onEvent({ ...e, seq: e.seq + offset }) } : {}),
+          });
+        }
 
         // An agent the CLI did not load wins over everything: whatever ran, ran as the wrong agent. It holds
         // the card, as an agent the kernel cannot resolve at dispatch does, and the spend is billed.
@@ -638,9 +719,21 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         if (usage === undefined) fail('response payload had a missing or malformed usage object');
         return { outputs: [], usage };
       } finally {
+        // Issue #180: keep the session the CLI reported, on every path, before its config dir goes. A copy that
+        // fails leaves the store as it was and reports no id, so the executor can tell the turn was not kept.
+        if (session !== undefined && configDir !== undefined && !sessionState.delegated && sessionState.id !== undefined) {
+          let kept = false;
+          try {
+            kept = persistSession(configDir, session.storeDir, sessionState.id);
+          } catch {
+            kept = false;
+          }
+          if (kept) session.onSessionId(sessionState.id);
+        }
         if (configDir !== undefined) removeRunScopedClaudeConfigDir(configDir);
         if (callTmp !== undefined) removeCallTempDir(callTmp);
       }
     },
   };
+  return adapter;
 }
