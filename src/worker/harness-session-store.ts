@@ -20,7 +20,9 @@
  *   <root>/<sha256 of [flow, station, key]>/
  *     key.json      which flow, station and key the directory belongs to
  *     session/      the `projects/` subtree of the config dir, holding only
- *                   the stored session's files
+ *                   the stored session's files, and `baseline.json`, what
+ *                   the kernel has billed for that session so far
+ *                   (harness-session-billing.ts)
  *
  * Directories are created mode 0700 and files 0600: a transcript holds the
  * whole conversation, tool inputs and outputs included.
@@ -45,6 +47,9 @@ import { basename, dirname, join } from 'node:path';
 export const HARNESS_SESSIONS_DIRNAME = 'harness-sessions';
 
 const SESSION_SUBDIR = 'session';
+const BASELINE_FILE = 'baseline.json';
+/** A baseline is a few hundred bytes; anything far larger is not one. */
+const BASELINE_MAX_BYTES = 64 * 1024;
 const PROJECTS_DIR = 'projects';
 
 /**
@@ -111,6 +116,38 @@ function projectSlugDirs(base: string): string[] {
 }
 
 /**
+ * Read a regular file without following a link at its last component: the
+ * same open and descriptor check as `copyRegularFile`. Undefined when it is
+ * missing, not a regular file, or larger than `maxBytes`.
+ */
+function readRegularFile(path: string, maxBytes: number): string | undefined {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    return undefined;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return undefined;
+    return readFileSync(fd, 'utf-8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * The stored session's billing baseline, as text, or undefined when there is
+ * none. Read with the transcript's no-link rule; the caller parses it as
+ * untrusted (parseSessionBaseline).
+ */
+export function readStoredBaselineText(dir: string): string | undefined {
+  const session = join(dir, SESSION_SUBDIR);
+  if (!isRealDir(session)) return undefined;
+  return readRegularFile(join(session, BASELINE_FILE), BASELINE_MAX_BYTES);
+}
+
+/**
  * Copy one regular file to a new file at `dst`, mode 0600. The source is
  * opened with O_NOFOLLOW (and O_NONBLOCK, so a FIFO swapped in cannot block
  * the open) and checked on the descriptor, so a link or special file put
@@ -168,13 +205,16 @@ export function stageStoredSession(dir: string, configDir: string): void {
 /**
  * Copy one session's files out of a config dir into the key's directory,
  * replacing whatever was stored before. Only `<id>.jsonl` and `<id>/` are
- * copied, from whichever project slug holds them. Returns false, and leaves
- * the store as it was, when the config dir holds no transcript for the id.
+ * copied, from whichever project slug holds them. `baselineText`, when given,
+ * is written as the session's billing baseline in the same new copy, so the
+ * baseline always describes the transcript stored beside it; without it the
+ * stored session has no baseline. Returns false, and leaves the store as it
+ * was, when the config dir holds no transcript for the id.
  *
  * The new copy is built in a sibling directory and renamed into place, so a
  * crash mid-copy leaves either the old session or the new one, never half.
  */
-export function persistSession(configDir: string, dir: string, sessionId: string): boolean {
+export function persistSession(configDir: string, dir: string, sessionId: string, baselineText?: string): boolean {
   if (!isValidSessionId(sessionId)) return false;
   const slugs = projectSlugDirs(configDir).filter((slug) => isRegularFile(join(slug, `${sessionId}.jsonl`)));
   if (slugs.length === 0) return false;
@@ -202,6 +242,10 @@ export function persistSession(configDir: string, dir: string, sessionId: string
       return false;
     }
     for (const d of [staging, join(staging, PROJECTS_DIR)]) chmodSync(d, 0o700);
+    if (baselineText !== undefined) {
+      writeFileSync(join(staging, BASELINE_FILE), baselineText, { mode: 0o600, flag: 'wx' });
+      chmodSync(join(staging, BASELINE_FILE), 0o600);
+    }
     const current = join(dir, SESSION_SUBDIR);
     const old = join(dir, `${SESSION_SUBDIR}.old-${randomBytes(6).toString('hex')}`);
     if (existsSync(current)) renameSync(current, old);

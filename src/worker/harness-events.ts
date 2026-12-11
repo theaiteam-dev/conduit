@@ -98,8 +98,11 @@ export type HarnessEventBody =
        * session the call ran in could not be stored for its key (the copy
        * failed, or no regular transcript was found for the id), so the key's
        * next call resumes the session stored before this one.
+       * `session-baseline-missing` (issue #180) precedes `start` when a
+       * resumed session has no readable billing baseline, so the call is
+       * billed from its own requests rather than the CLI's session totals.
        */
-      phase: 'start' | 'end' | 'timeout' | 'idle-timeout' | 'session-lost' | 'session-not-kept';
+      phase: 'start' | 'end' | 'timeout' | 'idle-timeout' | 'session-lost' | 'session-not-kept' | 'session-baseline-missing';
       /** On `end`, when the process reported one. */
       exitCode?: number;
     };

@@ -59,7 +59,14 @@
  * lifecycle event and neither fails the call. A session the adapter could not
  * copy back (the copy failed, or the config dir held no regular transcript for
  * the reported id) emits `session-not-kept` after `end`; the stored session
- * stays as it was and the call's outcome does not change. Without `call.session` every
+ * stays as it was and the call's outcome does not change.
+ *
+ * A resumed call is billed for what it added, not for the session's running
+ * totals the CLI reports: each result message is rewritten against the
+ * stored baseline before anything reads it (harness-session-billing.ts), so
+ * the returned usage, the budget folds and the journaled usage event all get
+ * the difference. Without a readable baseline the call bills its own
+ * requests and emits `session-baseline-missing`. Without `call.session` every
  * invocation is a fresh session, as before.
  */
 
@@ -83,7 +90,11 @@ import {
 import { buildHarnessChildEnv } from './harness-runner';
 import { resolveClaudePluginAgent } from './claude-plugin-agents';
 import { createRunScopedClaudeConfigDir, removeRunScopedClaudeConfigDir } from './claude-config-isolation';
-import { persistSession, stageStoredSession, storedSessionPresent } from './harness-session-store';
+import { persistSession, readStoredBaselineText, stageStoredSession, storedSessionPresent } from './harness-session-store';
+import {
+  baselineFromResult, billSinceBaseline, OwnRequestUsage, parseSessionBaseline, serializeSessionBaseline,
+  zeroBaseline, type SessionBaseline,
+} from './harness-session-billing';
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
 import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
 import { existsSync, statSync } from 'node:fs';
@@ -222,6 +233,15 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
       const session = call.session;
       // The session the CLI reported, and whether a fresh retry took the call over. Read by the finally.
       const sessionState: { id: string | undefined; delegated: boolean } = { id: undefined, delegated: false };
+      // Issue #180: billing a resumed session. `rawResult` is the last result message as the CLI sent it, whose
+      // totals become the next baseline; `baseline` is what was billed before this call (undefined when it is
+      // missing on a resumed call); `own` collects this call's requests for the missing-baseline fallback.
+      const billing: {
+        resumed: boolean;
+        baseline: SessionBaseline | undefined;
+        rawResult: Record<string, unknown> | undefined;
+        own: OwnRequestUsage;
+      } = { resumed: false, baseline: undefined, rawResult: undefined, own: new OwnRequestUsage() };
       // Issue #122: a write-confined call always gets a run-scoped config dir, since the operator's own
       // is not in its writable set, and a per-call temp dir that TMPDIR and the XDG cache and state dirs
       // point at (the CLI writes version locks and logs under them).
@@ -267,10 +287,14 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           if (storedSessionPresent(session.storeDir, session.resumeId)) {
             stageStoredSession(session.storeDir, configDir!);
             resumeId = session.resumeId;
+            // What the kernel has billed for this session so far; the result's totals are billed against it.
+            billing.baseline = parseSessionBaseline(readStoredBaselineText(session.storeDir), resumeId);
+            if (billing.baseline === undefined) emit?.({ type: 'lifecycle', phase: 'session-baseline-missing' });
           } else {
             emit?.({ type: 'lifecycle', phase: 'session-lost' });
           }
         }
+        billing.resumed = resumeId !== undefined;
         const abortController = new AbortController();
         // Mutated from callbacks, so held in an object: a bare `let` would be narrowed to its initial value.
         const st: {
@@ -532,7 +556,18 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           for await (const message of stream) {
             call.onProgress?.();
             resetIdleTimer();
-            const m = message as unknown as Record<string, unknown>;
+            let m = message as unknown as Record<string, unknown>;
+            // Issue #180: on a resumed session the result reports the session's running totals, earlier
+            // invocations included. Rewrite it to what this call added before anything reads it.
+            if (billing.resumed) {
+              if (m.type === 'assistant') billing.own.add(m);
+              if (m.type === 'result') {
+                billing.rawResult = m;
+                m = billing.baseline !== undefined ? billSinceBaseline(m, billing.baseline) : billing.own.bill(m);
+              }
+            } else if (session !== undefined && m.type === 'result') {
+              billing.rawResult = m;
+            }
             // The CLI emits init at the start of each turn. Before any API call, so ending the call here
             // bills nothing. A session that reaches an assistant or result message with no init at all is
             // a miss too: the list was never seen, so the agent cannot be confirmed.
@@ -731,7 +766,21 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         if (session !== undefined && configDir !== undefined && !sessionState.delegated && sessionState.id !== undefined) {
           let kept = false;
           try {
-            kept = persistSession(configDir, session.storeDir, sessionState.id);
+            // The baseline stored with the transcript is what has now been billed for the session: the last
+            // result's totals when one arrived; zero for a fresh session that ended without one; and for a
+            // resumed call that ended without one (a park, timeout or crash), the baseline it started from,
+            // so the next resumed call's difference also bills what this interrupted turn spent. A missing
+            // baseline stays missing.
+            const id = sessionState.id;
+            const next =
+              billing.rawResult !== undefined
+                ? baselineFromResult(id, billing.rawResult)
+                : billing.resumed
+                  ? billing.baseline
+                  : zeroBaseline(id);
+            kept = persistSession(
+              configDir, session.storeDir, id, next !== undefined ? serializeSessionBaseline(next) : undefined,
+            );
           } catch {
             kept = false;
           }

@@ -746,7 +746,7 @@ export interface HarnessEventRowInput {
   contextTokens?: number;
   rateLimitStatus?: string;
   rateLimitWindows?: RateLimitWindow[];
-  /** On lifecycle: start, end, timeout, idle-timeout, session-lost or session-not-kept. */
+  /** On lifecycle: start, end, timeout, idle-timeout, session-lost, session-not-kept or session-baseline-missing. */
   phase?: string;
   /** On gate-decision (issue #21): the gate's answer, its code, the subagent id, and a sanitised reason. */
   decision?: string;

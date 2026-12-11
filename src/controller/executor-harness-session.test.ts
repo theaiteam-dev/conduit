@@ -49,7 +49,7 @@ interface Cli {
  * `rateLimitCalls` lists the 0-based calls that end on a provider cap after
  * writing their turn to the transcript.
  */
-function fakeCli(opts: { rateLimitCalls?: number[]; dropTranscriptCalls?: number[] } = {}): Cli {
+function fakeCli(opts: { rateLimitCalls?: number[]; dropTranscriptCalls?: number[]; cumulativeInput?: number } = {}): Cli {
   const seen: Options[] = [];
   const sessions: string[] = [];
   const query: AgentSdkQueryFn = ({ prompt, options }) => {
@@ -89,12 +89,34 @@ function fakeCli(opts: { rateLimitCalls?: number[]; dropTranscriptCalls?: number
       }
       writeFileSync(join(options.cwd!, 'result.json'), JSON.stringify({ summary: answer }));
       if (opts.dropTranscriptCalls?.includes(callIndex) === true) rmSync(transcript);
-      yield result(id);
+      yield opts.cumulativeInput !== undefined ? cumulativeResult(slugDir, id, opts.cumulativeInput) : result(id);
     }
     const gen = run();
     return { async *[Symbol.asyncIterator]() { for await (const m of gen) yield m as unknown as SDKMessage; } };
   };
   return { query, seen, sessions };
+}
+
+/**
+ * With `cumulativeInput`, each call makes one request of that many input tokens, and its result reports the
+ * session's running totals as the real CLI does on resume: `modelUsage` and `total_cost_usd` over every call
+ * of the session, kept in `<id>/totals.json` beside the transcript.
+ */
+function cumulativeResult(slugDir: string, id: string, input: number): Msg {
+  const file = join(slugDir, id, 'totals.json');
+  mkdirSync(join(slugDir, id), { recursive: true });
+  const total = (existsSync(file) ? (JSON.parse(readFileSync(file, 'utf-8')) as { input: number }).input : 0) + input;
+  writeFileSync(file, JSON.stringify({ input: total }));
+  return {
+    ...result(id),
+    total_cost_usd: total / 1_000_000,
+    usage: { input_tokens: input, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    modelUsage: {
+      'claude-haiku': {
+        inputTokens: total, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: total / 1_000_000,
+      },
+    },
+  };
 }
 
 function result(id: string): Msg {
@@ -141,7 +163,7 @@ function registryFor(cli: Cli): HarnessRegistry {
   ]);
 }
 
-function writeFlow(registry: HarnessRegistry, opts: { maxAttempts?: number } = {}): FlowConfig {
+function writeFlow(registry: HarnessRegistry, opts: { maxAttempts?: number; maxTokens?: number } = {}): FlowConfig {
   mkdirSync(join(projectDir, 'prompts'), { recursive: true });
   writeFileSync(join(projectDir, 'prompts', 'wake.md'), 'EVENT: {{event.json}}');
   writeFileSync(
@@ -151,7 +173,7 @@ flow: orchestrator
 project_root: .
 flow_version: 1
 budgets:
-  run: { wall_clock_minutes: 600, max_tokens: 100000 }
+  run: { wall_clock_minutes: 600, max_tokens: ${opts.maxTokens ?? 100000} }
   per_card: { max_execution_attempts: ${opts.maxAttempts ?? 2} }
   liveness: { no_progress_minutes: 3 }
 terminal_lanes: [done, scrap, hold]
@@ -330,5 +352,27 @@ describe('issue #180 — a session that could not be kept', () => {
     seedCard('run-3', { repo: 'acme/repo', number: 7, ask: 'repeat the word' });
     await runOnce('run-3', flow, registry);
     expect(cli.seen[2]!.resume).toBe(firstId);
+  });
+});
+
+describe('issue #180 — a resumed run is billed only its own share', () => {
+  it('folds, journals and budgets run 2 at its own tokens, not the session total the CLI reports', async () => {
+    // Each run spends 600 tokens; the CLI reports 600 after run 1 and 1,200 after run 2. A 1,000-token run
+    // budget passes run 2 only when it is billed its share.
+    const cli = fakeCli({ cumulativeInput: 600 });
+    const registry = registryFor(cli);
+    const flow = writeFlow(registry, { maxTokens: 1000 });
+    seedCard('run-1', { repo: 'acme/repo', number: 7, ask: 'remember zebra' });
+    await runOnce('run-1', flow, registry);
+    seedCard('run-2', { repo: 'acme/repo', number: 7, ask: 'repeat the word' });
+    await runOnce('run-2', flow, registry);
+
+    expect(cli.seen[1]!.resume).toBe(cli.sessions[0]);
+    expect(laneOf('run-2')).toBe('done');
+    const span = db!.getJournalSpansForRun('run-2', 'entry').find((sp) => sp.name === 'wake.harness')!;
+    expect(span.inputTokens).toBe(600);
+    const usage = db!.getHarnessEventsForRun('run-2', 'entry').filter((e) => e.kind === 'usage');
+    expect(usage.map((e) => e.tokens)).toEqual([600]);
+    expect(usage[0]!.costUsd).toBeCloseTo(0.0006, 12);
   });
 });
