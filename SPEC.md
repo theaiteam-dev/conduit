@@ -1026,6 +1026,24 @@ call intervals, and waited card-time over overlapped calls as, at each moment, t
 `ready_waiting` among the calls running then. A span without `started_at_ms`, including every
 span of a journal written before overlap existed, adds its full duration.
 
+### Keyed harness sessions (issue #180)
+
+A `kind: harness` station on the `agent-sdk` adapter may declare `worker.session.key`, a
+non-empty list of JSON paths into the station's first declared input. The loader rejects it
+on any other adapter, naming the adapter, on a station with `overlap: true`, and in a flow
+with no `flow:` name. The key's resolved values, with the flow name and station id, name one
+session. An invocation with a key continues that session's conversation: the kernel stores
+the session id in the state DB and the session's transcript next to it, and passes both to
+the next invocation with the same key. At most one invocation uses a key at a time; an
+invocation that cannot take the key within its call timeout plus 60 seconds, or whose key
+does not resolve, holds the card. A keyed call always runs with a run-scoped Claude
+configuration directory. When the stored transcript is missing or the CLI refuses it, the
+call starts a fresh session, journals a `lifecycle session-lost` event and continues. A
+rate-limit park does not end a session: the re-invocation resumes it. Sessions are not part
+of the binding stamp, and a checkpoint skip on resume does not invoke the harness or touch
+the session. `conduit session drop` removes a key's session. Storage and readers are in
+[`docs/harness-containment.md`](docs/harness-containment.md).
+
 ### The atomic claim (rev-1 C6)
 deps + WIP + worker-slot must become true at a **single linearization point**. They live
 in different substrates (deps/WIP in SQLite; worker slot is physical), so the claim is a

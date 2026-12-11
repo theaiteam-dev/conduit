@@ -16,6 +16,20 @@ historical context, not public releases or public repository history.
 - `conduit watch [--run <id>]` opens a read-only terminal view of a run's
   cards, stations, and status. It follows the newest run by default and
   requires a terminal at least 160 columns wide and 20 rows tall.
+- An `agent-sdk` harness station can continue one Claude Code session per key
+  across invocations with `worker.session.key`, a list of JSON paths into the
+  station's first input. The kernel stores the session id in the state DB and the
+  session files next to it, runs one invocation per key at a time, and starts a
+  fresh session with a `session-lost` journal event when the stored one is gone.
+  `conduit session drop <flow> <station> <key part>...` forgets a key's session.
+  See `docs/harness-containment.md`.
+- The harness `usage` event carries `contextTokens`, the last request's context
+  size, on the `agent-sdk` adapter, and `journal inspect` prints it.
+
+### Changed
+
+- The state DB schema is version 13 (adds `harness_sessions`). An older DB is
+  migrated on open; a binary older than this one refuses a version 13 DB.
 
 ## [2.1.0] - 2026-11-10
 

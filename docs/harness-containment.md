@@ -726,6 +726,46 @@ What isolation does **not** fence, stated so the claim stays narrow:
   `OPENCODE_AUTH_CONTENT`. A credential the child refreshes is not written back to the
   operator's `auth.json`.
 
+## Keyed sessions on `agent-sdk`
+
+A station with `worker.session.key` (issue #180, `agent-sdk` only) continues one Claude
+Code session per key across invocations. The kernel keeps two things per key:
+
+- **The session id**, in the state DB table `harness_sessions`, keyed by flow name,
+  station id and the key's resolved values. The same row holds the lease that lets only
+  one invocation use a key at a time.
+- **The session's files**, next to the state DB in `harness-sessions/<hash>/`, where
+  `<hash>` is the first 32 hex digits of the SHA-256 of the flow, station and key.
+  `key.json` in that directory names the flow, station and key it belongs to, so an
+  operator can find a key's files without computing the hash. `session/projects/<cwd
+  slug>/` holds the transcript, `<id>.jsonl`, and the `<id>/` directory of its subagent
+  transcripts, as Claude Code writes them. Nothing else from the config dir is kept:
+  no credentials, settings, plugin or account state.
+
+**Who can read them.** Directories are created mode 0700 and files 0600, owned by the
+kernel's OS user. Any process running as that user can read them, which includes every
+harness child: a transcript holds the whole conversation, including tool output, so
+whatever a call read (file contents, command output, an echoed secret) is on disk until
+the key is dropped. During a keyed call the kernel copies the key's `projects/` tree
+into the call's run-scoped `CLAUDE_CONFIG_DIR`, so the child reads its own session there,
+and copies the transcript back when the call ends; the run-scoped dir is deleted as for
+any isolated call. A keyed call always gets a run-scoped config dir, whatever
+`CONDUIT_HARNESS_AGENT_SDK_ISOLATE_CONFIG` says, so it loads no operator plugin, user
+agent, user settings or user `CLAUDE.md`. Running the child as a different OS user
+(`run_as`, issue #181) changes who owns these files and is described with that option.
+
+**What resuming carries.** A resumed session replays every earlier turn for the key.
+Text a previous call took in, such as an issue body, is part of every later call's
+context until the key is dropped; it is not re-checked by the gate, which sees tool
+calls, not context. Size and cost grow with the transcript: the `usage` event's
+`contextTokens` reports the last request's context size, so a flow can watch it.
+
+**Lost and refused sessions.** When the stored transcript is missing, or the CLI refuses
+the resume ("No conversation found with session ID"), the call starts a fresh session,
+journals a `lifecycle session-lost` event and continues; the new id replaces the old.
+`conduit session drop <flow> <station> <key part>...` removes a key's id and files, and
+is refused while an invocation holds the key.
+
 ## Network posture: full egress in v1
 
 **Harness stations have full network egress in v1.** This is stated plainly, not implied
