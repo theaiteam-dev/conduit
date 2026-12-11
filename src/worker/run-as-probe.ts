@@ -105,10 +105,24 @@ export async function probeRunAsEndToEnd(
     if (contained.cgroup !== undefined) await removeCgroup(contained.cgroup);
   };
   try {
+    // Accumulate stdout until the first newline (a chunk may end inside the digits) or the step timeout.
     const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
-    const first = await Promise.race([reader.read(), Bun.sleep(PROBE_STEP_MS).then(() => undefined)]);
-    reader.releaseLock();
-    const pid = first?.value !== undefined ? Number(new TextDecoder().decode(first.value).trim().split('\n')[0]) : NaN;
+    const decoder = new TextDecoder();
+    let text = '';
+    const deadline = Date.now() + PROBE_STEP_MS;
+    try {
+      while (!text.includes('\n') && Date.now() < deadline) {
+        const chunk = await Promise.race([reader.read(), Bun.sleep(Math.max(1, deadline - Date.now())).then(() => undefined)]);
+        if (chunk === undefined || chunk.done) break;
+        text += decoder.decode(chunk.value, { stream: true });
+      }
+    } finally {
+      // The timed-out read may still be pending: cancel it so releasing the lock cannot reject it unhandled.
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
+    const firstLine = text.includes('\n') ? text.split('\n')[0]!.trim() : '';
+    const pid = firstLine !== '' ? Number(firstLine) : NaN;
     if (!Number.isInteger(pid) || pid <= 0) {
       const stderr = await Promise.race([new Response(proc.stderr as ReadableStream).text(), Bun.sleep(500).then(() => '')]);
       return {

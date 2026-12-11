@@ -702,7 +702,11 @@ cases of the containment conformance suite, and by `src/worker/run-as.container.
   read and write (and search and setgid on directories), and leaves the rest of the
   project root alone. Declared outputs must lie inside the owned paths
   (`output_scope: owned_dir` does this); otherwise the card holds before the call,
-  because the child could not write them.
+  because the child could not write them. After the call the kernel reads each declared
+  output without following links: the owned path and every directory below it are opened
+  with `O_NOFOLLOW` through their parent's descriptor, and the output must be a regular
+  file. A child that leaves a symlink where an output belongs, to a file only the kernel
+  can read, gets the output treated as missing.
 - The grant never follows a path twice, because a child of the same login can write
   directories granted earlier and swap an entry for a symlink at any moment. Each entry
   is opened with `O_NOFOLLOW` through its parent's descriptor, checked with `fstat`, and

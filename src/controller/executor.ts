@@ -56,7 +56,7 @@ import {
   type WriteConfinement,
 } from '../worker/landlock-confinement';
 import { resolveContainment } from '../worker/cgroup-containment';
-import { prepareRunAsCall, type RunAsSpec } from '../worker/run-as';
+import { prepareRunAsCall, readRunAsOutput, type RunAsSpec } from '../worker/run-as';
 import { attemptClaim, beginWork, renewLease, reconcile } from '../dispatch/claim';
 import { checkCommandAllowed, runDeterministic, deterministicCardEnv } from '../worker/deterministic';
 import { runTransformStation, coerciveParse, computeFindingsHash } from '../worker/transform';
@@ -4409,6 +4409,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     // deployment.
     const effectiveRunAs = stationConfig.run_as ?? harnessAdapter.runAs;
     let runAs: RunAsSpec | undefined;
+    const runAsOwnedPaths = (card.owned_paths ?? []).map((path) => resolve(projectRoot, path));
     if (effectiveRunAs !== undefined) {
       const prepared =
         harnessAdapter.canRunAs !== true
@@ -4416,7 +4417,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           : prepareRunAsCall({
               name: effectiveRunAs,
               projectRoot,
-              ownedPaths: (card.owned_paths ?? []).map((path) => resolve(projectRoot, path)),
+              ownedPaths: runAsOwnedPaths,
               declaredOutputs: declaredOutputs.map((output) => output.path),
               containment: await resolveContainment(),
             });
@@ -4853,8 +4854,16 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // "validated present" == the declared output file exists on disk at its
       // resolved path — the harness wrote it itself during invoke. A directory
       // at the path is not an output: it could not be hashed below.
+      // Under run_as the child can leave a symlink where an output belongs (it can
+      // write the owned path), so the output is read without following links
+      // (readRunAsOutput) and a link is as good as missing.
+      const readOutput = (p: string): Buffer => (runAs !== undefined ? readRunAsOutput(runAsOwnedPaths, p) : readFileSync(p));
       const isFile = (p: string): boolean => {
         try {
+          if (runAs !== undefined) {
+            readRunAsOutput(runAsOwnedPaths, p);
+            return true;
+          }
           return statSync(p).isFile();
         } catch {
           return false;
@@ -4878,7 +4887,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       let payload: unknown = null;
       if (outputFile !== undefined) {
         try {
-          payload = coerciveParse(readFileSync(outputFile.path, 'utf-8'));
+          payload = coerciveParse(readOutput(outputFile.path).toString('utf-8'));
         } catch {
           payload = null;
         }
@@ -4929,7 +4938,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       const artifactHashes: Record<string, string> = {};
       for (const { name, path } of declaredOutputs) {
         try {
-          artifactHashes[name] = createHash('sha256').update(readFileSync(path)).digest('hex');
+          artifactHashes[name] = createHash('sha256').update(readOutput(path)).digest('hex');
         } catch {
           /* best-effort — presence of this exact file was already confirmed above */
         }

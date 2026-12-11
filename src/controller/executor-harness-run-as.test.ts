@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { openConduitDB, type ConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
-import { ensureCheckpointSchema } from '../checkpoint/checkpoint';
+import { ensureCheckpointSchema, getIntentStatus } from '../checkpoint/checkpoint';
 import { loadFlow } from '../flow/load';
 import type { FlowConfig } from '../types/kernel';
 import { runExecutor } from './executor';
@@ -70,7 +70,7 @@ function fakeHarness(opts: { canRunAs?: boolean; runAs?: string }): { adapter: H
   return { adapter, calls };
 }
 
-function writeFlow(registry: HarnessRegistry, runAs?: string): FlowConfig {
+function writeFlow(registry: HarnessRegistry, runAs?: string, effectful = false): FlowConfig {
   mkdirSync(join(dir, 'prompts'), { recursive: true });
   writeFileSync(join(dir, 'prompts', 'coder.md'), 'TASK: {{task.json}}');
   writeFileSync(join(dir, 'task.json'), '{"task":"build"}');
@@ -86,7 +86,7 @@ budgets:
   liveness: { no_progress_minutes: 3 }
 terminal_lanes: [done, scrap, hold]
 stations:
-  - id: coder
+  - id: coder${effectful ? '\n    effectful: true' : ''}
     worker:
       kind: harness
       harness: fake-harness
@@ -192,5 +192,16 @@ describe('issue #181: run_as through the executor', () => {
 
     expect(calls).toHaveLength(0);
     expect(terminalReasons(db).join('\n')).toContain("adapter 'fake-harness' cannot run its child as another user");
+  });
+
+  it('discards the pending outbox intent of an effectful station it holds, so resume cannot re-dispatch it', async () => {
+    db = openDb();
+    const { adapter, calls } = fakeHarness({ canRunAs: true });
+    const registry = createHarnessRegistry([adapter]);
+    await run(writeFlow(registry, ABSENT_LOGIN, true), registry);
+
+    expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('hold');
+    expect(calls).toHaveLength(0);
+    expect(getIntentStatus(db.getStateDb(), '1:entry:coder:0')).toBe('none');
   });
 });

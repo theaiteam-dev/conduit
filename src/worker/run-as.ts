@@ -478,7 +478,17 @@ export function ensureRunAsOwnedDirs(
 /** A fresh, tagged temp dir owned by the target user, named like the kernel's own run-scoped dirs. */
 export function createRunAsTempDir(spec: RunAsSpec, prefix: string, helper: RunAsHelper = activeHelper): string {
   const path = join(tmpdir(), `${taggedTempPrefix(prefix)}${randomBytes(6).toString('base64url').replace(/[-_]/g, 'x')}`);
-  ensureRunAsOwnedDirs(spec, [path], { exclusive: true }, helper);
+  try {
+    ensureRunAsOwnedDirs(spec, [path], { exclusive: true }, helper);
+  } catch (err) {
+    // mkdir may have made the directory before verification refused it: remove it as the target user.
+    try {
+      removeRunAsOwnedTree(spec, path, helper);
+    } catch {
+      /* the original failure is the one to report */
+    }
+    throw err;
+  }
   return path;
 }
 
@@ -753,7 +763,44 @@ export interface PrepareRunAsCallDeps extends ResolveRunAsDeps, GrantOwnedPathsD
 
 function isWithin(path: string, root: string): boolean {
   const rel = relative(root, path);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/**
+ * Read a declared output the child wrote, without following a link. The child
+ * can create entries in a granted owned path after the grant, so a symlink
+ * there could point the kernel at a file only the kernel can read. The owned
+ * path is opened with O_NOFOLLOW, each directory below it through its parent's
+ * descriptor with O_NOFOLLOW, and the output itself with O_NOFOLLOW; the
+ * result must be a regular file. Throws otherwise, and for a path that is not
+ * inside an owned path. The call has ended (its cgroup is killed) when this
+ * runs, so only a sibling run as the same login can race it, and a descriptor
+ * walk is not affected by such a swap.
+ */
+export function readRunAsOutput(ownedPaths: readonly string[], path: string): Buffer {
+  const target = resolve(path);
+  const root = ownedPaths.map((owned) => resolve(owned)).find((owned) => isWithin(target, owned));
+  if (root === undefined) throw new Error(`declared output '${path}' is outside the card's owned paths`);
+  const parts = relative(root, target).split(sep).filter((part) => part !== '');
+  const opened: number[] = [];
+  try {
+    if (parts.length === 0) {
+      opened.push(openSync(root, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK));
+    } else {
+      let dirFd = openSync(root, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_DIRECTORY);
+      opened.push(dirFd);
+      for (const part of parts.slice(0, -1)) {
+        dirFd = openSync(underFd(dirFd, part), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_DIRECTORY);
+        opened.push(dirFd);
+      }
+      opened.push(openSync(underFd(dirFd, parts[parts.length - 1]), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK));
+    }
+    const fd = opened[opened.length - 1]!;
+    if (!fstatSync(fd).isFile()) throw new Error(`declared output '${path}' is not a regular file`);
+    return readFileSync(fd);
+  } finally {
+    for (const fd of opened) closeSync(fd);
+  }
 }
 
 /**

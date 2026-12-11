@@ -560,6 +560,12 @@ export interface HarnessContainmentFactoryOptions {
   projectRoot: string;
   /** The binary seam (e.g. `ClaudeHarnessAdapterConfig.command`): always CONTAINMENT_FIXTURE. */
   command: string;
+  /**
+   * Set only for the run_as cases (issue #181), which need an adapter that can authenticate its child
+   * (an allowlisted credential variable). Every other case builds the adapter without it, so the
+   * default posture, such as an empty allowlist, stays covered.
+   */
+  forRunAs?: true;
 }
 
 /**
@@ -928,7 +934,7 @@ async function runRunAsFixture(
   const prepared = prepareRunAsCall({ name: user, projectRoot, ownedPaths: [own], declaredOutputs: [], containment: hostContainment });
   if (!prepared.ok) throw new Error(`run_as prerequisites missing: ${prepared.reason}`);
 
-  const adapter = factory({ projectRoot, command: RUN_AS_FIXTURE });
+  const adapter = factory({ projectRoot, command: RUN_AS_FIXTURE, forRunAs: true });
   let invokeError: string | undefined;
   try {
     await adapter.invoke({ prompt: 'run_as conformance', inputs: [], tools: [], timeoutMs: RUN_AS_TIMEOUT_MS, runAs: prepared.spec });

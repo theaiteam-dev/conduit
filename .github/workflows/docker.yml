@@ -73,6 +73,9 @@ jobs:
     # Issue #181: switches users, reads /proc and kills across users inside the
     # image, with CONDUIT_REQUIRE_RUN_AS=1 so a lost prerequisite fails the job.
     runs-on: ubuntu-latest
+    # Reads the repository only; the workflow-level packages: write is for the image push.
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout

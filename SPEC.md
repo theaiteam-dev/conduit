@@ -998,7 +998,8 @@ kernel's `CAP_SETUID` and `CAP_SETGID`, cgroup containment, and that every decla
 inside the card's owned paths, then gives the owned paths to the login's primary group,
 opening each entry without following links and changing it through its descriptor; any
 failure holds the card with a sentence naming the station, the login and the reason. A grant
-is not revoked. The child runs under umask 002, so the kernel can change and remove what it
+is not revoked. After the call the kernel reads each declared output without following links, so a
+symlink the child left in its place counts as a missing output. The child runs under umask 002, so the kernel can change and remove what it
 creates in an owned path. The
 adapter's spawn runs `setpriv` between the cgroup join and `llexec`, so the child runs with the
 login's ids and groups, no capabilities and `no_new_privs`, and only `cgroup.kill` ends it.

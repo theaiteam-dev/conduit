@@ -20,7 +20,7 @@ import { resolveContainment } from './cgroup-containment';
 import { createRunScopedClaudeConfigDir, removeRunScopedClaudeConfigDir } from './claude-config-isolation';
 import { createRunScopedCodexHome, removeRunScopedCodexHome } from './codex-home-isolation';
 import { runHarnessProcess } from './harness-runner';
-import { grantOwnedPathsToRunAsUser, lowerSwitchCapabilities, prepareRunAsCall, type RunAsSpec } from './run-as';
+import { grantOwnedPathsToRunAsUser, lowerSwitchCapabilities, prepareRunAsCall, readRunAsOutput, type RunAsSpec } from './run-as';
 import { checkRunAs } from './run-as-probe';
 
 const user = process.env[RUN_AS_TEST_USER_ENV];
@@ -85,6 +85,9 @@ describeRunAs(`run_as in the engine image${unavailable !== undefined ? ` (${unav
   it('a child without run_as gets no switch capability, even though the kernel holds them', async () => {
     lowerSwitchCapabilities();
     const child = await sh(projectRoot, 'grep -E "^Cap(Prm|Eff|Amb):" /proc/self/status');
+    // Exactly the three Cap lines must come back: an empty stdout (a failed child) must not pass.
+    expect(child.exitCode).toBe(0);
+    expect(child.stdout.trim().split('\n')).toHaveLength(3);
     for (const line of child.stdout.trim().split('\n')) {
       expect(BigInt(`0x${line.split(/\s+/)[1]}`), line).toBe(0n);
     }
@@ -138,6 +141,23 @@ describeRunAs(`run_as in the engine image${unavailable !== undefined ? ` (${unav
     if (unavailable !== undefined) throw new Error(`run_as is required here but unavailable: ${unavailable}`);
     const result = await checkRunAs(user!);
     expect(result).toEqual({ ok: true, detail: expect.stringContaining('switch and cgroup kill verified') });
+  });
+
+  // The child can create entries in a granted owned path after the grant. A declared output it leaves as a
+  // link to a file only the kernel can read must not be read, parsed or hashed by the kernel.
+  it("does not read a declared output the child left as a link to the kernel's own file", async () => {
+    const owned = join(projectRoot, 'cards', 'a');
+    mkdirSync(owned, { recursive: true });
+    const secret = join(projectRoot, 'state.db');
+    writeFileSync(secret, '{"summary":"kernel-secret"}', { mode: 0o600 });
+    const spec = await specFor(projectRoot, [owned]);
+    const made = await sh(projectRoot, `ln -s ${secret} ${join(owned, 'linked.json')} && printf '{"summary":"ok"}' > ${join(owned, 'real.json')} && mkdir ${join(owned, 'd')} && ln -s ${projectRoot} ${join(owned, 'd', 'up')}`, spec);
+    expect(made.exitCode).toBe(0);
+    // A plain read follows the link; that is what the executor must not do.
+    expect(readFileSync(join(owned, 'linked.json'), 'utf8')).toContain('kernel-secret');
+    expect(() => readRunAsOutput([owned], join(owned, 'linked.json'))).toThrow();
+    expect(() => readRunAsOutput([owned], join(owned, 'd', 'up', 'state.db'))).toThrow();
+    expect(readRunAsOutput([owned], join(owned, 'real.json')).toString()).toBe('{"summary":"ok"}');
   });
 
   // Fix for a racing child of the same login: grants are never revoked, so such a child can write a

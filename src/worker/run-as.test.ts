@@ -4,7 +4,7 @@
  * the engine image.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -14,6 +14,7 @@ import {
   SWITCH_CAPS_MISSING,
   applyRunAsEnv,
   buildRunAsArgv,
+  createRunAsTempDir,
   ensureRunAsOwnedDirs,
   grantOwnedPathsToRunAsUser,
   holdsSwitchCapabilities,
@@ -22,6 +23,7 @@ import {
   passSwitchCapabilities,
   prepareRunAsCall,
   readCapabilitySets,
+  readRunAsOutput,
   removeRunAsOwnedTree,
   resolveRunAs,
   withSwitchCapabilities,
@@ -232,6 +234,23 @@ describe('files the target user owns', () => {
     expect(() => writeRunAsOwnedFile(meSpec, file, Buffer.from('x'), helper)).toThrow('could not write');
   });
 
+  it('removes a temp dir it created when verification then refuses it', () => {
+    const calls: string[][] = [];
+    const created: string[] = [];
+    const other: RunAsSpec = { ...meSpec, user: { ...meSpec.user, uid: me + 1 } };
+    const { helper } = recordingHelper();
+    const recording: RunAsHelper = (s, argv, input) => {
+      calls.push([...argv]);
+      if (argv[0] === '/bin/mkdir') created.push(argv[argv.length - 1]!);
+      return helper(s, argv, input);
+    };
+    // The directory is made (by this user) and then refused, because the spec claims another owner.
+    expect(() => createRunAsTempDir(other, 'run-as-leak-', recording)).toThrow('is not a directory owned by');
+    expect(created).toHaveLength(1);
+    expect(calls.some((argv) => argv[0] === '/bin/rm' && argv.includes(created[0]!))).toBe(true);
+    expect(existsSync(created[0]!)).toBe(false);
+  });
+
   it('removes a tree with rm -rf as the user, and throws if it survives', () => {
     const { helper, calls } = recordingHelper();
     const dir = join(scratch, 'tree');
@@ -394,6 +413,40 @@ describe('prepareRunAsCall', () => {
   it('refuses an output beside an owned dir that only shares its name prefix', () => {
     const result = prepareRunAsCall({ ...base, declaredOutputs: ['/p/cards/ab/out.json'] }, deps);
     expect(result.ok).toBe(false);
+  });
+  it('accepts an output whose name starts with two dots, and refuses one that climbs out', () => {
+    expect(prepareRunAsCall({ ...base, declaredOutputs: ['/p/cards/a/..cache/out.json'] }, deps).ok).toBe(true);
+    expect(prepareRunAsCall({ ...base, declaredOutputs: ['/p/cards/a/../b/out.json'] }, deps).ok).toBe(false);
+  });
+});
+
+describeGrantOnLinux('readRunAsOutput', () => {
+  let root: string;
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'run-as-out-')));
+    mkdirSync(join(root, 'owned', 'sub'), { recursive: true });
+    writeFileSync(join(root, 'secret'), 'kernel-only');
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('reads a regular file inside the owned path', () => {
+    writeFileSync(join(root, 'owned', 'sub', 'out.json'), '{"ok":1}');
+    expect(readRunAsOutput([join(root, 'owned')], join(root, 'owned', 'sub', 'out.json')).toString()).toBe('{"ok":1}');
+  });
+  it('refuses an output that is a symlink to a file outside the owned path', () => {
+    symlinkSync(join(root, 'secret'), join(root, 'owned', 'out.json'));
+    expect(() => readRunAsOutput([join(root, 'owned')], join(root, 'owned', 'out.json'))).toThrow();
+  });
+  it('refuses an output reached through a symlinked directory', () => {
+    symlinkSync(root, join(root, 'owned', 'via'));
+    writeFileSync(join(root, 'out.json'), '{}');
+    expect(() => readRunAsOutput([join(root, 'owned')], join(root, 'owned', 'via', 'out.json'))).toThrow();
+  });
+  it('refuses a directory, and a path outside the owned paths', () => {
+    expect(() => readRunAsOutput([join(root, 'owned')], join(root, 'owned', 'sub'))).toThrow('not a regular file');
+    expect(() => readRunAsOutput([join(root, 'owned')], join(root, 'secret'))).toThrow('outside');
   });
 });
 
