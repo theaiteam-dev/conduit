@@ -12,6 +12,7 @@ on:
       - "triage/**"
       - "docker-compose*.yml"
       - ".github/workflows/docker.yml"
+      - "scripts/run-as-container-test.sh"
   push:
     branches: [main]
   workflow_dispatch:
@@ -66,6 +67,19 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  run-as:
+    name: run_as tests in the engine image
+    # Issue #181: switches users, reads /proc and kills across users inside the
+    # image, with CONDUIT_REQUIRE_RUN_AS=1 so a lost prerequisite fails the job.
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Run the run_as tests in the engine image
+        run: scripts/run-as-container-test.sh
 
   triage:
     name: Build triage flow image
