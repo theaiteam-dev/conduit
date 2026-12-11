@@ -37,6 +37,8 @@ interface FakeCall {
   side?: Request;
   /** End without a result message, after spending (the session's totals still grow). */
   noResult?: boolean;
+  /** Report the result without a `modelUsage` object. */
+  noModelUsage?: boolean;
 }
 
 const PRICE = 0.000001;
@@ -92,7 +94,7 @@ function fakeCli(calls: FakeCall[]): { query: AgentSdkQueryFn; seen: Options[]; 
       const last = spec.requests[spec.requests.length - 1]!.tokens;
       yield {
         type: 'result', subtype: 'success', is_error: false, session_id: id, result: 'ok', num_turns: 1,
-        permission_denials: [], total_cost_usd: cost, modelUsage,
+        permission_denials: [], total_cost_usd: cost, ...(spec.noModelUsage === true ? {} : { modelUsage }),
         usage: { input_tokens: last.input, output_tokens: last.output, cache_read_input_tokens: last.read, cache_creation_input_tokens: last.create },
       };
     }
@@ -218,6 +220,17 @@ describe('a resumed session is billed for what the call added (issue #180)', () 
     expect(interrupted.reported).toEqual([id]);
     const third = await invoke(cli, id);
     expect(third.usage!.tokens).toBe(44 + 3);
+  });
+
+  it('does not store a baseline from a result without modelUsage, so the next call bills tokens and cost alike', async () => {
+    const cli = fakeCli([{ requests: [req(100, 10)], noModelUsage: true }, { requests: [req(5, 5)] }]);
+    const first = await invoke(cli, undefined);
+    const id = first.reported[0]!;
+    const second = await invoke(cli, id);
+    // The session's cumulative tokens are billed in full, and the cost agrees with them: it is not reduced by a
+    // cost baseline that has no token entries beside it.
+    expect(second.usage!.tokens).toBe(110 + 10);
+    expect(second.usage!.cost).toBeCloseTo(second.usage!.tokens * PRICE, 12);
   });
 
   it('bills a resumed call its own requests, deduplicated, when the baseline is missing, and says so', async () => {

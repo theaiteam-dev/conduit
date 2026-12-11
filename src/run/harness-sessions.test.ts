@@ -86,6 +86,28 @@ describe('dropHarnessSession', () => {
   });
 });
 
+describe('dropHarnessSession removeFiles', () => {
+  it('runs inside the write transaction, for a known key and for one with no row', () => {
+    const inTx: boolean[] = [];
+    const removeFiles = (): void => {
+      inTx.push(db.getStateDb().inTransaction);
+    };
+    recordHarnessSessionId(db, REF, 'sess-1', 10);
+    expect(dropHarnessSession(db, REF, alive, removeFiles)).toMatchObject({ dropped: true });
+    expect(dropHarnessSession(db, REF, alive, removeFiles)).toEqual({ dropped: false, reason: 'not_found' });
+    expect(inTx).toEqual([true, true]);
+  });
+
+  it('does not run while a live invocation holds the key', () => {
+    acquireHarnessSessionLease(db, REF, 111, 20, alive);
+    let ran = false;
+    dropHarnessSession(db, REF, alive, () => {
+      ran = true;
+    });
+    expect(ran).toBe(false);
+  });
+});
+
 describe('state DB v12 → v13 migration', () => {
   it('adds harness_sessions to a v12 state DB and stamps the current version', () => {
     const dir = mkdtempSync(join(tmpdir(), 'conduit-v13-'));

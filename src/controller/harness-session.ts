@@ -114,7 +114,7 @@ export async function prepareHarnessSession(args: PrepareHarnessSessionArgs): Pr
     if (i >= polls) {
       return {
         ok: false,
-        reason: `its session key ${ref.key} is in use by process ${lastHolder}, which still held it after ${
+        reason: `its session key ${ref.key} is in use by ${lastHolder !== undefined ? `process ${lastHolder}` : 'another process'}, which still held it after ${
           Math.round((timeoutMs + SESSION_LEASE_WAIT_MARGIN_MS) / 1000)
         }s`,
       };

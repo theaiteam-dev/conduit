@@ -2944,7 +2944,15 @@ async function cmdSession(argv: string[], deps: CliDeps): Promise<number> {
     return 1;
   }
   const ref = { flow: flowName, station, key: harnessSessionKeyJson(parts) };
-  const result = dropHarnessSession(deps.db, ref);
+  // Files are removed inside the drop's write transaction, also when the DB has no row, so a store left by a
+  // lost write does not outlive the drop and no invocation can take the key between the check and the removal.
+  const root = harnessSessionsRoot(deps.db.getStateDb().filename);
+  const result = dropHarnessSession(
+    deps.db,
+    ref,
+    {},
+    root === undefined ? undefined : () => removeHarnessSessionDir(harnessSessionDir(root, ref.flow, ref.station, ref.key)),
+  );
   if (!result.dropped && result.reason === 'in_use') {
     deps.io.err(
       `error: session ${flowName}/${station} ${ref.key} is in use by process ${result.holderPid}; ` +
@@ -2952,10 +2960,6 @@ async function cmdSession(argv: string[], deps: CliDeps): Promise<number> {
     );
     return 1;
   }
-  // Files are removed even when the DB has no row, so a store left by a lost
-  // write does not outlive the drop.
-  const root = harnessSessionsRoot(deps.db.getStateDb().filename);
-  if (root !== undefined) removeHarnessSessionDir(harnessSessionDir(root, ref.flow, ref.station, ref.key));
   if (!result.dropped) {
     deps.io.err(`error: no stored session for ${flowName}/${station} ${ref.key}`);
     return 1;

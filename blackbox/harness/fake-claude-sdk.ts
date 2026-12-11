@@ -388,6 +388,8 @@ async function main(): Promise<number> {
   const resumeId = argv.find((a) => a.startsWith("--resume="))?.slice("--resume=".length) ?? argValue(argv, "--resume");
   const configDir = process.env.CLAUDE_CONFIG_DIR;
   let history: string[] = [];
+  // The file a resumed session already lives in: new turns are appended to it, not to a copy under this cwd's slug.
+  let resumedTranscript: string | undefined;
   if (resumeId !== null) {
     const projects = configDir !== undefined ? join(configDir, "projects") : undefined;
     const found =
@@ -399,6 +401,7 @@ async function main(): Promise<number> {
       return 1;
     }
     SESSION_ID = resumeId;
+    resumedTranscript = found;
     history = readFileSync(found, "utf8")
       .split("\n")
       .filter((l) => l !== "")
@@ -450,7 +453,7 @@ async function main(): Promise<number> {
     });
 
     if (configDir !== undefined) {
-      const transcript = transcriptPath(configDir, cwd, SESSION_ID);
+      const transcript = resumedTranscript ?? transcriptPath(configDir, cwd, SESSION_ID);
       mkdirSync(dirname(transcript), { recursive: true });
       appendFileSync(transcript, JSON.stringify({ prompt }) + "\n");
     }

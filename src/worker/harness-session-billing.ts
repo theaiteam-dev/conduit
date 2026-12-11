@@ -48,9 +48,24 @@ type Json = Record<string, unknown>;
 const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
 
+/**
+ * A map keyed by a model name. The name comes from the child's stream or from
+ * a baseline file on disk, so `__proto__` must be an ordinary key: a plain
+ * `{}` would take it as the prototype setter and let a write through it reach
+ * `Object.prototype`.
+ */
+const modelMap = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
+const own = <T>(map: Record<string, T>, key: string): T | undefined =>
+  Object.hasOwn(map, key) ? map[key] : undefined;
+
+/** Whether a result message carries a `modelUsage` object, the cumulative per-model totals a baseline is made of. */
+export function hasModelUsage(result: unknown): boolean {
+  return isObject(result) && isObject(result.modelUsage);
+}
+
 /** The baseline of a session nothing has been billed for yet. */
 export function zeroBaseline(sessionId: string): SessionBaseline {
-  return { sessionId, totalCostUsd: 0, modelUsage: {} };
+  return { sessionId, totalCostUsd: 0, modelUsage: modelMap() };
 }
 
 /**
@@ -63,7 +78,7 @@ export function zeroBaseline(sessionId: string): SessionBaseline {
 export function baselineFromResult(sessionId: string, result: unknown): SessionBaseline | undefined {
   if (!isObject(result) || !isCount(result.total_cost_usd)) return undefined;
   if (result.modelUsage !== undefined && !isObject(result.modelUsage)) return undefined;
-  const modelUsage: Record<string, ModelTotals> = {};
+  const modelUsage = modelMap<ModelTotals>();
   for (const [model, entry] of Object.entries(result.modelUsage ?? {})) {
     if (!isObject(entry)) return undefined;
     const totals = { costUSD: 0 } as ModelTotals;
@@ -111,10 +126,10 @@ export function billSinceBaseline(result: Json, baseline: SessionBaseline): Json
     out.total_cost_usd = Math.max(0, result.total_cost_usd - baseline.totalCostUsd);
   }
   if (isObject(result.modelUsage)) {
-    const modelUsage: Json = {};
+    const modelUsage = modelMap<unknown>();
     for (const [model, entry] of Object.entries(result.modelUsage)) {
       if (!isObject(entry)) continue;
-      const base = baseline.modelUsage[model];
+      const base = own(baseline.modelUsage, model);
       const billed: Json = { ...entry };
       for (const key of [...CLASSES, 'costUSD'] as const) {
         if (typeof entry[key] === 'number') billed[key] = Math.max(0, entry[key] - (base?.[key] ?? 0));
@@ -154,20 +169,28 @@ export class OwnRequestUsage {
    * scaled by these requests' share of the reported tokens.
    */
   bill(result: Json): Json {
-    const byModel: Record<string, Record<TokenClass, number>> = {};
-    let own = 0;
+    const byModel = modelMap<Record<TokenClass, number>>();
+    let ownTokens = 0;
     for (const { model, totals } of this.byId.values()) {
       const sum = (byModel[model] ??= { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 });
       for (const c of CLASSES) {
         sum[c] += totals[c];
-        own += totals[c];
+        ownTokens += totals[c];
       }
     }
     const reported = claudeResultBreakdown(result);
     const reportedTokens =
       reported === undefined ? 0 : CLASSES.reduce((acc, c) => acc + reported[c], 0);
     const reportedCost = isCount(result.total_cost_usd) ? result.total_cost_usd : 0;
-    const cost = reportedTokens > 0 ? reportedCost * Math.min(1, own / reportedTokens) : 0;
-    return { ...result, modelUsage: byModel, total_cost_usd: cost };
+    // With no usable token breakdown there is no share to scale by, so the cost is 0. Billing the whole
+    // reported total instead would charge the earlier calls of the session again, which is the defect the
+    // baseline exists to prevent; the estimate is already journaled as `session-baseline-missing`.
+    const cost = reportedTokens > 0 ? reportedCost * Math.min(1, ownTokens / reportedTokens) : 0;
+    const modelUsage = modelMap<Record<TokenClass, number> & { costUSD: number }>();
+    for (const [model, sum] of Object.entries(byModel)) {
+      const tokens = CLASSES.reduce((acc, c) => acc + sum[c], 0);
+      modelUsage[model] = { ...sum, costUSD: ownTokens > 0 ? cost * (tokens / ownTokens) : 0 };
+    }
+    return { ...result, modelUsage, total_cost_usd: cost };
   }
 }

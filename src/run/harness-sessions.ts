@@ -154,12 +154,15 @@ export type DropHarnessSessionResult =
 /**
  * Forget the key's session, so its next invocation starts fresh. Refused
  * while a live process holds the lease, since that invocation would store its
- * session again when it ends. The caller removes the key's files.
+ * session again when it ends. `removeFiles` removes the key's files and runs
+ * inside the same write transaction as the check, also when no row exists, so
+ * no other process can take the key's lease between the check and the removal.
  */
 export function dropHarnessSession(
   db: ConduitDB,
   ref: HarnessSessionRef,
   liveness: LeaseLiveness = {},
+  removeFiles?: () => void,
 ): DropHarnessSessionResult {
   const stateDb = db.getStateDb();
   return withBusyRetry(() =>
@@ -168,13 +171,17 @@ export function dropHarnessSession(
         const row = stateDb
           .prepare(`SELECT session_id, holder_pid, holder_start_time FROM harness_sessions WHERE ${WHERE}`)
           .get(params(ref)) as Pick<Row, 'session_id' | 'holder_pid' | 'holder_start_time'> | null | undefined;
-        if (row === null || row === undefined) return { dropped: false, reason: 'not_found' };
+        if (row === null || row === undefined) {
+          removeFiles?.();
+          return { dropped: false, reason: 'not_found' };
+        }
         if (
           row.holder_pid !== null &&
           isLeaseHolderAlive({ holderPid: row.holder_pid, holderStartTime: row.holder_start_time }, liveness)
         ) {
           return { dropped: false, reason: 'in_use', holderPid: row.holder_pid };
         }
+        removeFiles?.();
         stateDb.prepare(`DELETE FROM harness_sessions WHERE ${WHERE}`).run(params(ref));
         return { dropped: true, sessionId: row.session_id };
       })

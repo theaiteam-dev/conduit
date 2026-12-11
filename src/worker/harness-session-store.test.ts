@@ -1,14 +1,14 @@
 /** harness-session-store (issue #180): where a keyed session's files live, and how they move. */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   ensureHarnessSessionDir, harnessSessionDir, harnessSessionsRoot, isValidSessionId, persistSession,
-  removeHarnessSessionDir, stageStoredSession, storedSessionPresent,
+  removeHarnessSessionDir, stageStoredSession, storedSessionPresent, swapInSession,
 } from './harness-session-store';
 
 let scratch: string;
@@ -239,5 +239,58 @@ describe('the copy never follows a link the child planted (issue #180)', () => {
     expect(tree(next).some((p) => p.includes('dir-link'))).toBe(false);
     expect(readFileSync(join(next, 'projects', '-work-project', `${ID}.jsonl`), 'utf-8')).toBe('turn 1');
     expect(statSync(t.dir).mode & 0o777).toBe(0o755);
+  });
+});
+
+describe('swapInSession (issue #180)', () => {
+  const layout = (): { current: string; staging: string } => {
+    const current = join(scratch, 'session');
+    const staging = join(scratch, 'session.new-1');
+    mkdirSync(current);
+    writeFileSync(join(current, 'marker'), 'old');
+    mkdirSync(staging);
+    writeFileSync(join(staging, 'marker'), 'new');
+    return { current, staging };
+  };
+
+  it('puts the new session in place and removes the old copy', () => {
+    const { current, staging } = layout();
+    swapInSession(current, staging);
+    expect(readFileSync(join(current, 'marker'), 'utf-8')).toBe('new');
+    expect(readdirSync(scratch).filter((n) => n.includes('.old-'))).toEqual([]);
+  });
+
+  it('puts the old session back when the second rename fails, and rethrows', () => {
+    const { current, staging } = layout();
+    let calls = 0;
+    const failing = (from: string, to: string): void => {
+      calls += 1;
+      if (calls === 2) throw new Error('rename failed');
+      renameSync(from, to);
+    };
+    expect(() => swapInSession(current, staging, failing)).toThrow('rename failed');
+    expect(readFileSync(join(current, 'marker'), 'utf-8')).toBe('old');
+    expect(readdirSync(scratch).filter((n) => n.includes('.old-'))).toEqual([]);
+  });
+
+  it('is not a failure when only removing the old copy fails: the new session is in place', () => {
+    const { current, staging } = layout();
+    // Make the moved-aside copy impossible to remove: the rename hook leaves a read-only directory behind.
+    const hook = (from: string, to: string): void => {
+      renameSync(from, to);
+      if (from === current) {
+        mkdirSync(join(to, 'locked'));
+        writeFileSync(join(to, 'locked', 'f'), 'x');
+        chmodSync(join(to, 'locked'), 0o500);
+      }
+    };
+    try {
+      swapInSession(current, staging, hook);
+      expect(readFileSync(join(current, 'marker'), 'utf-8')).toBe('new');
+    } finally {
+      for (const n of readdirSync(scratch).filter((x) => x.includes('.old-'))) {
+        chmodSync(join(scratch, n, 'locked'), 0o700);
+      }
+    }
   });
 });

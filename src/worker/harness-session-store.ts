@@ -39,7 +39,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
-  renameSync, rmSync, writeFileSync,
+  readSync, renameSync, rmSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
@@ -51,6 +51,7 @@ const BASELINE_FILE = 'baseline.json';
 /** A baseline is a few hundred bytes; anything far larger is not one. */
 const BASELINE_MAX_BYTES = 64 * 1024;
 const PROJECTS_DIR = 'projects';
+const COPY_CHUNK_BYTES = 1 << 20;
 
 /**
  * A session id as the CLI mints it. Checked before the id is used in a path,
@@ -163,7 +164,21 @@ function copyRegularFile(src: string, dst: string): boolean {
   }
   try {
     if (!fstatSync(fd).isFile()) return false;
-    writeFileSync(dst, readFileSync(fd), { mode: 0o600, flag: 'wx' });
+    // A fixed buffer, so a long transcript is never held whole in memory. The copy is still synchronous: it
+    // runs once per call, after the child has exited, and a chunked async copy would give the swap below no
+    // single point at which the session is complete.
+    const out = openSync(dst, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+    try {
+      const buf = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
+      for (;;) {
+        const n = readSync(fd, buf, 0, buf.length, null);
+        if (n === 0) break;
+        let at = 0;
+        while (at < n) at += writeSync(out, buf, at, n - at);
+      }
+    } finally {
+      closeSync(out);
+    }
     chmodSync(dst, 0o600);
     return true;
   } finally {
@@ -214,7 +229,10 @@ export function stageStoredSession(dir: string, configDir: string): void {
  * The new copy is built in a sibling directory and renamed into place, so a
  * crash mid-copy leaves either the old session or the new one, never half.
  */
-export function persistSession(configDir: string, dir: string, sessionId: string, baselineText?: string): boolean {
+export function persistSession(
+  configDir: string, dir: string, sessionId: string, baselineText?: string,
+  rename: (from: string, to: string) => void = renameSync,
+): boolean {
   if (!isValidSessionId(sessionId)) return false;
   const slugs = projectSlugDirs(configDir).filter((slug) => isRegularFile(join(slug, `${sessionId}.jsonl`)));
   if (slugs.length === 0) return false;
@@ -246,14 +264,41 @@ export function persistSession(configDir: string, dir: string, sessionId: string
       writeFileSync(join(staging, BASELINE_FILE), baselineText, { mode: 0o600, flag: 'wx' });
       chmodSync(join(staging, BASELINE_FILE), 0o600);
     }
-    const current = join(dir, SESSION_SUBDIR);
-    const old = join(dir, `${SESSION_SUBDIR}.old-${randomBytes(6).toString('hex')}`);
-    if (existsSync(current)) renameSync(current, old);
-    renameSync(staging, current);
-    rmSync(old, { recursive: true, force: true });
+    swapInSession(join(dir, SESSION_SUBDIR), staging, rename);
     return true;
   } catch (err) {
     rmSync(staging, { recursive: true, force: true });
     throw err;
+  }
+}
+
+/**
+ * Put `staging` in place of `current`. The old session is moved aside first and
+ * moved back when the second rename fails, so a failure leaves the old session
+ * where it was. Removing the old copy after the swap is cleanup: its failure
+ * does not undo a session already in place.
+ */
+export function swapInSession(current: string, staging: string, rename: (from: string, to: string) => void = renameSync): void {
+  const old = `${current}.old-${randomBytes(6).toString('hex')}`;
+  const hadCurrent = existsSync(current);
+  if (hadCurrent) rename(current, old);
+  try {
+    rename(staging, current);
+  } catch (err) {
+    if (hadCurrent) {
+      try {
+        rename(old, current);
+      } catch {
+        /* the old copy stays beside the key's files; the error below is the one that matters */
+      }
+    }
+    throw err;
+  }
+  if (hadCurrent) {
+    try {
+      rmSync(old, { recursive: true, force: true });
+    } catch {
+      /* the new session is in place; a leftover old copy is not a persist failure */
+    }
   }
 }

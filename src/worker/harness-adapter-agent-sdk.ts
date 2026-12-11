@@ -92,7 +92,7 @@ import { resolveClaudePluginAgent } from './claude-plugin-agents';
 import { createRunScopedClaudeConfigDir, removeRunScopedClaudeConfigDir } from './claude-config-isolation';
 import { persistSession, readStoredBaselineText, stageStoredSession, storedSessionPresent } from './harness-session-store';
 import {
-  baselineFromResult, billSinceBaseline, OwnRequestUsage, parseSessionBaseline, serializeSessionBaseline,
+  baselineFromResult, billSinceBaseline, hasModelUsage, OwnRequestUsage, parseSessionBaseline, serializeSessionBaseline,
   zeroBaseline, type SessionBaseline,
 } from './harness-session-billing';
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
@@ -772,8 +772,11 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
             // so the next resumed call's difference also bills what this interrupted turn spent. A missing
             // baseline stays missing.
             const id = sessionState.id;
+            // A result with no `modelUsage` was billed from its per-turn `usage`, which is not cumulative, so it
+            // sets no baseline: storing its cost with no model entries would make the next resumed call bill the
+            // whole session's tokens while subtracting only the cost.
             const next =
-              billing.rawResult !== undefined
+              billing.rawResult !== undefined && hasModelUsage(billing.rawResult)
                 ? baselineFromResult(id, billing.rawResult)
                 : billing.resumed
                   ? billing.baseline
@@ -784,8 +787,13 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           } catch {
             kept = false;
           }
-          if (kept) session.onSessionId(sessionState.id);
-          else {
+          if (kept) {
+            try {
+              session.onSessionId(sessionState.id);
+            } catch {
+              /* a caller's callback must not replace the call's own outcome */
+            }
+          } else {
             try {
               emit?.({ type: 'lifecycle', phase: 'session-not-kept' });
             } catch {

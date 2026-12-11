@@ -379,6 +379,18 @@ describe('agent-sdk keyed session: a session that could not be kept (issue #180)
     expect(reported).toEqual([]);
   });
 
+  it('keeps the call\'s outcome when the onSessionId callback throws', async () => {
+    const out = await adapterFor(fakeCli().query).invoke(
+      call('remember zebra', {
+        storeDir,
+        onSessionId: () => {
+          throw new Error('callback failed');
+        },
+      }),
+    );
+    expect('tokens' in out.usage).toBe(true);
+  });
+
   it('does not emit it when the session was kept', async () => {
     const events: HarnessEvent[] = [];
     await adapterFor(fakeCli().query).invoke(call('remember zebra', binding().session, events));
