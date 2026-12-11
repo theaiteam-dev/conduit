@@ -198,7 +198,7 @@ A binary that cannot open the state DB exits nonzero and leaves the version
 stamp unchanged. The error says which side is newer:
 
 ```
-fatal: conduit state DB schema mismatch: the state DB at /data/conduit.sqlite is at schema version 13, and this conduit binary supports up to version 12. The DB was written by a newer Conduit: upgrade the conduit binary or engine image to that version or later. Migrations run forward only, so rolling back past a schema migration is not supported. The DB's version was left unchanged.
+fatal: conduit state DB schema mismatch: the state DB at /data/conduit.sqlite is at schema version 14, and this conduit binary supports up to version 13. The DB was written by a newer Conduit: upgrade the conduit binary or engine image to that version or later. Migrations run forward only, so rolling back past a schema migration is not supported. The DB's version was left unchanged.
 ```
 
 The other direction, a DB older than the oldest version the binary can

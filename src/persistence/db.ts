@@ -82,7 +82,7 @@ export function parseColumn(cardId: string, column: string, raw: string): unknow
 // Schema version — stored as PRAGMA user_version on the state DB.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 export const DEFAULT_RUN_ID = 'default';
 
@@ -296,6 +296,25 @@ CREATE TABLE IF NOT EXISTS run_pass_events (
   pass     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_run_pass_events_run ON run_pass_events(run_id, pass);
+
+-- v13 (issue #180): the stored session of each keyed agent-sdk harness
+-- station, per (flow name, station, key). session_key is the resolved key
+-- parts as a JSON array. session_id is the session the last invocation ended
+-- in, NULL before the first. The holder_* columns are a lease, taken for the
+-- length of one invocation, so two invocations never use one key at once; the
+-- holder is identified as for the run lease (pid and process start time).
+-- The session's files live on disk (worker/harness-session-store.ts).
+CREATE TABLE IF NOT EXISTS harness_sessions (
+  flow              TEXT NOT NULL,
+  station           TEXT NOT NULL,
+  session_key       TEXT NOT NULL,
+  session_id        TEXT,
+  updated_at        INTEGER,
+  holder_pid        INTEGER,
+  holder_start_time INTEGER,
+  lease_acquired_at INTEGER,
+  PRIMARY KEY (flow, station, session_key)
+);
 `;
 
 const JOURNAL_DDL = `
@@ -2760,6 +2779,7 @@ export function openConduitDB({
   let needsV9ToV10Migration = false;
   let needsV10ToV11Migration = false;
   let needsV11ToV12Migration = false;
+  let needsV12ToV13Migration = false;
 
   const tableExists = (name: string): boolean => {
     const row = stateDb
@@ -2797,6 +2817,7 @@ export function openConduitDB({
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 3) {
     needsV3ToV4Migration = true;
     needsV4ToV5Migration = true;
@@ -2807,6 +2828,7 @@ export function openConduitDB({
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 4) {
     needsV4ToV5Migration = true;
     needsV5ToV6Migration = true;
@@ -2816,6 +2838,7 @@ export function openConduitDB({
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 5) {
     needsV5ToV6Migration = true;
     needsV6ToV7Migration = true;
@@ -2824,6 +2847,7 @@ export function openConduitDB({
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 6) {
     needsV6ToV7Migration = true;
     needsV7ToV8Migration = true;
@@ -2831,26 +2855,34 @@ export function openConduitDB({
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 7) {
     needsV7ToV8Migration = true;
     needsV8ToV9Migration = true;
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 8) {
     needsV8ToV9Migration = true;
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 9) {
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 10) {
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 11) {
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
+  } else if (user_version === 12) {
+    needsV12ToV13Migration = true;
   } else if (user_version !== SCHEMA_VERSION) {
     stateDb.close();
     throw new Error(stateSchemaMismatchMessage(stateDbPath, user_version));
@@ -3140,6 +3172,25 @@ export function openConduitDB({
       const msg = err instanceof Error ? err.message : String(err);
       if (!msg.includes('duplicate column name')) throw err;
     }
+    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  }
+
+  if (needsV12ToV13Migration) {
+    // Additive v12→v13 migration (issue #180): the keyed harness session table.
+    // A new table, so IF NOT EXISTS makes it idempotent.
+    stateDb.exec(`
+      CREATE TABLE IF NOT EXISTS harness_sessions (
+        flow              TEXT NOT NULL,
+        station           TEXT NOT NULL,
+        session_key       TEXT NOT NULL,
+        session_id        TEXT,
+        updated_at        INTEGER,
+        holder_pid        INTEGER,
+        holder_start_time INTEGER,
+        lease_acquired_at INTEGER,
+        PRIMARY KEY (flow, station, session_key)
+      );
+    `);
     stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
