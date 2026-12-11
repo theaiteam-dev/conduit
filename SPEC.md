@@ -995,7 +995,8 @@ value that is not a login name (`INVALID_RUN_AS`), `run_as` on a station that is
 station (`RUN_AS_REQUIRES_HARNESS`), and an adapter without `canRunAs`
 (`HARNESS_ADAPTER_CANNOT_RUN_AS`). Before the first attempt the executor checks the login, the
 kernel's `CAP_SETUID` and `CAP_SETGID`, cgroup containment, and that every declared output lies
-inside the card's owned paths, then gives the owned paths to the login's primary group,
+inside the card's owned paths, then gives the owned paths to the login's primary group (an owned path may not be the project
+root or contain the kernel's state or journal database),
 opening each entry without following links and changing it through its descriptor; any
 failure holds the card with a sentence naming the station, the login and the reason. A grant
 is not revoked. After the call the kernel reads each declared output without following links, so a

@@ -702,7 +702,10 @@ cases of the containment conformance suite, and by `src/worker/run-as.container.
   read and write (and search and setgid on directories), and leaves the rest of the
   project root alone. Declared outputs must lie inside the owned paths
   (`output_scope: owned_dir` does this); otherwise the card holds before the call,
-  because the child could not write them. After the call the kernel reads each declared
+  because the child could not write them. An owned path may not be the project root, nor
+  contain the files `CONDUIT_STATE_DB`, `CONDUIT_JOURNAL_DB` or `CONDUIT_DB` name, because
+  the grant would give the login's group those files; the card holds with a sentence
+  naming the path. After the call the kernel reads each declared
   output without following links: the owned path and every directory below it are opened
   with `O_NOFOLLOW` through their parent's descriptor, and the output must be a regular
   file. A child that leaves a symlink where an output belongs, to a file only the kernel

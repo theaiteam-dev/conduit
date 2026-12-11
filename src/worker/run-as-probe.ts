@@ -62,8 +62,9 @@ function procAlive(pid: number): boolean {
   // A zombie is dead for this purpose: it runs nothing and holds nothing.
   try {
     return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, 'utf8'));
-  } catch {
-    return false;
+  } catch (err) {
+    // Only a missing entry means the process is gone. Any other read failure is unknown, and the probe fails closed.
+    return (err as NodeJS.ErrnoException).code !== 'ENOENT';
   }
 }
 

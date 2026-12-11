@@ -4857,11 +4857,21 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // Under run_as the child can leave a symlink where an output belongs (it can
       // write the owned path), so the output is read without following links
       // (readRunAsOutput) and a link is as good as missing.
-      const readOutput = (p: string): Buffer => (runAs !== undefined ? readRunAsOutput(runAsOwnedPaths, p) : readFileSync(p));
+      // Read once per attempt: the presence check, the parse and the hash share the buffer.
+      const runAsOutputs = new Map<string, Buffer>();
+      const readOutput = (p: string): Buffer => {
+        if (runAs === undefined) return readFileSync(p);
+        let buffer = runAsOutputs.get(p);
+        if (buffer === undefined) {
+          buffer = readRunAsOutput(runAsOwnedPaths, p);
+          runAsOutputs.set(p, buffer);
+        }
+        return buffer;
+      };
       const isFile = (p: string): boolean => {
         try {
           if (runAs !== undefined) {
-            readRunAsOutput(runAsOwnedPaths, p);
+            readOutput(p);
             return true;
           }
           return statSync(p).isFile();

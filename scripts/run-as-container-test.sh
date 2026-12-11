@@ -29,6 +29,7 @@ docker build -t "$image" "$root"
 # The adapters' test files register the run_as conformance case (one per
 # adapter); run-as.container.test.ts holds the rest.
 tests='src/worker/run-as.container.test.ts
+src/controller/executor-harness-run-as.container.test.ts
 src/worker/harness-adapter-claude.test.ts
 src/worker/harness-adapter-codex.test.ts
 src/worker/harness-adapter-agent-sdk.test.ts

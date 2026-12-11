@@ -335,6 +335,16 @@ describeGrantOnLinux('grantOwnedPathsToRunAsUser', () => {
     expect(result).toEqual({ ok: true });
   });
 
+  it('refuses an owned path that is the project root, granting nothing', () => {
+    writeFileSync(join(root, 'conduit.sqlite'), 'state', { mode: 0o600 });
+    chmodSync(root, 0o755);
+    const before = mode(join(root, 'conduit.sqlite'));
+    const result = grantOwnedPathsToRunAsUser(mine, root, [root]);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain(`owned path '${root}' is the project root`);
+    expect(mode(join(root, 'conduit.sqlite'))).toBe(before);
+  });
+
   it('refuses an owned path outside the project root, or one reached through a symlink', () => {
     const outside = mkdtempSync(join(tmpdir(), 'run-as-grant-outside-'));
     try {
@@ -413,6 +423,12 @@ describe('prepareRunAsCall', () => {
   it('refuses an output beside an owned dir that only shares its name prefix', () => {
     const result = prepareRunAsCall({ ...base, declaredOutputs: ['/p/cards/ab/out.json'] }, deps);
     expect(result.ok).toBe(false);
+  });
+  it('refuses an owned path that contains the kernel\'s own database', () => {
+    const result = prepareRunAsCall({ ...base, ownedPaths: ['/p/data'], declaredOutputs: ['/p/data/out.json'], kernelPaths: ['/p/data/conduit.sqlite'] }, deps);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain("owned path '/p/data' contains the kernel's own file '/p/data/conduit.sqlite'");
+    expect(prepareRunAsCall({ ...base, kernelPaths: ['/p/data/conduit.sqlite'] }, deps).ok).toBe(true);
   });
   it('accepts an output whose name starts with two dots, and refuses one that climbs out', () => {
     expect(prepareRunAsCall({ ...base, declaredOutputs: ['/p/cards/a/..cache/out.json'] }, deps).ok).toBe(true);
@@ -499,8 +515,13 @@ describeOnLinux('prepareContainedCommand with run_as under cgroup containment', 
   });
 
   it('makes the spawn with the switch capabilities, refusing to spawn when they cannot be raised', () => {
+    // The case needs a test process without the switch capabilities (root, or the deployment's user, has them).
+    const held = readCapabilitySets();
+    if (held !== undefined && holdsSwitchCapabilities(held) && process.getuid?.() === 0) {
+      process.stderr.write('run-as.test.ts: skipping the refused-spawn case: this process can raise CAP_SETUID and CAP_SETGID\n');
+      return;
+    }
     const prepared = prepareContainedCommand({ mechanism: 'cgroup', parent: scratch }, ['/bin/sh'], { env: { PATH: '/usr/bin:/bin' } }, undefined, spec);
-    // This test process holds no CAP_SETUID/CAP_SETGID (and off Linux has no ambient set at all).
     let spawned = false;
     expect(() => prepared.spawn(() => { spawned = true; })).toThrow(SWITCH_CAPS_MISSING);
     expect(spawned).toBe(false);

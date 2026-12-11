@@ -510,8 +510,18 @@ export function writeRunAsOwnedFile(spec: RunAsSpec, path: string, data: Buffer,
  * when the path is still there afterwards.
  */
 export function removeRunAsOwnedTree(spec: RunAsSpec, path: string, helper: RunAsHelper = activeHelper): void {
-  if (!existsSync(path)) return;
+  // existsSync reports a path the kernel cannot search (inside a 0700 dir of the target user) as absent, so only ENOENT skips the removal.
+  const present = (): boolean => {
+    try {
+      lstatSync(path);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+  };
+  if (!present()) return;
   const result = helper(spec, ['/bin/rm', '-rf', '--', path]);
+  // After a clean rm -rf, a path the kernel still cannot stat is not evidence that it survived.
   if (result.status !== 0 || existsSync(path)) throw helperFailure(`remove ${path}`, spec, result);
 }
 
@@ -696,9 +706,14 @@ export function grantOwnedPathsToRunAsUser(
         return { ok: false, reason: `owned path '${owned}' is outside the project root, so run_as does not grant it` };
       }
       if (rel === '') {
-        const result = grantOpen(rootFd, owned);
-        if (!result.ok) return result;
-        continue;
+        // Granting the root would give the login's group every kernel-owned file in it (a state
+        // database, the journal, .git). A card that needs the whole tree is not a run_as card.
+        return {
+          ok: false,
+          reason:
+            `owned path '${owned}' is the project root, so run_as would grant the kernel's own files in it to ` +
+            `'${name}'; give the card a directory inside the root`,
+        };
       }
       const parts = rel.split(sep);
       const opened: number[] = [];
@@ -752,6 +767,11 @@ export interface PrepareRunAsCallInput {
   declaredOutputs: readonly string[];
   /** The containment mechanism the call will spawn under. */
   containment: Containment;
+  /**
+   * Files and directories of the kernel's own (its state and journal databases) that no owned path may
+   * contain, absolute. Defaults to the paths CONDUIT_STATE_DB and CONDUIT_JOURNAL_DB name.
+   */
+  kernelPaths?: readonly string[];
 }
 
 export interface PrepareRunAsCallDeps extends ResolveRunAsDeps, GrantOwnedPathsDeps {
@@ -837,6 +857,18 @@ export function prepareRunAsCall(
         reason:
           `declared output '${output}' is outside the card's owned paths, and a child run as '${input.name}' ` +
           `can write only those (declare the output with output_scope: owned_dir, or inside an owned path)`,
+      };
+    }
+  }
+  const kernelPaths = input.kernelPaths ?? [process.env.CONDUIT_STATE_DB, process.env.CONDUIT_JOURNAL_DB, process.env.CONDUIT_DB].filter((p): p is string => p !== undefined && p !== '');
+  for (const kernelPath of kernelPaths) {
+    const holder = owned.find((root) => isWithin(resolve(kernelPath), root));
+    if (holder !== undefined) {
+      return {
+        ok: false,
+        reason:
+          `owned path '${holder}' contains the kernel's own file '${kernelPath}', and the grant would give it to ` +
+          `'${input.name}'; use an owned path that does not contain the kernel's databases`,
       };
     }
   }
