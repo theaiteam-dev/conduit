@@ -24,11 +24,20 @@
  *
  * Directories are created mode 0700 and files 0600: a transcript holds the
  * whole conversation, tool inputs and outputs included.
+ *
+ * The config dir is written by the harness child, so nothing in it is trusted
+ * as a path. Copies in both directions keep only regular files and real
+ * directories: every entry is inspected with `lstat`, a file is opened with
+ * `O_NOFOLLOW` and checked again on the open descriptor, and a symlink, FIFO,
+ * socket or device is skipped, never followed. A transcript that is not a
+ * regular file counts as no transcript. Modes are set on the copies the
+ * kernel creates, never on a path the child chose.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  chmodSync, cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync,
+  chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
+  renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
@@ -82,37 +91,78 @@ export function removeHarnessSessionDir(dir: string): void {
   rmSync(dir, { recursive: true, force: true });
 }
 
-/** Every `projects/<slug>` directory under `base`. */
+/** Whether `path` is a real directory, not a link to one. */
+function isRealDir(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+}
+
+/** Whether `path` is a regular file, not a link to one. */
+function isRegularFile(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
+}
+
+/** Every real `projects/<slug>` directory under `base`; links are skipped. */
 function projectSlugDirs(base: string): string[] {
   const projects = join(base, PROJECTS_DIR);
-  if (!existsSync(projects)) return [];
+  if (!isRealDir(projects)) return [];
   return readdirSync(projects, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => join(projects, entry.name));
 }
 
-/** Whether the stored session's transcript is in the key's directory. */
+/**
+ * Copy one regular file to a new file at `dst`, mode 0600. The source is
+ * opened with O_NOFOLLOW (and O_NONBLOCK, so a FIFO swapped in cannot block
+ * the open) and checked on the descriptor, so a link or special file put
+ * there after the caller's lstat is not followed. Returns false without
+ * writing when the source is not a regular file.
+ */
+function copyRegularFile(src: string, dst: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(src, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    return false;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) return false;
+    writeFileSync(dst, readFileSync(fd), { mode: 0o600, flag: 'wx' });
+    chmodSync(dst, 0o600);
+    return true;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Copy the real directories and regular files under `src` to a new directory
+ * `dst` (mode 0700). Links and special files are skipped.
+ */
+function copyRealTree(src: string, dst: string): void {
+  mkdirSync(dst, { mode: 0o700 });
+  chmodSync(dst, 0o700);
+  for (const entry of readdirSync(src)) {
+    const from = join(src, entry);
+    const to = join(dst, entry);
+    const st = lstatSync(from, { throwIfNoEntry: false });
+    if (st?.isDirectory()) copyRealTree(from, to);
+    else if (st?.isFile()) copyRegularFile(from, to);
+  }
+}
+
+/** Whether the stored session's transcript is in the key's directory, as a regular file. */
 export function storedSessionPresent(dir: string, sessionId: string): boolean {
   if (!isValidSessionId(sessionId)) return false;
-  return projectSlugDirs(join(dir, SESSION_SUBDIR)).some((slug) => existsSync(join(slug, `${sessionId}.jsonl`)));
+  return projectSlugDirs(join(dir, SESSION_SUBDIR)).some((slug) => isRegularFile(join(slug, `${sessionId}.jsonl`)));
 }
 
 /**
  * Copy the stored session's files into a fresh config dir, at the path the CLI
- * reads them from. Call only when `storedSessionPresent` is true.
+ * reads them from. Call only when `storedSessionPresent` is true. The config
+ * dir must not yet hold a `projects/` directory.
  */
 export function stageStoredSession(dir: string, configDir: string): void {
-  cpSync(join(dir, SESSION_SUBDIR, PROJECTS_DIR), join(configDir, PROJECTS_DIR), { recursive: true });
-}
-
-function restrictModes(path: string): void {
-  const st = statSync(path);
-  if (st.isDirectory()) {
-    chmodSync(path, 0o700);
-    for (const name of readdirSync(path)) restrictModes(join(path, name));
-  } else {
-    chmodSync(path, 0o600);
-  }
+  copyRealTree(join(dir, SESSION_SUBDIR, PROJECTS_DIR), join(configDir, PROJECTS_DIR));
 }
 
 /**
@@ -126,19 +176,32 @@ function restrictModes(path: string): void {
  */
 export function persistSession(configDir: string, dir: string, sessionId: string): boolean {
   if (!isValidSessionId(sessionId)) return false;
-  const slugs = projectSlugDirs(configDir).filter((slug) => existsSync(join(slug, `${sessionId}.jsonl`)));
+  const slugs = projectSlugDirs(configDir).filter((slug) => isRegularFile(join(slug, `${sessionId}.jsonl`)));
   if (slugs.length === 0) return false;
 
   const staging = join(dir, `${SESSION_SUBDIR}.new-${randomBytes(6).toString('hex')}`);
   try {
+    mkdirSync(staging, { mode: 0o700 });
+    mkdirSync(join(staging, PROJECTS_DIR), { mode: 0o700 });
+    let kept = 0;
     for (const slug of slugs) {
       const target = join(staging, PROJECTS_DIR, basename(slug));
-      mkdirSync(target, { recursive: true, mode: 0o700 });
-      cpSync(join(slug, `${sessionId}.jsonl`), join(target, `${sessionId}.jsonl`));
+      mkdirSync(target, { mode: 0o700 });
+      chmodSync(target, 0o700);
+      // The transcript is checked again on open: a link swapped in after the lstat is no transcript.
+      if (!copyRegularFile(join(slug, `${sessionId}.jsonl`), join(target, `${sessionId}.jsonl`))) {
+        rmSync(target, { recursive: true, force: true });
+        continue;
+      }
+      kept += 1;
       const sub = join(slug, sessionId);
-      if (existsSync(sub)) cpSync(sub, join(target, sessionId), { recursive: true });
+      if (isRealDir(sub)) copyRealTree(sub, join(target, sessionId));
     }
-    restrictModes(staging);
+    if (kept === 0) {
+      rmSync(staging, { recursive: true, force: true });
+      return false;
+    }
+    for (const d of [staging, join(staging, PROJECTS_DIR)]) chmodSync(d, 0o700);
     const current = join(dir, SESSION_SUBDIR);
     const old = join(dir, `${SESSION_SUBDIR}.old-${randomBytes(6).toString('hex')}`);
     if (existsSync(current)) renameSync(current, old);

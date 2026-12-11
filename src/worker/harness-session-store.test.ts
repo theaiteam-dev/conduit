@@ -1,6 +1,9 @@
 /** harness-session-store (issue #180): where a keyed session's files live, and how they move. */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -117,5 +120,124 @@ describe('persistSession and stageStoredSession', () => {
     ensureHarnessSessionDir(dir, { flow: 'f', station: 's', key: '["k"]' });
     removeHarnessSessionDir(dir);
     expect(existsSync(dir)).toBe(false);
+  });
+});
+
+describe('the copy never follows a link the child planted (issue #180)', () => {
+  /** Every path under `dir`, relative, with whether it is a link. */
+  function tree(dir: string, prefix = ''): string[] {
+    const out: string[] = [];
+    for (const name of readdirSync(dir)) {
+      const rel = prefix === '' ? name : `${prefix}/${name}`;
+      const st = lstatSync(join(dir, name));
+      out.push(st.isSymbolicLink() ? `${rel} -> link` : rel);
+      if (st.isDirectory()) out.push(...tree(join(dir, name), rel));
+    }
+    return out;
+  }
+
+  /** A file and a directory outside the config dir, with modes the kernel must not change. */
+  function targets(): { file: string; dir: string; inner: string } {
+    const outside = mkdtempSync(join(scratch, 'outside-'));
+    const file = join(outside, 'secret.txt');
+    writeFileSync(file, 'SECRET-FILE');
+    chmodSync(file, 0o644);
+    const dir = join(outside, 'tree');
+    mkdirSync(dir);
+    chmodSync(dir, 0o755);
+    const inner = join(dir, 'inner.txt');
+    writeFileSync(inner, 'SECRET-DIR');
+    chmodSync(inner, 0o644);
+    return { file, dir, inner };
+  }
+
+  function storeText(store: string): string {
+    const parts: string[] = [];
+    const walk = (d: string): void => {
+      for (const name of readdirSync(d)) {
+        const p = join(d, name);
+        const st = lstatSync(p);
+        if (st.isDirectory()) walk(p);
+        else if (st.isFile()) parts.push(readFileSync(p, 'utf-8'));
+      }
+    };
+    walk(store);
+    return parts.join('\n');
+  }
+
+  it('skips a link to a file and a link to a directory under <id>/, and leaves their targets\' modes alone', () => {
+    const t = targets();
+    const config = configDirWith(ID, 'turn 1');
+    const sub = join(config, 'projects', '-work-project', ID);
+    symlinkSync(t.file, join(sub, 'file-link.jsonl'));
+    symlinkSync(t.dir, join(sub, 'dir-link'));
+    const store = join(scratch, 'store');
+    mkdirSync(store);
+
+    expect(persistSession(config, store, ID)).toBe(true);
+
+    expect(statSync(t.file).mode & 0o777).toBe(0o644);
+    expect(statSync(t.dir).mode & 0o777).toBe(0o755);
+    expect(statSync(t.inner).mode & 0o777).toBe(0o644);
+    expect(tree(store).sort()).toEqual([
+      'session',
+      'session/projects',
+      'session/projects/-work-project',
+      `session/projects/-work-project/${ID}`,
+      `session/projects/-work-project/${ID}.jsonl`,
+      `session/projects/-work-project/${ID}/subagents`,
+      `session/projects/-work-project/${ID}/subagents/agent-1.jsonl`,
+    ]);
+    expect(storeText(store)).not.toContain('SECRET');
+  });
+
+  it('treats a transcript replaced by a link as no transcript: nothing is kept and the old store stays', () => {
+    const t = targets();
+    const store = join(scratch, 'store');
+    mkdirSync(store);
+    expect(persistSession(configDirWith(ID, 'turn 1'), store, ID)).toBe(true);
+
+    const config = configDirWith(ID, 'unused');
+    const transcript = join(config, 'projects', '-work-project', `${ID}.jsonl`);
+    rmSync(transcript);
+    symlinkSync(t.file, transcript);
+
+    expect(persistSession(config, store, ID)).toBe(false);
+    expect(statSync(t.file).mode & 0o777).toBe(0o644);
+    expect(readFileSync(join(store, 'session', 'projects', '-work-project', `${ID}.jsonl`), 'utf-8')).toBe('turn 1');
+    expect(storeText(store)).not.toContain('SECRET');
+    expect(readdirSync(store)).toEqual(['session']);
+  });
+
+  it('skips a linked project slug, and a stored transcript that is a link is not present', () => {
+    const t = targets();
+    const config = mkdtempSync(join(scratch, 'config-'));
+    mkdirSync(join(config, 'projects'));
+    const realSlug = join(scratch, 'elsewhere');
+    mkdirSync(realSlug);
+    writeFileSync(join(realSlug, `${ID}.jsonl`), 'via a linked slug');
+    symlinkSync(realSlug, join(config, 'projects', '-work-project'));
+    const store = join(scratch, 'store');
+    mkdirSync(store);
+    expect(persistSession(config, store, ID)).toBe(false);
+
+    const planted = join(store, 'session', 'projects', '-work-project');
+    mkdirSync(planted, { recursive: true });
+    symlinkSync(t.file, join(planted, `${ID}.jsonl`));
+    expect(storedSessionPresent(store, ID)).toBe(false);
+  });
+
+  it('stages back only real files and directories', () => {
+    const t = targets();
+    const store = join(scratch, 'store');
+    mkdirSync(store);
+    expect(persistSession(configDirWith(ID, 'turn 1'), store, ID)).toBe(true);
+    // A link that reached the store by any route is not copied into the next config dir.
+    symlinkSync(t.dir, join(store, 'session', 'projects', '-work-project', ID, 'dir-link'));
+    const next = mkdtempSync(join(scratch, 'next-'));
+    stageStoredSession(store, next);
+    expect(tree(next).some((p) => p.includes('dir-link'))).toBe(false);
+    expect(readFileSync(join(next, 'projects', '-work-project', `${ID}.jsonl`), 'utf-8')).toBe('turn 1');
+    expect(statSync(t.dir).mode & 0o777).toBe(0o755);
   });
 });
