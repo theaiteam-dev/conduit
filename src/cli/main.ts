@@ -29,6 +29,8 @@ import { openConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
 import { validateRunId } from '../run/run-id';
 import { registerRun, computeFingerprint } from '../run/run-registry';
 import { acquireRunLease, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive, leaseClaimFor } from '../run/run-lock';
+import { dropHarnessSession, harnessSessionKeyJson } from '../run/harness-sessions';
+import { harnessSessionDir, harnessSessionsRoot, removeHarnessSessionDir } from '../worker/harness-session-store';
 import {
   getRunState,
   getRunParkedRelease,
@@ -2918,6 +2920,53 @@ async function cmdRunManage(argv: string[], deps: CliDeps): Promise<number> {
 }
 
 // ---------------------------------------------------------------------------
+// session drop (issue #180)
+// ---------------------------------------------------------------------------
+
+const SESSION_USAGE = 'usage: conduit session drop <flow> <station> <key part>...';
+
+/**
+ * `conduit session drop <flow> <station> <key part>...`: forget the session a
+ * keyed harness station keeps for one key, so the key's next invocation starts
+ * fresh. `<flow>` is the flow's `flow:` name and the key parts are the values
+ * the station's `session.key` paths resolved to, in order. The stored id and
+ * the key's session files are both removed. Refused while an invocation holds
+ * the key.
+ */
+async function cmdSession(argv: string[], deps: CliDeps): Promise<number> {
+  if (argv[1] !== 'drop') {
+    deps.io.err(`unknown session subcommand: ${argv[1] ?? '(none)'}. ${SESSION_USAGE}`);
+    return 1;
+  }
+  const [flowName, station, ...parts] = argv.slice(2);
+  if (flowName === undefined || station === undefined || parts.length === 0) {
+    deps.io.err(SESSION_USAGE);
+    return 1;
+  }
+  const ref = { flow: flowName, station, key: harnessSessionKeyJson(parts) };
+  const result = dropHarnessSession(deps.db, ref);
+  if (!result.dropped && result.reason === 'in_use') {
+    deps.io.err(
+      `error: session ${flowName}/${station} ${ref.key} is in use by process ${result.holderPid}; ` +
+        `drop it after that invocation ends`,
+    );
+    return 1;
+  }
+  // Files are removed even when the DB has no row, so a store left by a lost
+  // write does not outlive the drop.
+  const root = harnessSessionsRoot(deps.db.getStateDb().filename);
+  if (root !== undefined) removeHarnessSessionDir(harnessSessionDir(root, ref.flow, ref.station, ref.key));
+  if (!result.dropped) {
+    deps.io.err(`error: no stored session for ${flowName}/${station} ${ref.key}`);
+    return 1;
+  }
+  deps.io.out(
+    `session ${flowName}/${station} ${ref.key}: dropped${result.sessionId !== null ? ` (was ${result.sessionId})` : ''}`,
+  );
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -2965,10 +3014,13 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     case 'watch':
       return cmdWatch(argv, deps);
 
+    case 'session':
+      return cmdSession(argv, deps);
+
     default:
       deps.io.err(
         `unknown command: ${cmd ?? '(none)'}. Available: run, run delete, run status, ` +
-          `resume, doctor, journal, reply, listen, build, explain, watch`,
+          `resume, doctor, journal, reply, listen, build, explain, watch, session drop`,
       );
       return 1;
   }
