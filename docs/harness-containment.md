@@ -734,6 +734,10 @@ cases of the containment conformance suite, and by `src/worker/run-as.container.
   shares the login's group. A child run as that login can therefore write any owned path
   granted earlier, another card's included, in this run or an earlier one. The OS refuses
   a write into a sibling card's dir only while that dir has not been granted.
+  A regular file with more than one hard link in an owned path is not granted and stays
+  read-only to the child: another link to it could sit outside the owned path, and a
+  child could have made the link itself to a kernel-owned file, so granting it would
+  grant that file.
 - **Gate critics** still run as the kernel's user: the critic writes `verdict.json` at the
   project root, which the switch would refuse. Deterministic stations run as the kernel's
   user, as before.
