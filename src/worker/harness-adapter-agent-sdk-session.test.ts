@@ -30,6 +30,8 @@ interface FakeCliOptions {
   refuseResume?: boolean;
   /** Fail the call with an error result whose agent text quotes the CLI's refusal phrase. */
   quotesRefusal?: boolean;
+  /** Fail every call that carries no resume id, as a fresh session that cannot start would. */
+  failFresh?: boolean;
   /** After writing the transcript, end the call on a provider rate limit. */
   rateLimit?: boolean;
   /** Remove the transcript before the result, so the config dir holds none for the reported id. */
@@ -46,6 +48,7 @@ function fakeCli(opts: FakeCliOptions = {}): { query: AgentSdkQueryFn; seen: Opt
     configDirs.push(configDir);
     const slugDir = join(configDir, 'projects', options.cwd!.replace(/[^A-Za-z0-9]/g, '-'));
     async function* run(): AsyncGenerator<Msg, void> {
+      if (opts.failFresh === true && options.resume === undefined) throw new Error('Claude Code process exited with code 1: fresh start failed');
       let id: string;
       let history = '';
       if (options.resume !== undefined) {
@@ -276,6 +279,25 @@ describe('agent-sdk keyed session: a session that cannot be resumed (issue #180)
   });
 });
 
+describe('agent-sdk keyed session: a retry that fails too (issue #180)', () => {
+  it('stops after one fresh retry, surfaces its failure and keeps the stored session', async () => {
+    const first = binding();
+    await adapterFor(fakeCli().query).invoke(call('remember zebra', first.session));
+    const oldId = first.reported[0]!;
+    const cli = fakeCli({ refuseResume: true, failFresh: true });
+    const events: HarnessEvent[] = [];
+    const second = binding(oldId);
+    const failure = await adapterFor(cli.query)
+      .invoke(call('repeat the word', second.session, events))
+      .then(() => undefined, (err: unknown) => err);
+    expect(failure).toBeInstanceOf(Error);
+    expect(cli.seen.map((o) => o.resume)).toEqual([oldId, undefined]);
+    expect(second.reported).toEqual([]);
+    // The session stored before is still there for the next call.
+    expect(storedSessionPresent(storeDir, oldId)).toBe(true);
+  });
+});
+
 describe('agent-sdk keyed session: the refusal phrase in the agent\'s own text (issue #180)', () => {
   it('does not retry in a fresh session when only the result text quotes the refusal', async () => {
     const first = binding();
@@ -283,7 +305,11 @@ describe('agent-sdk keyed session: the refusal phrase in the agent\'s own text (
     const oldId = first.reported[0]!;
     const cli = fakeCli({ quotesRefusal: true });
     const events: HarnessEvent[] = [];
-    await adapterFor(cli.query).invoke(call('repeat the word', binding(oldId).session, events)).catch(() => undefined);
+    const failure = await adapterFor(cli.query)
+      .invoke(call('repeat the word', binding(oldId).session, events))
+      .then(() => undefined, (err: unknown) => err);
+    // The call failed, once, and was not started over.
+    expect(failure).toBeInstanceOf(Error);
     expect(cli.seen).toHaveLength(1);
     expect(events.some((e) => e.type === 'lifecycle' && e.phase === 'session-lost')).toBe(false);
   });

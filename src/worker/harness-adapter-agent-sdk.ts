@@ -97,7 +97,8 @@ import {
 } from './harness-session-billing';
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
 import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { resolveExecutable } from './harness-contained-spawn';
 import {
@@ -284,8 +285,17 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         // Issue #180: resume only a session whose transcript is still stored; otherwise start fresh.
         let resumeId: string | undefined;
         if (session?.resumeId !== undefined) {
+          let staged = false;
           if (storedSessionPresent(session.storeDir, session.resumeId)) {
-            stageStoredSession(session.storeDir, configDir!);
+            try {
+              stageStoredSession(session.storeDir, configDir!);
+              staged = true;
+            } catch {
+              // A copy that failed leaves part of the session in the config dir: remove it, and start fresh.
+              rmSync(join(configDir!, 'projects'), { recursive: true, force: true });
+            }
+          }
+          if (staged) {
             resumeId = session.resumeId;
             // What the kernel has billed for this session so far; the result's totals are billed against it.
             billing.baseline = parseSessionBaseline(readStoredBaselineText(session.storeDir), resumeId);
