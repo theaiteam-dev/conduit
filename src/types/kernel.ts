@@ -242,6 +242,15 @@ export interface StationConfig {
    * (`CONDUIT_HARNESS_USER`), else the kernel's own user.
    */
   run_as?: string;
+  /**
+   * Issue #191: a `kind: deterministic` station that keeps CAP_SETUID and
+   * CAP_SETGID, from `worker.switch_caps: keep`. The kernel starts this
+   * station's command, and no other child, with both in its ambient set, so
+   * the command can switch users itself. Validated at load (only `keep`,
+   * deterministic and not rank, Linux). Absent: the station starts with
+   * neither, as every child does.
+   */
+  switch_caps?: 'keep';
   /** Path to the model station's prompt template, resolved relative to the flow.yaml dir. */
   prompt_file?: string;
   /**

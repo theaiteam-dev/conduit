@@ -302,17 +302,17 @@ export const SWITCH_CAPS_MISSING =
  * Run `fn`, a synchronous spawn, with CAP_SETUID and CAP_SETGID in the ambient
  * set, so the program it execs (the cgroup wrapper, then setpriv) holds them.
  * Lowered again before this returns or throws. Throws, without calling `fn`,
- * when they cannot be raised.
+ * when they cannot be raised; `label` prefixes that error.
  */
-export function withSwitchCapabilities<T>(fn: () => T, ops?: AmbientCapabilityOps): T {
+export function withSwitchCapabilities<T>(fn: () => T, ops?: AmbientCapabilityOps, label = 'run_as'): T {
   const resolved = ops ?? defaultAmbientOps();
   if ('error' in resolved) {
-    throw Object.assign(new Error(`run_as: ${SWITCH_CAPS_MISSING}: ${resolved.error}`), { code: RUN_AS_FAILED_CODE });
+    throw Object.assign(new Error(`${label}: ${SWITCH_CAPS_MISSING}: ${resolved.error}`), { code: RUN_AS_FAILED_CODE });
   }
   try {
     for (const cap of SWITCH_CAPS) {
       if (!resolved.raise(cap)) {
-        throw Object.assign(new Error(`run_as: ${SWITCH_CAPS_MISSING}`), { code: RUN_AS_FAILED_CODE });
+        throw Object.assign(new Error(`${label}: ${SWITCH_CAPS_MISSING}`), { code: RUN_AS_FAILED_CODE });
       }
     }
     return fn();
@@ -369,6 +369,39 @@ export function holdsSwitchCapabilities(sets: { permitted: bigint; inheritable: 
     const bit = 1n << BigInt(cap);
     return (sets.permitted & bit) !== 0n && (sets.inheritable & bit) !== 0n;
   });
+}
+
+// ---------------------------------------------------------------------------
+// A deterministic station that keeps the switch capabilities (issue #191)
+// ---------------------------------------------------------------------------
+
+/**
+ * The one value of a deterministic station's `worker.switch_caps`. The station
+ * keeps CAP_SETUID and CAP_SETGID, which the kernel lowers for every other
+ * child, so the station's own code can switch users (`setpriv --reuid ...`).
+ * The executor checks `checkKeepSwitchCapabilities` before the first attempt,
+ * and runDeterministic (./deterministic.ts) makes the spawn inside
+ * `withSwitchCapabilities`.
+ */
+export const SWITCH_CAPS_KEEP = 'keep';
+
+/**
+ * Whether the kernel can start a station with the switch capabilities: Linux,
+ * and both capabilities in its permitted and inheritable sets, as
+ * `withSwitchCapabilities` needs to raise them. A sentence naming what is
+ * missing otherwise.
+ */
+export function checkKeepSwitchCapabilities(
+  deps: {
+    platform?: NodeJS.Platform;
+    capabilities?: () => { permitted: bigint; inheritable: bigint } | undefined;
+  } = {},
+): { ok: true } | { ok: false; reason: string } {
+  const platform = deps.platform ?? process.platform;
+  if (platform !== 'linux') return { ok: false, reason: `worker.switch_caps needs Linux (platform ${platform})` };
+  const caps = (deps.capabilities ?? (() => readCapabilitySets()))();
+  if (caps === undefined || !holdsSwitchCapabilities(caps)) return { ok: false, reason: SWITCH_CAPS_MISSING };
+  return { ok: true };
 }
 
 // ---------------------------------------------------------------------------
