@@ -284,6 +284,11 @@ describeLinux(`the run_as session helper's copies${unavailable !== undefined ? `
     closeSync(openConfigDir(config));
   });
 
+  it('refuses a config dir owned by another uid', () => {
+    if (process.getuid?.() === 0) return; // root owns every directory it could name here
+    expect(() => openConfigDir('/')).toThrow('owned by uid');
+  });
+
   it('stage: a failed cleanup does not replace the copy failure that caused it', () => {
     writeConfigSession();
     persistSessionToSlot(dirFd(config), dirFd(slot), ID);
