@@ -410,7 +410,10 @@ function openRunAsParent(dir: string): number {
   return fd;
 }
 
-/** Give `run-as/` to the login's group, so the login can search it. */
+/**
+ * Give `run-as/` to the login's group, so the login can search it. Every member of that group has the login's
+ * access to `run-as/`, so the login needs a primary group no other account is in (docs/harness-containment.md).
+ */
 function giveParentToGroup(fd: number, parent: string, spec: RunAsSpec): void {
   if (fstatSync(fd).gid === spec.user.gid) return;
   try {

@@ -1029,17 +1029,21 @@ remove it as the login, and cannot read inside it. A third user can read none of
 login's, mode 0700; a second login sharing the key holds no group on another login's
 directory.
 
-**What a login can do to `run-as/`.** Through its path, nothing but search: it cannot list
-`run-as/`, add to it, or rename or remove its own directory there. Through a kept
-descriptor it can also add entries while the directory is open (01730) to its group: when
-its own login's directory is made, and while `session drop` removes that login's entries.
+**What a login can do to `run-as/`.** It has no path to it: `harness-sessions/` and `<hash>/`
+are the kernel's, mode 0700, so it reaches `run-as/` only through a descriptor it kept (see
+above). Through that descriptor it can search the directory, and it cannot list it, or
+rename or remove its own directory there. It can also add entries while the directory is
+open (01730) to its group, which is while its own login's directory is made and while
+`session drop` removes that login's directory from `run-as/`; at any other time the group
+cannot write. Every member of the login's primary group has the same access, which is why
+the login needs a primary group no other account is in (see the `run_as` section above).
 It cannot rename or remove another user's entry (the sticky bit). An entry it adds under a
 uid name is refused when that login's next call prepares its directory, so the call holds
 with a sentence: a login can stop another login that shares a key from keeping a session
 under it, until the key is dropped. It cannot make the kernel follow a link or read
-anything: the kernel opens no path inside `run-as/` but the directory itself (it looks at a
-`run-as/<uid>` entry with `lstat` through that descriptor, to refuse a link or another user's
-entry, and opens nothing it finds there), and `session
+anything: the kernel opens no path inside `run-as/` but the directory itself. It takes
+`lstat` of the entries there, to refuse a link or another user's entry under a uid name, and
+opens nothing it finds. `session
 drop` removes every entry that is not the kernel's as its owner.
 
 **Billing under `run_as`.** The baseline stays the kernel's, in `run-as-baseline.json`

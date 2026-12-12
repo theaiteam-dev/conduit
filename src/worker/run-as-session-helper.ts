@@ -460,7 +460,7 @@ export function probeSlot(slotFd: number): void {
     if (buf.toString() !== 'ok') throw new Error('a file written in the session directory did not read back');
   } finally {
     closeSync(fd);
-    unlinkSync(at(slotFd, PROBE_FILE));
+    removeEntry(at(slotFd, PROBE_FILE), unlinkSync);
   }
 }
 

@@ -5,7 +5,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { closeSync, openSync } from 'node:fs';
+import { closeSync, fstatSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   checkRunAsSessionStore, ensureHarnessSessionDir, harnessSessionDir, harnessSessionsRoot, isValidSessionId, persistSession,
@@ -388,6 +388,7 @@ describeLinux('withParentOpen (issue #182)', () => {
     const fd = openSync(dir, 'r');
     try {
       expect(withParentOpen(fd, () => 7)).toBe(7);
+      expect(fstatSync(fd).mode & 0o7777).toBe(0o710);
     } finally {
       closeSync(fd);
     }

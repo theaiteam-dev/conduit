@@ -129,7 +129,10 @@ function childCli(projectDir: string, plant: (index: number) => string = () => '
       let stderr = '';
       child.stdout!.on('data', (c: Buffer) => (stdout += c.toString()));
       child.stderr!.on('data', (c: Buffer) => (stderr += c.toString()));
-      const code = await new Promise<number | null>((resolve) => child.once('exit', (c) => resolve(c)));
+      const code = await new Promise<number | null>((resolve, reject) => {
+        child.once('exit', (c) => resolve(c));
+        child.once('error', reject);
+      });
       if (code !== 0) throw new Error(`Claude Code process exited with code ${String(code)}: ${stderr.trim()}`);
       const [id, answer, uid, links, staged] = stdout.trim().split(' ');
       reports.push({ id: id!, answer: answer!, uid: Number(uid), links: Number(links), staged: Number(staged) });

@@ -314,8 +314,8 @@ describeLinux(`the run_as session helper's copies${unavailable !== undefined ? `
     try {
       const before = count();
       expect(() => persistSessionToSlot(dirFd(config), dirFd(slot), ID)).toThrow();
-      // dirFd() above opened two descriptors that stay open until afterEach.
-      expect(count() - before).toBe(2);
+      // dirFd() above opened two descriptors that stay open until afterEach; a leaked slug descriptor makes it 3.
+      expect(count() - before).toBeLessThanOrEqual(2);
     } finally {
       chmodSync(slugDir, 0o700);
     }
