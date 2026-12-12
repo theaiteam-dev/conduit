@@ -42,6 +42,9 @@ function pad(s: string, w: number): string {
   return s.length >= w ? s : s + ' '.repeat(w - s.length);
 }
 
+/** Shown on a deterministic station with `worker.switch_caps: keep` (issue #191). */
+const SWITCH_CAPS_NOTE = 'switch_caps=keep (keeps CAP_SETUID and CAP_SETGID: can become any user)';
+
 /** A station with neither a model nor a command renders no worker-kind glyph (AC5). */
 function isNoWorker(station: StationConfig): boolean {
   return station.model === undefined && station.command === undefined && station.harness === undefined;
@@ -204,6 +207,8 @@ function renderNode(
   }
   cells.push(...markers);
   cells.push(...harnessDetails(station, harnessRegistry));
+  // Issue #191: a reader must see which station holds the power to become any user.
+  if (station.switch_caps !== undefined) cells.push(SWITCH_CAPS_NOTE);
   return pre + cells.join('  ');
 }
 
@@ -833,6 +838,7 @@ function noteSummary(station: StationConfig): string {
   if (station.gateCheck) notes.push(`reject -> ${station.gateCheck.onReject}`);
   if (station.rankCheck) notes.push(station.rankCheck.hitlEnabled ? 'HITL rank' : 'rank no-HITL');
   if (station.effectful) notes.push('effectful');
+  if (station.switch_caps !== undefined) notes.push(SWITCH_CAPS_NOTE);
   if (station.overlap === true) notes.push('overlap');
   if (station.child_terminal !== undefined) notes.push(`child terminal ${station.child_terminal}`);
   return notes.join(', ') || '-';

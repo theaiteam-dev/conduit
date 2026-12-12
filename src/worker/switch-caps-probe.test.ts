@@ -1,0 +1,74 @@
+/**
+ * Issue #191: `conduit doctor`'s switch-caps check, for a flow whose
+ * deterministic stations declare `worker.switch_caps: keep`. Host facts are
+ * injected so each sentence is the one a real host would print; the container
+ * suite runs the real check in the engine image.
+ */
+import { describe, it, expect } from 'bun:test';
+import { checkSwitchCaps } from './run-as-probe';
+import { SWITCH_CAPS_MISSING } from './run-as';
+import { buildSwitchCapsProbe, flowSwitchCapsStations } from '../cli/main';
+import type { FlowConfig } from '../types/kernel';
+
+const held = () => ({ permitted: 0xc0n, inheritable: 0xc0n });
+
+describe('checkSwitchCaps (issue #191)', () => {
+  it('names the platform off Linux', () => {
+    expect(checkSwitchCaps({ platform: 'darwin', capabilities: held })).toEqual({
+      ok: false,
+      reason: 'worker.switch_caps needs Linux (platform darwin)',
+    });
+  });
+
+  it('names the capabilities when the kernel does not hold them', () => {
+    for (const caps of [undefined, { permitted: 0n, inheritable: 0n }, { permitted: 0xc0n, inheritable: 0x80n }]) {
+      expect(checkSwitchCaps({ platform: 'linux', capabilities: () => caps })).toEqual({ ok: false, reason: SWITCH_CAPS_MISSING });
+    }
+  });
+
+  it('reports a raise that fails at the spawn', () => {
+    const result = checkSwitchCaps({
+      platform: 'linux',
+      capabilities: held,
+      childStatus: () => {
+        throw new Error(`switch_caps: ${SWITCH_CAPS_MISSING}`);
+      },
+    });
+    expect(result).toEqual({ ok: false, reason: SWITCH_CAPS_MISSING });
+  });
+
+  it('fails when the child does not hold both in its ambient set', () => {
+    const result = checkSwitchCaps({ platform: 'linux', capabilities: held, childStatus: () => 'CapAmb:\t0000000000000080\n' });
+    expect(result).toEqual({
+      ok: false,
+      reason:
+        'a child started with the switch capabilities raised does not hold CAP_SETUID and CAP_SETGID in its ambient set (CapAmb 0000000000000080)',
+    });
+  });
+
+  it('passes when the child holds both', () => {
+    const result = checkSwitchCaps({ platform: 'linux', capabilities: held, childStatus: () => 'CapAmb:\t00000000000000c0\n' });
+    expect(result.ok).toBe(true);
+  });
+});
+
+describe('the doctor probe for switch_caps (issue #191)', () => {
+  it('lists the stations that keep the capabilities', () => {
+    const flow = { stations: { a: { switch_caps: 'keep' }, b: {}, c: { switch_caps: 'keep' } } } as unknown as FlowConfig;
+    expect(flowSwitchCapsStations(flow)).toEqual(['a', 'c']);
+  });
+
+  it('fails with a sentence naming the stations and the reason', async () => {
+    const probe = buildSwitchCapsProbe(['a', 'c'], () => ({ ok: false, reason: SWITCH_CAPS_MISSING }));
+    expect(probe.name).toBe('switch-caps');
+    expect(await probe.check()).toEqual({
+      ok: false,
+      detail: `stations 'a', 'c' keep the switch capabilities (worker.switch_caps: keep), and ${SWITCH_CAPS_MISSING}`,
+    });
+  });
+
+  it('passes with the check detail', async () => {
+    const probe = buildSwitchCapsProbe(['a'], () => ({ ok: true, detail: 'fine' }));
+    expect(await probe.check()).toEqual({ ok: true, detail: "station 'a' keeps the switch capabilities: fine" });
+  });
+});

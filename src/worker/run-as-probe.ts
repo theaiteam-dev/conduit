@@ -26,11 +26,16 @@ import { existsSync, readFileSync } from 'node:fs';
 import { killContained } from './process-group';
 import { checkRunAsSessionStore } from './harness-session-store';
 import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
+import { spawnSync } from 'node:child_process';
 import {
+  checkKeepSwitchCapabilities,
+  CAP_SETGID,
+  CAP_SETUID,
   holdsSwitchCapabilities,
   readCapabilitySets,
   resolveRunAs,
   SWITCH_CAPS_MISSING,
+  withSwitchCapabilities,
   type ResolveRunAsDeps,
   type RunAsSpec,
 } from './run-as';
@@ -213,6 +218,68 @@ export async function checkRunAs(name: string, deps: RunAsProbeDeps = {}): Promi
     };
   }
   return { ok: true, detail: `${name} (uid ${spec.user.uid}, gid ${spec.user.gid}): switch and cgroup kill verified` };
+}
+
+// ---------------------------------------------------------------------------
+// worker.switch_caps (issue #191)
+// ---------------------------------------------------------------------------
+
+export interface SwitchCapsProbeDeps {
+  platform?: NodeJS.Platform;
+  capabilities?: () => { permitted: bigint; inheritable: bigint } | undefined;
+  /**
+   * Start a child the way a keyed deterministic station is started, and return
+   * its /proc/self/status. Throws when the capabilities cannot be raised.
+   * Injected by tests.
+   */
+  childStatus?: () => string;
+}
+
+/** A child's status, read by `cat` started with the switch capabilities raised, through the same helper the station's spawn uses. */
+function keptChildStatus(): string {
+  const result = withSwitchCapabilities(
+    () => spawnSync('/bin/cat', ['/proc/self/status'], { env: { PATH: '/usr/bin:/bin' }, timeout: PROBE_STEP_MS }),
+    undefined,
+    'switch_caps',
+  );
+  if (result.status !== 0) {
+    throw new Error(`a child started with the switch capabilities could not read its status (${printable(result.stderr?.toString('utf8') ?? String(result.error))})`);
+  }
+  return result.stdout.toString('utf8');
+}
+
+/**
+ * `conduit doctor`'s check for a flow whose deterministic stations keep the
+ * switch capabilities: the kernel is on Linux and holds CAP_SETUID and
+ * CAP_SETGID where the raise needs them (the executor's own check before a
+ * keyed station runs), and a child started the way such a station is started
+ * holds both in its ambient set. Each failure is a sentence naming what is
+ * missing.
+ */
+export function checkSwitchCaps(deps: SwitchCapsProbeDeps = {}): { ok: true; detail: string } | { ok: false; reason: string } {
+  const ready = checkKeepSwitchCapabilities({
+    ...(deps.platform !== undefined ? { platform: deps.platform } : {}),
+    ...(deps.capabilities !== undefined ? { capabilities: deps.capabilities } : {}),
+  });
+  if (!ready.ok) return ready;
+  let status: string;
+  try {
+    status = (deps.childStatus ?? keptChildStatus)();
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message.replace(/^switch_caps: /, '') };
+  }
+  const match = /^CapAmb:\s*([0-9a-fA-F]+)/m.exec(status);
+  const ambient = match?.[1] !== undefined ? BigInt(`0x${match[1]}`) : undefined;
+  const both = (1n << BigInt(CAP_SETUID)) | (1n << BigInt(CAP_SETGID));
+  if (ambient === undefined || (ambient & both) !== both) {
+    return {
+      ok: false,
+      reason:
+        `a child started with the switch capabilities raised does not hold CAP_SETUID and CAP_SETGID in its ` +
+        `ambient set (CapAmb ${match?.[1] ?? 'unreadable'})`,
+    };
+  }
+  return { ok: true, detail: 'a child started with them holds CAP_SETUID and CAP_SETGID in its ambient set' };
 }
 
 /** Adapters whose run_as child authenticates from a copy of the operator's credentials file, and that file. */

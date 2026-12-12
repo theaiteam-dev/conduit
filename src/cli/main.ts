@@ -26,7 +26,7 @@ import { parseWorkerMessage, serializeWorkerMessage } from '../worker/ipc-protoc
 import { startWorkerMain } from '../worker/worker-entry';
 import { protectProcessEnvironment } from './non-dumpable';
 import { HARNESS_USER_ENV, lowerSwitchCapabilities, passSwitchCapabilities } from '../worker/run-as';
-import { checkRunAs, credentialCopyNotice } from '../worker/run-as-probe';
+import { checkRunAs, checkSwitchCaps, credentialCopyNotice } from '../worker/run-as-probe';
 import { openConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
 import { validateRunId } from '../run/run-id';
 import { registerRun, computeFingerprint } from '../run/run-registry';
@@ -549,6 +549,34 @@ function runAsCredentialNotice(adapters?: readonly string[]): string | undefined
 /** The run_as logins a flow's harness stations name (issue #181). */
 export function flowRunAsUsers(flow: FlowConfig): string[] {
   return Object.values(flow.stations).flatMap((station) => (station.run_as !== undefined ? [station.run_as] : []));
+}
+
+/** The deterministic stations of a flow that keep the switch capabilities (issue #191). */
+export function flowSwitchCapsStations(flow: FlowConfig): string[] {
+  return Object.entries(flow.stations).flatMap(([id, station]) => (station.switch_caps !== undefined ? [id] : []));
+}
+
+/**
+ * switch_caps probe (issue #191): for a flow whose deterministic stations
+ * declare `worker.switch_caps: keep`, whether the kernel can start them with
+ * CAP_SETUID and CAP_SETGID (./run-as-probe.ts `checkSwitchCaps`). FAILs with a
+ * sentence naming the stations and what is missing: those stations would hold.
+ * Added to doctor's list only when a station declares the key.
+ */
+export function buildSwitchCapsProbe(
+  stations: readonly string[],
+  check: () => { ok: true; detail: string } | { ok: false; reason: string } = () => checkSwitchCaps(),
+): PrereqProbe {
+  const named = `${stations.length === 1 ? 'station' : 'stations'} ${stations.map((id) => `'${id}'`).join(', ')} ${stations.length === 1 ? 'keeps' : 'keep'}`;
+  return {
+    name: 'switch-caps',
+    check() {
+      const result = check();
+      return result.ok
+        ? { ok: true, detail: `${named} the switch capabilities: ${result.detail}` }
+        : { ok: false, detail: `${named} the switch capabilities (worker.switch_caps: keep), and ${result.reason}` };
+    },
+  };
 }
 
 /**
@@ -3307,6 +3335,8 @@ export function buildProductionDeps(): CliDeps {
             ),
           ]
         : []),
+      // Issue #191: only when a station keeps the switch capabilities.
+      ...(flowSwitchCapsStations(flow).length > 0 ? [buildSwitchCapsProbe(flowSwitchCapsStations(flow))] : []),
     ],
     // Real worker pool: one Bun subprocess per dispatched card (see buildWorkerPool).
     makeWorkerPool: (args) => buildWorkerPool(args, io),
