@@ -15,7 +15,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import type { ChildProcess } from 'node:child_process';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants as FS, existsSync, openSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Options, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
@@ -33,7 +33,7 @@ import { createAgentSdkHarnessAdapter, type AgentSdkQueryFn } from '../worker/ha
 import {
   harnessSessionDir, HARNESS_SESSIONS_DIRNAME, removeHarnessSessionDir, runAsSessionParent, runAsSessionSlot, storedSessionPresent,
 } from '../worker/harness-session-store';
-import { callRunAsHelper, lowerSwitchCapabilities, resolveRunAs, type RunAsSpec } from '../worker/run-as';
+import { callRunAsHelper, fchmodKeepingSetgid, lowerSwitchCapabilities, resolveRunAs, type RunAsSpec } from '../worker/run-as';
 import { checkRunAs } from '../worker/run-as-probe';
 import { harnessSessionKeyJson, readHarnessSession, type HarnessSessionRef } from '../run/harness-sessions';
 
@@ -181,12 +181,18 @@ afterEach(() => {
       for (const name of [user, other]) {
         if (name === undefined || name === '') continue;
         const s = specOf(name);
-        callRunAsHelper(s, ['/bin/sh', '-c', 'chmod -R u+rwX "$0" 2>/dev/null; true', String(s.user.uid)], undefined, { cwd: parent });
+        callRunAsHelper(s, ['/bin/sh', '-c', '[ -L "$0" ] || chmod -R u+rwX "$0" 2>/dev/null; true', String(s.user.uid)], undefined, { cwd: parent });
       }
       removeHarnessSessionDir(storeDir());
     }
   } catch (err) {
     process.stderr.write(`cleanup: ${(err as Error).message}\n`);
+  }
+  // What a login made in the project root (a planted link's target) is removed as that login.
+  for (const name of [user, other]) {
+    if (name === undefined || name === '' || unavailable !== undefined) continue;
+    const s = specOf(name);
+    callRunAsHelper(s, ['/bin/sh', '-c', 'find "$0" -depth -user "$1" -delete 2>/dev/null; true', projectDir, String(s.user.uid)]);
   }
   rmSync(dataDir, { recursive: true, force: true });
   rmSync(projectDir, { recursive: true, force: true });
@@ -509,6 +515,116 @@ describeRunAs(`issue #182: keyed sessions under run_as in the engine image${unav
       } as CliDeps);
       expect(code).toBe(0);
       expect(existsSync(storeDir())).toBe(false);
+    });
+  });
+
+  /**
+   * What a process of a login holding a descriptor to `run-as/` (opened through a session helper's /proc entries)
+   * can do while the kernel has it open to the login's group, for making or removing a directory there: the test
+   * opens it as the kernel does, runs `script` as `spec` in it, and closes it again.
+   */
+  function plantDuringWindow(spec: RunAsSpec, script: string, ...args: string[]): void {
+    const fd = openSync(runAsSessionParent(storeDir()), FS.O_RDONLY | FS.O_DIRECTORY | FS.O_NOFOLLOW);
+    try {
+      fchmodKeepingSetgid(fd, 0o1730);
+      const r = asLoginInParent(spec, script, ...args);
+      expect(r.stderr).toBe('');
+      expect(r.status).toBe(0);
+    } finally {
+      fchmodKeepingSetgid(fd, 0o710);
+      closeSync(fd);
+    }
+  }
+
+  /** A directory `spec` owns, mode 0755, outside the session store, holding one file: what a planted link points at. */
+  function loginDir(spec: RunAsSpec, name: string): string {
+    // The project root is the kernel's; give the login a directory it can make its target in.
+    mkdirSync(join(projectDir, 'cards', name), { recursive: true });
+    chmodSync(join(projectDir, 'cards', name), 0o777);
+    const path = join(projectDir, 'cards', name, 'target');
+    const r = callRunAsHelper(spec, ['/bin/sh', '-c', 'mkdir -m 0755 "$0" && echo keep > "$0/keep"', path]);
+    expect(r.stderr).toBe('');
+    return path;
+  }
+
+  describe('entries a login plants in run-as/ while it is open (review of #182)', () => {
+    it('a symlink named with another login\'s uid: that login\'s call holds with a sentence, and the link\'s target keeps its mode', async () => {
+      const first = specOf(user);
+      const second = specOf(other);
+      const cli = childCli(projectDir);
+      const registry = await registryFor(cli);
+      await runOnce('run-1', writeFlow(registry, user), registry, 'remember zebra');
+      const target = loginDir(second, 'second');
+      plantDuringWindow(first, 'ln -s "$1" "$2"', target, String(second.user.uid));
+
+      await runOnce('run-2', writeFlow(registry, other), registry, 'repeat the word');
+      expect(laneOf('run-2')).toBe('hold');
+      expect(reasonsOf('run-2')).toContain(`cannot make its session directory for run_as user '${other}'`);
+      expect(reasonsOf('run-2')).toContain('is not a directory owned by');
+      expect(cli.reports).toHaveLength(1);
+      expect(statSync(target).mode & 0o777).toBe(0o755);
+      expect(lstatSync(runAsSessionSlot(storeDir(), second.user.uid)).isSymbolicLink()).toBe(true);
+    });
+
+    it('a regular file named with another login\'s uid: that login\'s call holds with a sentence', async () => {
+      const first = specOf(user);
+      const second = specOf(other);
+      const cli = childCli(projectDir);
+      const registry = await registryFor(cli);
+      await runOnce('run-1', writeFlow(registry, user), registry, 'remember zebra');
+      plantDuringWindow(first, 'echo planted > "$1"', String(second.user.uid));
+
+      await runOnce('run-2', writeFlow(registry, other), registry, 'repeat the word');
+      expect(laneOf('run-2')).toBe('hold');
+      expect(reasonsOf('run-2')).toContain('is not a directory owned by');
+      expect(cli.reports).toHaveLength(1);
+    });
+
+    it('a symlink named with its own uid in place of its directory: its next call holds, and the link\'s target keeps its mode', async () => {
+      const first = specOf(user);
+      const cli = childCli(projectDir);
+      const registry = await registryFor(cli);
+      const flow = writeFlow(registry, user);
+      await runOnce('run-1', flow, registry, 'remember zebra');
+      const target = loginDir(first, 'first');
+      plantDuringWindow(first, 'rm -rf "$2" && ln -s "$1" "$2"', target, String(first.user.uid));
+
+      await runOnce('run-2', flow, registry, 'repeat the word');
+      expect(laneOf('run-2')).toBe('hold');
+      expect(reasonsOf('run-2')).toContain(`cannot make its session directory for run_as user '${user}'`);
+      expect(reasonsOf('run-2')).toContain('is not a directory owned by');
+      expect(cli.reports).toHaveLength(1);
+      expect(statSync(target).mode & 0o777).toBe(0o755);
+      expect(readFileSync(join(target, 'keep'), 'utf8')).toBe('keep\n');
+    });
+
+    it('drop removes planted files, links and directories as their owner, and follows no link', async () => {
+      const first = specOf(user);
+      const cli = childCli(projectDir);
+      const registry = await registryFor(cli);
+      await runOnce('run-1', writeFlow(registry, user), registry, 'remember zebra');
+      const target = loginDir(first, 'first');
+      writeFileSync(join(projectDir, 'kernel-file'), 'kernel\n');
+      plantDuringWindow(
+        first,
+        'echo x > junk-file && ln -s "$1" junk-link && ln -s "$2" junk-kernel-link && mkdir junk-dir && echo y > junk-dir/f && ln -s "$1" junk-dir/inner-link',
+        target, projectDir,
+      );
+
+      const errs: string[] = [];
+      const code = await main(['session', 'drop', 'orchestrator', 'wake', 'acme/repo', '7'], {
+        io: { out: () => {}, err: (l: string) => errs.push(l) }, now: () => 1_000, db: db!, adapter: throwingModel,
+        runEngine: async () => {}, prereqs: [],
+      } as CliDeps);
+      expect(errs).toEqual([]);
+      expect(code).toBe(0);
+      expect(existsSync(storeDir())).toBe(false);
+      expect(readHarnessSession(db!, REF)).toBeNull();
+      // What the links pointed at is untouched.
+      expect(readFileSync(join(target, 'keep'), 'utf8')).toBe('keep\n');
+      expect(statSync(target).mode & 0o777).toBe(0o755);
+      expect(readFileSync(join(projectDir, 'kernel-file'), 'utf8')).toBe('kernel\n');
+      expect(existsSync(join(projectDir, 'flow.yaml'))).toBe(true);
     });
   });
 

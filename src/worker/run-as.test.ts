@@ -323,6 +323,26 @@ describe('files the target user owns', () => {
       expect(calls).toEqual([]);
     });
 
+    it('refuses an existing link, file or other user\'s entry before mkdir or chmod runs, leaving a link\'s target alone', () => {
+      const { helper, calls } = cwdHelper();
+      const parent = join(scratch, 'run-as');
+      const target = join(scratch, 'target');
+      mkdirSync(parent);
+      mkdirSync(target, { mode: 0o755 });
+      chmodSync(target, 0o755);
+      symlinkSync(target, join(parent, '1000'));
+      writeFileSync(join(parent, '1001'), '');
+      for (const name of ['1000', '1001']) {
+        expect(() => ensureRunAsOwnedDirs(meSpec, [join(parent, name)], { within: parent }, helper)).toThrow('is not a directory owned by');
+      }
+      // Another user's directory: the spec names a uid the scratch dir's owner does not have.
+      mkdirSync(join(parent, '1002'));
+      const other = { ...meSpec, user: { ...meSpec.user, uid: meSpec.user.uid + 1 } };
+      expect(() => ensureRunAsOwnedDirs(other, [join(parent, '1002')], { within: parent }, helper)).toThrow('is not a directory owned by');
+      expect(calls).toEqual([]);
+      expect(lstatSync(target).mode & 0o777).toBe(0o755);
+    });
+
     it('removes a tree by its name relative to `within`, started there', () => {
       const { helper, calls } = cwdHelper();
       const parent = join(scratch, 'run-as');

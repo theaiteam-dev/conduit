@@ -533,22 +533,37 @@ export function persistRunAsSession(
   return true;
 }
 
+/** Passes over `run-as/` before `removeRunAsSessionSlots` gives up on entries that keep appearing. */
+const REMOVE_PASSES = 4;
+
 /**
- * Remove every login's directory under `run-as/`, each as the login that owns
- * it. An entry the kernel's user owns is left for the caller's own removal.
+ * Remove every entry under `run-as/` that is not the kernel's, each as the
+ * login that owns it, whatever its name or type: `rm -rf` as that login
+ * removes a link, not what it points at. A process of a login that holds a
+ * descriptor to `run-as/` can add entries while it is open to a login's group,
+ * so the directory is read again after each pass, and entries still appearing
+ * after REMOVE_PASSES passes fail the removal. An entry the kernel's user owns
+ * is left for the caller's own removal.
  */
 function removeRunAsSessionSlots(dir: string): void {
   const parent = runAsSessionParent(dir);
+  const me = process.getuid?.() ?? -1;
   const fd = openRunAsParent(dir);
   try {
-    for (const name of readdirSync(parent)) {
-      const path = join(parent, name);
-      const st = lstatSync(path, { throwIfNoEntry: false });
-      if (st === undefined || st.uid === (process.getuid?.() ?? -1)) continue;
-      const resolved = resolveRunAsByUid(st.uid);
-      if (!resolved.ok) throw runAsFailure(`cannot remove '${path}' as its owner, uid ${st.uid}: ${resolved.reason}`);
-      giveParentToGroup(fd, parent, resolved.spec);
-      withParentOpen(fd, () => removeRunAsOwnedTree(resolved.spec, path, undefined, { within: parent }));
+    for (let pass = 0; ; pass += 1) {
+      const foreign = readdirSync(parent)
+        .map((name) => ({ path: join(parent, name), st: lstatSync(join(parent, name), { throwIfNoEntry: false }) }))
+        .filter((e): e is { path: string; st: NonNullable<typeof e.st> } => e.st !== undefined && e.st.uid !== me);
+      if (foreign.length === 0) return;
+      if (pass === REMOVE_PASSES) {
+        throw runAsFailure(`entries kept appearing in '${parent}' while it was removed: ${foreign.map((e) => e.path).join(', ')}`);
+      }
+      for (const { path, st } of foreign) {
+        const resolved = resolveRunAsByUid(st.uid);
+        if (!resolved.ok) throw runAsFailure(`cannot remove '${path}' as its owner, uid ${st.uid}: ${resolved.reason}`);
+        giveParentToGroup(fd, parent, resolved.spec);
+        withParentOpen(fd, () => removeRunAsOwnedTree(resolved.spec, path, undefined, { within: parent }));
+      }
     }
   } finally {
     closeSync(fd);

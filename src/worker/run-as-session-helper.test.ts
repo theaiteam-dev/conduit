@@ -301,6 +301,53 @@ describeLinux(`the run_as session helper's copies${unavailable !== undefined ? `
   });
 });
 
+// Root holds CAP_SYS_PTRACE, which opens a non-dumpable process's /proc entries anyway.
+const isRoot = process.getuid?.() === 0;
+const describeProc = unavailable === undefined && !isRoot ? describe : describe.skip;
+if (unavailable === undefined && isRoot) process.stderr.write('run-as-session-helper.test.ts: skipping the /proc tests: running as root\n');
+
+describeProc('the helper\'s /proc entries are closed to processes of its own login', () => {
+  const helperModule = join(import.meta.dir, 'run-as-session-helper.ts');
+  /** A process started in `cwd`, as the helper is, that closes its /proc entries the way the helper does when `close`. */
+  async function startLike(cwd: string, close: boolean): Promise<{ pid: number; kill: () => void }> {
+    const script =
+      `import { closeProcEntries } from ${JSON.stringify(helperModule)};\n` +
+      `${close ? 'const r = closeProcEntries(); if (r !== undefined) { console.log(r); process.exit(1); }\n' : ''}` +
+      `console.log('ready');\nsetTimeout(() => {}, 30_000);\n`;
+    const child = Bun.spawn([process.execPath, '-e', script], { cwd, stdout: 'pipe', stderr: 'inherit' });
+    const reader = child.stdout.getReader();
+    const { value } = await reader.read();
+    expect(new TextDecoder().decode(value)).toBe('ready\n');
+    return { pid: child.pid, kill: () => child.kill('SIGKILL') };
+  }
+
+  it('control: without it, a process of the same user follows /proc/<pid>/cwd into the directory', async () => {
+    const p = await startLike(join(root, 'run-as'), false);
+    try {
+      expect(readdirSync(`/proc/${p.pid}/cwd`)).toContain('1000');
+    } finally {
+      p.kill();
+    }
+  });
+
+  it('after closeProcEntries, /proc/<pid>/cwd and /proc/<pid>/fd cannot be opened by the same user', async () => {
+    const p = await startLike(join(root, 'run-as'), true);
+    try {
+      expect(() => readdirSync(`/proc/${p.pid}/cwd`)).toThrow(/EACCES|EPERM/);
+      expect(() => openSync(`/proc/${p.pid}/cwd`, constants.O_RDONLY | constants.O_DIRECTORY)).toThrow(/EACCES|EPERM/);
+      expect(() => readdirSync(`/proc/${p.pid}/fd`)).toThrow(/EACCES|EPERM/);
+    } finally {
+      p.kill();
+    }
+  });
+
+  it('the helper\'s command line closes them and then runs: a probe through the script itself succeeds', () => {
+    const r = spawnSync(process.execPath, [helperModule, 'probe', '1000'], { cwd: join(root, 'run-as'), encoding: 'utf8' });
+    expect(r.stderr).toBe('');
+    expect(r.status).toBe(0);
+  });
+});
+
 describe('the run_as session helper refuses bad arguments before touching anything', () => {
   const run = (args: string[]): { code: number; errors: string[] } => {
     const errors: string[] = [];

@@ -35,6 +35,13 @@
  * was listed is skipped too. Copies are mode 0600 (files) and 0700
  * (directories), as in the store the kernel keeps without run_as.
  *
+ * Before it opens anything the helper makes itself non-dumpable
+ * (`prctl(PR_SET_DUMPABLE, 0)`), so a process of the same login cannot open
+ * its `/proc/<pid>/cwd` or `/proc/<pid>/fd/` and so reach the per-key
+ * directory through it; it refuses to run when that fails. execve makes a
+ * process dumpable again, so this covers the helper from that call on, not
+ * the time Bun takes to start and load this file before it.
+ *
  * Linux only: it needs /proc/self/fd, which run_as always has.
  */
 
@@ -44,6 +51,7 @@ import {
   rmdirSync, unlinkSync, writeSync, type Stats,
 } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { makeProcessNonDumpable } from '../cli/non-dumpable';
 import { isValidSessionId, PROJECTS_DIR, SESSION_SUBDIR } from './harness-session-store';
 
 export const HELPER_EXIT_ABSENT = 3;
@@ -453,6 +461,21 @@ export function runSessionHelper(args: readonly string[], err: (line: string) =>
   }
 }
 
+/**
+ * Close the helper's `/proc` entries to other processes of its login, before
+ * it opens anything. Returns a sentence when it could not.
+ */
+export function closeProcEntries(): string | undefined {
+  const result = makeProcessNonDumpable();
+  return result.ok ? undefined : `could not make the helper non-dumpable: ${result.reason}`;
+}
+
 if (import.meta.main) {
-  process.exitCode = runSessionHelper(process.argv.slice(2));
+  const refused = closeProcEntries();
+  if (refused !== undefined) {
+    process.stderr.write(`run-as-session-helper: ${refused}\n`);
+    process.exitCode = 1;
+  } else {
+    process.exitCode = runSessionHelper(process.argv.slice(2));
+  }
 }

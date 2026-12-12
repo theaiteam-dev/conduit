@@ -500,7 +500,9 @@ function verifyOwned(spec: RunAsSpec, paths: readonly string[], kind: 'dir' | 'f
  * Created by a helper running as that user, so each path's parent must be
  * writable by them (the OS temp dir, or another dir made here). With
  * `exclusive`, a path that already exists is an error; without it, an existing
- * directory is accepted when the target user owns it, and set to 0700.
+ * directory is accepted when the target user owns it, and set to 0700. An
+ * existing entry the kernel can see that is a symlink, not a directory, or
+ * another user's is refused before the helper runs.
  * Verified with lstat afterwards: a symlink, a non-directory or another
  * owner is refused.
  *
@@ -522,6 +524,19 @@ export function ensureRunAsOwnedDirs(
   const { within } = options;
   const args = within !== undefined ? relativeInside(within, paths) : paths;
   const where = within !== undefined ? { cwd: within } : undefined;
+  // mkdir -p and chmod act by name and follow a link: an entry the kernel can see that is a link, not a
+  // directory, or another user's is refused before either runs, so neither touches what a link points at.
+  // A path inside a directory only the target user can search is not visible here; verifyOwned checks it after.
+  for (const path of paths) {
+    let st;
+    try {
+      st = lstatSync(path, { throwIfNoEntry: false });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EACCES') continue;
+      throw err;
+    }
+    if (st !== undefined && (!st.isDirectory() || st.uid !== spec.user.uid)) throw notOwned(spec, path, 'dir');
+  }
   const made = helper(spec, ['/bin/mkdir', ...(options.exclusive === true ? [] : ['-p']), '-m', '0700', '--', ...args], undefined, where);
   if (made.status !== 0) throw helperFailure(`create ${paths.join(', ')}`, spec, made);
   if (options.exclusive !== true) {
