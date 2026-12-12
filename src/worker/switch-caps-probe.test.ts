@@ -7,9 +7,11 @@
 import { describe, it, expect } from 'bun:test';
 import { checkSwitchCaps, childFailure } from './run-as-probe';
 import { SWITCH_CAPS_MISSING } from './run-as';
-import { buildSwitchCapsProbe, flowSwitchCapsStations } from '../cli/main';
+import { buildSwitchCapsProbe, flowSwitchCapsStations, SWITCH_CAPS_NO_CGROUP_NOTICE } from '../cli/main';
+import type { Containment } from './cgroup-containment';
 import type { FlowConfig } from '../types/kernel';
 
+const cgroup: Containment = { mechanism: 'cgroup', parent: '/sys/fs/cgroup/conduit' };
 const held = () => ({ permitted: 0xc0n, inheritable: 0xc0n });
 
 describe('checkSwitchCaps (issue #191)', () => {
@@ -74,8 +76,25 @@ describe('the doctor probe for switch_caps (issue #191)', () => {
   });
 
   it('passes with the check detail', async () => {
-    const probe = buildSwitchCapsProbe(['a'], () => ({ ok: true, detail: 'fine' }));
+    const probe = buildSwitchCapsProbe(['a'], () => ({ ok: true, detail: 'fine' }), async () => cgroup);
     expect(await probe.check()).toEqual({ ok: true, detail: "station 'a' keeps the switch capabilities: fine" });
+  });
+
+  it('stays ok but adds the notice without cgroup containment', async () => {
+    const noCgroup: Containment = { mechanism: 'process-group', reason: '/sys/fs/cgroup is read-only' };
+    const result = await buildSwitchCapsProbe(['a'], () => ({ ok: true, detail: 'fine' }), async () => noCgroup).check();
+    expect(result.ok).toBe(true);
+    expect(result.detail).toContain(SWITCH_CAPS_NO_CGROUP_NOTICE);
+    expect(result.detail).toContain('/sys/fs/cgroup is read-only');
+  });
+
+  it('adds no notice with cgroup containment, and none to a failure', async () => {
+    const noCgroup: Containment = { mechanism: 'process-group', reason: 'x' };
+    const ok = await buildSwitchCapsProbe(['a'], () => ({ ok: true, detail: 'fine' }), async () => cgroup).check();
+    expect(ok.detail).not.toContain('Notice');
+    const failed = await buildSwitchCapsProbe(['a'], () => ({ ok: false, reason: 'r' }), async () => noCgroup).check();
+    expect(failed.ok).toBe(false);
+    expect(failed.detail).not.toContain('Notice');
   });
 });
 

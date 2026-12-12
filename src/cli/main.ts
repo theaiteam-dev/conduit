@@ -556,25 +556,34 @@ export function flowSwitchCapsStations(flow: FlowConfig): string[] {
   return Object.entries(flow.stations).flatMap(([id, station]) => (station.switch_caps !== undefined ? [id] : []));
 }
 
+export const SWITCH_CAPS_NO_CGROUP_NOTICE =
+  'no cgroup containment is available here, so at a timeout the kernel can end only processes of its own user: ' +
+  'a descendant the station started as another user outlives the station unless the station ends it';
+
 /**
  * switch_caps probe (issue #191): for a flow whose deterministic stations
  * declare `worker.switch_caps: keep`, whether the kernel can start them with
  * CAP_SETUID and CAP_SETGID (./run-as-probe.ts `checkSwitchCaps`). FAILs with a
  * sentence naming the stations and what is missing: those stations would hold.
- * Added to doctor's list only when a station declares the key.
+ * Added to doctor's list only when a station declares the key. Stays ok without cgroup containment, with a
+ * notice that a descendant started as another user outlives the station's timeout.
  */
 export function buildSwitchCapsProbe(
   stations: readonly string[],
   check: () => { ok: true; detail: string } | { ok: false; reason: string } = () => checkSwitchCaps(),
+  resolveMechanism: () => Promise<Containment> = resolveContainment,
 ): PrereqProbe {
   const named = `${stations.length === 1 ? 'station' : 'stations'} ${stations.map((id) => `'${id}'`).join(', ')} ${stations.length === 1 ? 'keeps' : 'keep'}`;
   return {
     name: 'switch-caps',
-    check() {
+    async check() {
       const result = check();
-      return result.ok
-        ? { ok: true, detail: `${named} the switch capabilities: ${result.detail}` }
-        : { ok: false, detail: `${named} the switch capabilities (worker.switch_caps: keep), and ${result.reason}` };
+      if (result.ok) {
+        const mechanism = await resolveMechanism();
+        const notice = mechanism.mechanism === 'cgroup' ? '' : `. Notice: ${SWITCH_CAPS_NO_CGROUP_NOTICE} (${mechanism.reason})`;
+        return { ok: true, detail: `${named} the switch capabilities: ${result.detail}${notice}` };
+      }
+      return { ok: false, detail: `${named} the switch capabilities (worker.switch_caps: keep), and ${result.reason}` };
     },
   };
 }

@@ -868,6 +868,15 @@ permitted set across the switch; the station's code must not set it). A keyed st
 dropping them hands that program the power to become any user. Put the key on
 as few stations as possible, and keep their commands fixed in the flow.
 
+**Ending what the station starts.** A deterministic station gets a cgroup when the host has one,
+and at a timeout the kernel ends everything in it with `cgroup.kill`, whatever user a process runs
+as. Without cgroup containment only the process-group kill is left: a descendant that switched to
+another user cannot be signalled by the kernel's user, the failed signal is ignored, and that
+process outlives the station and its timeout. The key is still accepted there, because the
+deployments it is for include hosts with no delegated cgroup. The station's own code must end
+what it starts as another user, or the deployment must provide cgroup containment. `conduit
+doctor <flow>` keeps `switch-caps` ok in that case and adds a notice saying so.
+
 **When the kernel does not hold them.** Before the first attempt, and before an effectful
 station writes its outbox intent, the executor checks that the kernel holds both in its
 permitted and inheritable sets. Otherwise the card holds with a sentence naming the station and
