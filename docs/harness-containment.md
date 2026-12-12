@@ -677,7 +677,9 @@ variable `CONDUIT_HARNESS_USER`; the station's value wins, as for `model`. With 
 set, nothing below runs and a call is made exactly as before. Every shipped adapter
 supports it. An adapter that does not declare `canRunAs` is rejected at load
 (`HARNESS_ADAPTER_CANNOT_RUN_AS`) or at boot when the engine default would reach it.
-`run_as` is not part of the binding stamp.
+`run_as` and a keyed session (`worker.session.key`) on the same station are not supported
+yet: the loader rejects the pair (`HARNESS_SESSION_RUN_AS_UNSUPPORTED`) and the executor
+holds the card if one reaches it (issue #182). `run_as` is not part of the binding stamp.
 
 **The switch.** The child is started through util-linux `setpriv`, after it joins its
 cgroup and before Landlock: `setpriv --reuid --regid --init-groups --inh-caps=-all
@@ -899,7 +901,10 @@ any isolated call. A keyed call always gets a run-scoped config dir, whatever
 `CONDUIT_HARNESS_AGENT_SDK_ISOLATE_CONFIG` says, so it loads no operator plugin, user
 agent, user settings or user `CLAUDE.md`. Keyed sessions are not supported when the child
 runs as a different OS user (`run_as`): the kernel cannot read a config dir another user
-owns. That case is tracked in issue #182.
+owns. A station that sets `worker.session.key` and runs as another user, through
+`worker.run_as` or `CONDUIT_HARNESS_USER`, is rejected at load
+(`HARNESS_SESSION_RUN_AS_UNSUPPORTED`), and the executor holds the card if one reaches it.
+That case is tracked in issue #182.
 
 **What resuming carries.** A resumed session replays every earlier turn for the key.
 Text a previous call took in, such as an issue body, is part of every later call's

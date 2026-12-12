@@ -5,21 +5,24 @@
  * station on the `agent-sdk` adapter, with an input to read the key from, no
  * `overlap: true`, and a flow `flow:` name. Every other adapter is rejected
  * by name (HARNESS_SESSION_UNSUPPORTED), and every malformed shape as
- * INVALID_HARNESS_SESSION.
+ * INVALID_HARNESS_SESSION. A station whose child runs as another user
+ * (`worker.run_as`, or the adapter's `CONDUIT_HARNESS_USER` default) is
+ * rejected as HARNESS_SESSION_RUN_AS_UNSUPPORTED until issue #182.
  */
 import { describe, it, expect } from 'bun:test';
 import { join } from 'node:path';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { loadFlow, type LoadFlowResult } from './load';
+import { createHarnessRegistry, makeFakeHarnessAdapter, type HarnessRegistry } from '../worker/harness-adapter';
 
-function load(yaml: string): LoadFlowResult {
+function load(yaml: string, harnessRegistry?: HarnessRegistry): LoadFlowResult {
   const dir = mkdtempSync(join(tmpdir(), 'conduit-harness-session-'));
   try {
     mkdirSync(join(dir, 'prompts'));
     writeFileSync(join(dir, 'prompts', 'wake.md'), 'Continue the work. {{event.json}}');
     writeFileSync(join(dir, 'flow.yaml'), yaml);
-    return loadFlow(join(dir, 'flow.yaml'));
+    return loadFlow(join(dir, 'flow.yaml'), harnessRegistry !== undefined ? { harnessRegistry } : undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -37,11 +40,12 @@ function flow(parts: {
   inputs?: string;
   overlap?: boolean;
   name?: string | null;
+  runAs?: string;
 } = {}): string {
   const kind = parts.kind ?? 'harness';
   const harnessLines =
     kind === 'harness'
-      ? `harness: ${parts.harness ?? 'agent-sdk'}\n      tools: [Read, Write]`
+      ? `harness: ${parts.harness ?? 'agent-sdk'}\n      tools: [Read, Write]${parts.runAs !== undefined ? `\n      run_as: ${parts.runAs}` : ''}`
       : '';
   const name = parts.name === null ? '' : `flow: ${parts.name ?? 'orchestrator'}`;
   return `
@@ -128,5 +132,34 @@ describe('worker.session is rejected where it cannot be honoured (issue #180)', 
   it('rejects a flow with no flow: name', () => {
     const errors = errorsOf(load(flow({ name: null })));
     expect(errors.some((e) => e.code === 'INVALID_HARNESS_SESSION' && e.message.includes("'flow:' name"))).toBe(true);
+  });
+});
+
+describe('worker.session with run_as is refused until issue #182', () => {
+  const registry = (runAs?: string): HarnessRegistry =>
+    createHarnessRegistry([
+      makeFakeHarnessAdapter({ name: 'agent-sdk', canRunAs: true, ...(runAs !== undefined ? { runAs } : {}) }).adapter,
+    ]);
+  const refusal = (result: LoadFlowResult) =>
+    errorsOf(result).find((e) => e.code === 'HARNESS_SESSION_RUN_AS_UNSUPPORTED');
+
+  it("rejects a session on a station that sets worker.run_as, naming both settings", () => {
+    const error = refusal(load(flow({ runAs: 'conduit-agent' })));
+    expect(error?.message).toBe(
+      "Station 'wake' sets worker.session but its child runs as another user (worker.run_as 'conduit-agent'); " +
+        'worker.session.key and run_as together are not supported yet',
+    );
+  });
+
+  it("rejects a session when the adapter's CONDUIT_HARNESS_USER default applies", () => {
+    const error = refusal(load(flow(), registry('conduit-agent')));
+    expect(error?.message).toContain("(CONDUIT_HARNESS_USER 'conduit-agent')");
+    expect(error?.message).toContain('worker.session.key and run_as together are not supported yet');
+  });
+
+  it('loads a session when the adapter has no run_as default', () => {
+    const result = load(flow(), registry());
+    if (!result.ok) throw new Error(JSON.stringify(result.errors));
+    expect(result.flow.stations.wake!.session).toBeDefined();
   });
 });

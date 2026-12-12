@@ -4417,8 +4417,15 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     let runAs: RunAsSpec | undefined;
     const runAsOwnedPaths = (card.owned_paths ?? []).map((path) => resolve(projectRoot, path));
     if (effectiveRunAs !== undefined) {
+      // Issue #182: the kernel cannot copy a keyed session in or out of a config dir the login owns.
+      // The loader refuses this too; a flow loaded without the registry reaches here.
       const prepared =
-        harnessAdapter.canRunAs !== true
+        stationConfig.session !== undefined
+          ? {
+              ok: false as const,
+              reason: 'worker.session.key and run_as together are not supported yet',
+            }
+          : harnessAdapter.canRunAs !== true
           ? { ok: false as const, reason: `adapter '${harnessAdapter.name}' cannot run its child as another user` }
           : prepareRunAsCall({
               name: effectiveRunAs,

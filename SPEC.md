@@ -993,7 +993,9 @@ before the exec, and the call fails as a spawn failure does. Each overlapped spa
 may set `CONDUIT_HARNESS_USER` for every adapter; the station's value wins. The loader rejects a
 value that is not a login name (`INVALID_RUN_AS`), `run_as` on a station that is not a harness
 station (`RUN_AS_REQUIRES_HARNESS`), and an adapter without `canRunAs`
-(`HARNESS_ADAPTER_CANNOT_RUN_AS`). Before the first attempt the executor checks the login, the
+(`HARNESS_ADAPTER_CANNOT_RUN_AS`). `run_as` together with `worker.session.key` is not
+supported yet (issue #182): the loader rejects it (`HARNESS_SESSION_RUN_AS_UNSUPPORTED`) and the
+executor holds such a card before invoking. Before the first attempt the executor checks the login, the
 kernel's `CAP_SETUID` and `CAP_SETGID`, cgroup containment, and that every declared output lies
 inside the card's owned paths, then gives the owned paths to the login's primary group (an owned path may not be the project
 root or contain the kernel's state or journal database),
@@ -1047,8 +1049,9 @@ span of a journal written before overlap existed, adds its full duration.
 
 A `kind: harness` station on the `agent-sdk` adapter may declare `worker.session.key`, a
 non-empty list of JSON paths into the station's first declared input. The loader rejects it
-on any other adapter, naming the adapter, on a station with `overlap: true`, and in a flow
-with no `flow:` name. The key's resolved values, with the flow name and station id, name one
+on any other adapter, naming the adapter, on a station with `overlap: true`, in a flow
+with no `flow:` name, and, until issue #182, on a station whose child runs as another user
+through `worker.run_as` or `CONDUIT_HARNESS_USER` (`HARNESS_SESSION_RUN_AS_UNSUPPORTED`). The key's resolved values, with the flow name and station id, name one
 session. An invocation with a key continues that session's conversation: the kernel stores
 the session id in the state DB and the session's transcript next to it, and passes both to
 the next invocation with the same key. At most one invocation uses a key at a time; an

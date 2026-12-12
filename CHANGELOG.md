@@ -37,6 +37,9 @@ historical context, not public releases or public repository history.
   the resumed session. A resumed call is billed only what it added, not the
   session totals the CLI reports on resume.
   `conduit session drop <flow> <station> <key part>...` forgets a key's session.
+  A keyed station whose child runs as another user (`worker.run_as` or
+  `CONDUIT_HARNESS_USER`) is rejected at load; that combination is tracked in
+  [#182](https://github.com/theaiteam-dev/conduit/issues/182).
   See `docs/harness-containment.md`.
 - The harness `usage` event carries `contextTokens`, the last request's context
   size, on the `agent-sdk` adapter, and `journal inspect` prints it.

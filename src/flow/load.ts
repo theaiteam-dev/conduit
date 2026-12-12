@@ -2095,7 +2095,7 @@ function collectErrors(
   errors.push(...validateOverlap(stations, yaml.defaults?.enforce_owned_paths === true, harnessRegistry));
 
   // ── worker.session (issue #180) ───────────────────────────────────────────
-  errors.push(...validateHarnessSession(stations, yaml.flow));
+  errors.push(...validateHarnessSession(stations, yaml.flow, harnessRegistry ?? options?.explainHarnessRegistry));
 
   return errors;
 }
@@ -2119,9 +2119,17 @@ function isRootedJsonPath(raw: unknown): raw is string {
  *   - it does not set `overlap: true`, since a key is used by one invocation
  *     at a time;
  *   - the flow has a `flow:` name, which is part of what a session is stored
- *     against.
+ *     against;
+ *   - the child does not run as another user, through the station's
+ *     `worker.run_as` or, with a registry, the adapter's `CONDUIT_HARNESS_USER`
+ *     default: the kernel cannot copy a session in or out of a config dir that
+ *     login owns (issue #182).
  */
-function validateHarnessSession(stations: readonly RawStation[], flowName: unknown): FlowValidationError[] {
+function validateHarnessSession(
+  stations: readonly RawStation[],
+  flowName: unknown,
+  registry: HarnessRegistry | undefined,
+): FlowValidationError[] {
   const errors: FlowValidationError[] = [];
   for (const station of stations) {
     const raw = station.worker?.session;
@@ -2139,6 +2147,20 @@ function validateHarnessSession(stations: readonly RawStation[], flowName: unkno
       reject(
         'HARNESS_SESSION_UNSUPPORTED',
         `adapter '${String(adapter)}' cannot resume a session; only ${SESSION_CAPABLE_HARNESS_ADAPTERS.join(', ')} can`,
+      );
+      continue;
+    }
+    const resolvedAdapter = registry?.resolve(adapter);
+    const runAs =
+      station.worker?.run_as !== undefined
+        ? `worker.run_as '${String(station.worker.run_as)}'`
+        : resolvedAdapter?.ok === true && resolvedAdapter.adapter.runAs !== undefined
+          ? `CONDUIT_HARNESS_USER '${resolvedAdapter.adapter.runAs}'`
+          : undefined;
+    if (runAs !== undefined) {
+      reject(
+        'HARNESS_SESSION_RUN_AS_UNSUPPORTED',
+        `its child runs as another user (${runAs}); worker.session.key and run_as together are not supported yet`,
       );
       continue;
     }
