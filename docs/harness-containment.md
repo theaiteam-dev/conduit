@@ -1041,8 +1041,11 @@ open (01730) to its group, which is while its own login's directory is made and 
 `session drop` removes that login's directory from `run-as/`; at any other time the group
 cannot write. Every member of the login's primary group has the same access to the open directory. The
 kernel's user is itself a member of that group, so the group always has a second member; a
-member alone reaches nothing, because no path leads to `run-as/` for anyone but the kernel's
-user and only the login's own helper holds a descriptor to it. Keep the group free of other
+member alone reaches nothing: no path leads to `run-as/` for anyone but the kernel's user,
+and a process of the login can get a descriptor to it only through the helper's `/proc`
+window described above. A group member that is not the login cannot, because dereferencing
+another process's `/proc/<pid>/cwd` is a ptrace access check (`PTRACE_MODE_READ_FSCREDS`,
+proc_pid_cwd(5)) that a different uid fails without `CAP_SYS_PTRACE`. Keep the group free of other
 accounts all the same (see the `run_as` section above).
 It cannot rename or remove another user's entry (the sticky bit). An entry it adds under a
 uid name is refused when that login's next call prepares its directory, so the call holds
