@@ -677,9 +677,9 @@ variable `CONDUIT_HARNESS_USER`; the station's value wins, as for `model`. With 
 set, nothing below runs and a call is made exactly as before. Every shipped adapter
 supports it. An adapter that does not declare `canRunAs` is rejected at load
 (`HARNESS_ADAPTER_CANNOT_RUN_AS`) or at boot when the engine default would reach it.
-`run_as` and a keyed session (`worker.session.key`) on the same station are not supported
-yet: the loader rejects the pair (`HARNESS_SESSION_RUN_AS_UNSUPPORTED`) and the executor
-holds the card if one reaches it (issue #182). `run_as` is not part of the binding stamp.
+A station may set `run_as` and a keyed session (`worker.session.key`) together; the
+session's files then belong to the login ([Keyed sessions under `run_as`](#keyed-sessions-under-run_as),
+issue #182). `run_as` is not part of the binding stamp.
 
 **The switch.** The child is started through util-linux `setpriv`, after it joins its
 cgroup and before Landlock: `setpriv --reuid --regid --init-groups --inh-caps=-all
@@ -780,8 +780,12 @@ absolute home; `setpriv` is installed; the kernel holds `CAP_SETUID` and `CAP_SE
 its permitted and inheritable sets; cgroup containment is available (`run_as` is refused on
 the process-group fallback, because the kernel cannot kill another user's processes
 without it); the kernel's user is a member of the login's primary group; and a process
-started as the login, in a new session with SIGTERM ignored, is ended by `cgroup.kill`. A
-station whose `run_as` fails any of these holds the card with the same sentence. Extending
+started as the login, in a new session with SIGTERM ignored, is ended by `cgroup.kill`.
+When the state DB is a file, it also makes the login's directory for a scratch session key
+under `harness-sessions/`, has the session helper write and read a file in it as the login,
+and removes it, so a keyed station that could not keep its session is named before a run
+(issue #182). A station whose `run_as` fails any of these holds the card with the same
+sentence. Extending
 the cgroup setup above, with a login named `conduit-agent`:
 
 ```sh
@@ -899,12 +903,8 @@ into the call's run-scoped `CLAUDE_CONFIG_DIR`, so the child reads its own sessi
 and copies the transcript back when the call ends; the run-scoped dir is deleted as for
 any isolated call. A keyed call always gets a run-scoped config dir, whatever
 `CONDUIT_HARNESS_AGENT_SDK_ISOLATE_CONFIG` says, so it loads no operator plugin, user
-agent, user settings or user `CLAUDE.md`. Keyed sessions are not supported when the child
-runs as a different OS user (`run_as`): the kernel cannot read a config dir another user
-owns. A station that sets `worker.session.key` and runs as another user, through
-`worker.run_as` or `CONDUIT_HARNESS_USER`, is rejected at load
-(`HARNESS_SESSION_RUN_AS_UNSUPPORTED`), and the executor holds the card if one reaches it.
-That case is tracked in issue #182.
+agent, user settings or user `CLAUDE.md`. Under `run_as` the files are the login's
+instead; see [Keyed sessions under `run_as`](#keyed-sessions-under-run_as).
 
 **What resuming carries.** A resumed session replays every earlier turn for the key.
 Text a previous call took in, such as an issue body, is part of every later call's
@@ -935,7 +935,8 @@ followed. A transcript that is not a regular file counts as no transcript. Modes
 only on the copies the kernel creates. One race remains: a directory can be swapped for a
 link between its `lstat` and the read of its entries, because Node has no `openat` walk;
 it needs a process of the child's still running after the call, which containment kills
-except for a `setsid` descendant under the process-group fallback.
+except for a `setsid` descendant under the process-group fallback. The copies under
+`run_as` do not have this race (below).
 
 **How a resumed call is billed.** On `--resume` the CLI reports `modelUsage` and
 `total_cost_usd` as the whole session's running totals, earlier invocations included. The
@@ -957,6 +958,81 @@ tokens. The returned usage, the budget folds and the journaled usage event all g
 billed figure. The baseline never enters the child's config dir.
 `conduit session drop <flow> <station> <key part>...` removes a key's id and files, and
 is refused while an invocation holds the key.
+
+### Keyed sessions under `run_as`
+
+Under `run_as` the call's run-scoped config dir belongs to the login, mode 0700, so the
+kernel can neither copy a transcript out of it nor stage one into it (issue #182). The
+key's files then live in a directory the login owns, and a helper the kernel starts as the
+login moves them. The key's directory gains two entries:
+
+| Path | Owner | Mode | Holds |
+|------|-------|------|-------|
+| `harness-sessions/` and `harness-sessions/<hash>/` | kernel | 0700 | as above |
+| `<hash>/run-as/` | kernel, group = the login's primary group | 0710; 01730 while a login's directory is made or removed | one directory per login |
+| `<hash>/run-as/<uid>/` | the login | 0700 | `session/projects/<cwd slug>/<id>.jsonl` and `<id>/`, files 0600, directories 0700 |
+| `<hash>/run-as-baseline.json` | kernel | 0600 | the billing baseline |
+
+The login's directory is made by the same function that makes every other directory a
+`run_as` child writes, as the login, before the call and while the key's lease is held. A
+directory that cannot be made (the kernel's user is not in the login's group, or the
+helper cannot run) holds the card with a sentence naming the login, and `conduit doctor`
+checks it beforehand.
+
+**How the files move.** The helper is `src/worker/run-as-session-helper.ts`, run by the
+kernel's `bun` through the same switch as the child, with its working directory set to
+`<hash>/run-as/`. The directory change is made before the switch, so the helper starts
+inside a directory the login can search but could not reach by name: every directory above
+it is the kernel's, mode 0700. Before the call it copies the stored session into the
+config dir; after the call, on every path, it copies the session the CLI reported into a
+new `session.new-*` and renames it into place. The kernel reads nothing from inside the
+login's directory, and nothing from the helper but its exit status: staged, kept, no
+session, or failed.
+
+**Links.** A child of the same login can write the config dir while the helper copies out
+of it (it sits in the OS temp dir), and can reach the login's directory through the
+helper's `/proc` entries while the helper runs. The helper therefore opens every entry with
+`O_NOFOLLOW` through its parent's descriptor (`/proc/self/fd/<parent>/<name>`), checks it
+on the descriptor it got, lists and enters directories only through descriptors, and
+creates every copy through the destination's descriptor with `O_EXCL`, as the owned-path
+grant does. A symlink, FIFO, socket or device is skipped, never followed, and so is a
+directory swapped for a link between the helper's look and its open. The kernel never
+opens a path inside the login's directory.
+
+**Who can read a kept session.** The login, and therefore every child run as that login.
+That includes children of other stations, other flows and other keys that run as the same
+login: two stations that share a login and hold different keys can each read the other's
+kept session, by reaching it through a session helper's `/proc` entries while the helper
+runs, or by reading the call's config dir in the OS temp dir while the call runs. Give a
+station whose sessions must stay apart its own login. The kernel's user can see that the
+login's directory exists and remove it as the login, and cannot read inside it. A third
+user can read none of it: `harness-sessions/` and `<hash>/` are the kernel's, mode 0700.
+Between calls the login can search `run-as/` but cannot list it, add to it, or rename or
+remove its own directory there.
+
+**Billing under `run_as`.** The baseline stays the kernel's, in `run-as-baseline.json`
+beside the login's directory, so a child cannot change what its next resumed call is
+billed. It is written before the helper's copy and moved into place only after the copy
+is in place; a copy that fails leaves the old session and its baseline together. Every
+other billing rule above is unchanged.
+
+**Failures.** A stage that fails partway is removed by the helper (and again by the
+kernel, as the login, if the helper died first), and the call starts a fresh session with
+`lifecycle session-lost`. A keep that fails leaves the stored session and its baseline as
+they were and journals `lifecycle session-not-kept`. Neither changes the call's outcome.
+
+**Turning `run_as` on or off, or changing the login.** A session is kept where the mode it
+ran in keeps it: by the kernel in `<hash>/session/` without `run_as`, and in
+`<hash>/run-as/<uid>/` with it. The other mode does not look there, so the first call
+after `run_as` is turned on or off for a station, or after its login changes, starts a
+fresh session with `lifecycle session-lost`, and the new session's id replaces the stored
+one. Nothing is migrated, and nothing throws. The files of the earlier mode or login stay
+until the key is dropped.
+
+**Dropping.** `conduit session drop` removes each login's directory under `run-as/` as
+that login, then the rest of the key's directory. That needs `CAP_SETUID` and `CAP_SETGID`,
+as the kernel has; a `session drop` run without them fails, says nothing was dropped, and
+leaves the stored id and the files as they were.
 
 ## Network posture: full egress in v1
 
