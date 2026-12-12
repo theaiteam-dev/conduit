@@ -965,7 +965,10 @@ baseline, or a model of the baseline is missing, the baseline does not describe 
 session. The call is billed its own requests, as when the baseline is missing, and
 journals `lifecycle session-totals-backwards`; its result's totals become the next
 baseline. This holds with and without `run_as`. It does not catch a rewrite that leaves
-every total at or above the baseline, so totals the child raised are billed as reported.
+every total at or above the baseline: a child with a write tool or a shell can raise the
+restored totals to just under what an honest call would report, and the call is then billed
+near zero, up to its own spend less than it should be. A station whose child has no write
+tool and no shell is not exposed. Tracked in issue #190.
 `conduit session drop <flow> <station> <key part>...` removes a key's id and files, and
 is refused while an invocation holds the key.
 
@@ -1035,8 +1038,11 @@ above). Through that descriptor it can search the directory, and it cannot list 
 rename or remove its own directory there. It can also add entries while the directory is
 open (01730) to its group, which is while its own login's directory is made and while
 `session drop` removes that login's directory from `run-as/`; at any other time the group
-cannot write. Every member of the login's primary group has the same access, which is why
-the login needs a primary group no other account is in (see the `run_as` section above).
+cannot write. Every member of the login's primary group has the same access to the open directory. The
+kernel's user is itself a member of that group, so the group always has a second member; a
+member alone reaches nothing, because no path leads to `run-as/` for anyone but the kernel's
+user and only the login's own helper holds a descriptor to it. Keep the group free of other
+accounts all the same (see the `run_as` section above).
 It cannot rename or remove another user's entry (the sticky bit). An entry it adds under a
 uid name is refused when that login's next call prepares its directory, so the call holds
 with a sentence: a login can stop another login that shares a key from keeping a session
@@ -1048,15 +1054,21 @@ drop` removes every entry that is not the kernel's as its owner.
 
 **Billing under `run_as`.** The baseline stays the kernel's, in `run-as-baseline.json`
 beside the login's directory, so a child cannot rewrite it. It is written before the
-helper's copy and moved into place only after the copy is in place; a copy that fails
-leaves the old session and its baseline together. The transcript is still the login's, and
-the CLI restores the totals it reports from it, so a child can lower them; that case bills
-the call's own requests, as described above. Every other billing rule above is unchanged.
+helper's copy and moved into place only after the copy is in place. A helper that ends with
+anything but success or "no session" (a non-zero exit, a signal, a spawn error) leaves the
+kernel unable to tell whether the new session was installed, so the kernel removes the
+baseline too: the next resumed call journals `lifecycle session-baseline-missing` and is
+billed its own requests, which is right whether or not the swap happened. The child cannot
+write the baseline. The transcript is still the login's, and the CLI restores the totals it
+reports from it, so a child can lower them (caught, and billed from the call's own
+requests, as described above) or raise them to just under what an honest call would report
+(not caught; issue #190). Every other billing rule above is unchanged.
 
 **Failures.** A stage that fails partway is removed by the helper (and again by the
 kernel, as the login, if the helper died first), and the call starts a fresh session with
-`lifecycle session-lost`. A keep that fails leaves the stored session and its baseline as
-they were and journals `lifecycle session-not-kept`. Neither changes the call's outcome.
+`lifecycle session-lost`. A keep that fails journals `lifecycle session-not-kept` and removes
+the baseline, because the stored session may or may not be the new one; the call that
+follows resumes with `session-baseline-missing`. Neither changes the call's outcome.
 Neither copy has a size limit, in either direction, and the login's directory is on the
 state DB's filesystem; a bound is tracked with issue #188.
 

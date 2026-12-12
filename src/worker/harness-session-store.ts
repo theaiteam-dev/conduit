@@ -516,9 +516,10 @@ export function readRunAsBaselineText(dir: string): string | undefined {
  * config dir into the login's directory, and the kernel writes `baselineText`
  * (or removes the old baseline when there is none) beside it in its own
  * directory. The new baseline is written before the copy and moved into place
- * only after the copy is in place, so a failed copy leaves the old session and
- * its baseline as they were. Returns false, store unchanged, when the config
- * dir holds no transcript for the id; throws when the copy failed.
+ * only after the copy is in place. Returns false, store unchanged, when the config
+ * dir holds no transcript for the id. Throws when the helper failed, after removing
+ * the baseline: whether the new session was installed is unknown, so the next
+ * resumed call is billed its own requests.
  */
 export function persistRunAsSession(
   configDir: string, dir: string, spec: RunAsSpec, sessionId: string, baselineText?: string,
@@ -526,18 +527,40 @@ export function persistRunAsSession(
   if (!isValidSessionId(sessionId)) return false;
   const baseline = join(dir, RUN_AS_BASELINE_FILE);
   const pending = baselineText !== undefined ? `${baseline}.new-${randomBytes(6).toString('hex')}` : undefined;
-  let result: { status: number | null; stderr: string };
   try {
     if (pending !== undefined) writeFileSync(pending, baselineText!, { mode: 0o600, flag: 'wx' });
-    result = runHelper(dir, spec, ['persist', String(spec.user.uid), sessionId, configDir]);
   } catch (err) {
     if (pending !== undefined) rmSync(pending, { force: true });
     throw err;
   }
-  if (result.status !== 0) {
+  /**
+   * After any end of the helper but success or "no session" the kernel cannot know whether the swap
+   * happened, so no baseline may stay: the old one would describe the wrong transcript if it did. The next
+   * resumed call journals `session-baseline-missing` and is billed its own requests, right either way.
+   */
+  const dropUnknownBaseline = (cause: Error): Error => {
     if (pending !== undefined) rmSync(pending, { force: true });
-    if (result.status === HELPER_EXIT_ABSENT) return false;
-    throw helperError('keep the session', spec, result);
+    try {
+      rmSync(baseline, { force: true });
+    } catch (removeErr) {
+      return runAsFailure(
+        `the session may have been kept and its old baseline could not be removed (${(removeErr as Error).message}) after: ${cause.message}`,
+      );
+    }
+    return cause;
+  };
+  let result: { status: number | null; stderr: string };
+  try {
+    result = runHelper(dir, spec, ['persist', String(spec.user.uid), sessionId, configDir]);
+  } catch (err) {
+    throw dropUnknownBaseline(err as Error);
+  }
+  if (result.status !== 0) {
+    if (result.status === HELPER_EXIT_ABSENT) {
+      if (pending !== undefined) rmSync(pending, { force: true });
+      return false;
+    }
+    throw dropUnknownBaseline(helperError('keep the session', spec, result));
   }
   try {
     if (pending !== undefined) renameSync(pending, baseline);

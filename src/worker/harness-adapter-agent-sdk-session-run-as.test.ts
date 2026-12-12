@@ -251,14 +251,14 @@ describeLinux(`issue #182: keyed agent-sdk sessions under run_as${unavailable !=
     }
   });
 
-  it('journals session-not-kept and keeps the stored session and its baseline when the keep fails', async () => {
+  it('journals session-not-kept and removes the baseline when the keep fails, so the next resumed call is billed its own requests', async () => {
     ensureRunAsSessionSlot(storeDir, spec);
     const cli = fakeCli();
     const adapter = adapterFor(cli.query);
     const first = binding();
     await adapter.invoke(call('remember zebra', first.session, []));
     const id = first.reported[0]!;
-    const baselineBefore = readFileSync(join(storeDir, 'run-as-baseline.json'), 'utf8');
+    expect(existsSync(join(storeDir, 'run-as-baseline.json'))).toBe(true);
 
     setRunAsHelperForTesting(helperAsMe(helperCalls, (argv) => argv[2] === 'persist'));
     const second = binding(id);
@@ -266,12 +266,21 @@ describeLinux(`issue #182: keyed agent-sdk sessions under run_as${unavailable !=
     await adapter.invoke(call('repeat the word', second.session, events));
     expect(phases(events)).toContain('session-not-kept');
     expect(second.reported).toEqual([]);
-    expect(readFileSync(join(storeDir, 'run-as-baseline.json'), 'utf8')).toBe(baselineBefore);
+    // Whether the helper installed the new session is unknown, so no baseline is left to describe it.
+    expect(existsSync(join(storeDir, 'run-as-baseline.json'))).toBe(false);
     expect(readdirSync(storeDir).filter((n) => n.startsWith('run-as-baseline.json.new-'))).toEqual([]);
     // The stored transcript is the first call's, unchanged.
     const slot = runAsSessionSlot(storeDir, spec.user.uid);
     const slug = readdirSync(join(slot, 'session', 'projects'))[0]!;
     expect(readFileSync(join(slot, 'session', 'projects', slug, `${id}.jsonl`), 'utf8')).not.toContain('repeat');
+
+    // The next resumed call journals the missing baseline and is billed its own requests.
+    setRunAsHelperForTesting(helperAsMe(helperCalls));
+    const third = binding(id);
+    const thirdEvents: HarnessEvent[] = [];
+    const r3 = await adapter.invoke(call('repeat the word', third.session, thirdEvents));
+    expect(phases(thirdEvents)).toContain('session-baseline-missing');
+    expect((r3.usage as KnownUsage).tokens).toBe(100);
   });
 
   describe('sessions kept in one mode and resumed in the other', () => {
@@ -350,6 +359,27 @@ describeLinux('the run_as store functions (issue #182)', () => {
       expect(persistRunAsSession(config, storeDir, spec, bad, '{}')).toBe(false);
     }
     expect(helperCalls).toEqual([]);
+  });
+
+  it('removes the baseline and the pending file, and throws, when the helper dies or cannot be started', () => {
+    for (const helper of [
+      (): ReturnType<RunAsHelper> => ({ status: null, stdout: '', stderr: 'killed' }),
+      (): ReturnType<RunAsHelper> => { throw new Error('spawn failed'); },
+    ]) {
+      writeFileSync(baselinePath(), 'old baseline', { mode: 0o600 });
+      setRunAsHelperForTesting(helper);
+      expect(() => persistRunAsSession(config, storeDir, spec, SID, 'new baseline')).toThrow();
+      expect(existsSync(baselinePath())).toBe(false);
+      expect(pendingFiles()).toEqual([]);
+    }
+  });
+
+  it('keeps the baseline when the helper reports no session', () => {
+    writeFileSync(baselinePath(), 'old baseline', { mode: 0o600 });
+    setRunAsHelperForTesting(() => ({ status: 3, stdout: '', stderr: '' }));
+    expect(persistRunAsSession(config, storeDir, spec, SID, 'new baseline')).toBe(false);
+    expect(readFileSync(baselinePath(), 'utf8')).toBe('old baseline');
+    expect(pendingFiles()).toEqual([]);
   });
 
   it('removes the old baseline, and throws, when the new one cannot be moved into place after the copy', () => {
