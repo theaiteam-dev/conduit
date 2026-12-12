@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { RUN_AS_TEST_USER_ENV, runAsRequired } from '../worker/containment-fixture-files';
-import { holdsSwitchCapabilities, lowerSwitchCapabilities, readCapabilitySets, SWITCH_CAPS_MISSING } from '../worker/run-as';
+import { holdsSwitchCapabilities, lowerSwitchCapabilities, passSwitchCapabilities, readCapabilitySets, SWITCH_CAPS_MISSING } from '../worker/run-as';
 import { runDeterministic } from '../worker/deterministic';
 import { containedSpawn } from '../worker/harness-contained-spawn';
 import { resolveContainment } from '../worker/cgroup-containment';
@@ -138,7 +138,9 @@ function cli(args: string[], prefix: string[] = []): { status: number | null; ou
     CONDUIT_PROJECT_ROOT: dir,
   };
   const argv = [...prefix, process.execPath, MAIN, ...args];
-  const result = spawnSync(argv[0]!, argv.slice(1), { cwd: dir, env, timeout: 60_000 });
+  // A test file that ran earlier in this process may have lowered its ambient set (the bun runner picks the
+  // file order), so the kernel under test gets the two capabilities the way a deployed one is started with them.
+  const result = passSwitchCapabilities(() => spawnSync(argv[0]!, argv.slice(1), { cwd: dir, env, timeout: 60_000 }));
   lastOut = `${result.stdout?.toString() ?? ''}${result.stderr?.toString() ?? ''}`;
   return { status: result.status, out: lastOut };
 }
