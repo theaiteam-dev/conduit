@@ -204,7 +204,9 @@ describe('createContainmentResolver', () => {
 describe('prepareContainedCommand', () => {
   it('returns the argv unchanged under process-group containment', () => {
     const prepared = prepareContainedCommand({ mechanism: 'process-group', reason: 'x' }, ['sleep', '1'], {});
-    expect(prepared).toEqual({ argv: ['sleep', '1'], cgroup: undefined });
+    expect(prepared.argv).toEqual(['sleep', '1']);
+    expect(prepared.cgroup).toBeUndefined();
+    expect(prepared.spawn(() => 'spawned')).toBe('spawned');
   });
 
   it('throws ENOENT for a missing command before creating a cgroup', () => {

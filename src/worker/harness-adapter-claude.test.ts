@@ -1071,5 +1071,11 @@ describe('claude-headless adapter: usage carried through a billed throw (issue #
 // the binary, and a grandchild that must die when the invocation times out.
 // ---------------------------------------------------------------------------
 
-describeHarnessContainmentConformance('claude-headless', (opts) =>
-  createClaudeHarnessAdapter({ ...opts, envAllowlist: [] }));
+// The auth variable lets the run_as case (issue #181), which always builds a run-scoped config dir,
+// authenticate the child; the stand-in binary ignores it. Every other case keeps the empty allowlist.
+describeHarnessContainmentConformance('claude-headless', ({ forRunAs, ...opts }) =>
+  createClaudeHarnessAdapter(
+    forRunAs === true
+      ? { ...opts, envAllowlist: ['ANTHROPIC_API_KEY'], sourceEnv: { PATH: process.env.PATH, ANTHROPIC_API_KEY: 'sk-conformance' } }
+      : { ...opts, envAllowlist: [] },
+  ));

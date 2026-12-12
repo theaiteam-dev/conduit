@@ -88,6 +88,7 @@ import {
   type GateDenyCode,
 } from './harness-gate';
 import { buildHarnessChildEnv } from './harness-runner';
+import { applyRunAsEnv } from './run-as';
 import { resolveClaudePluginAgent } from './claude-plugin-agents';
 import { createRunScopedClaudeConfigDir, removeRunScopedClaudeConfigDir } from './claude-config-isolation';
 import { persistSession, readStoredBaselineText, stageStoredSession, storedSessionPresent } from './harness-session-store';
@@ -142,6 +143,8 @@ export interface AgentSdkHarnessAdapterConfig {
   holdStopWaitMs?: number;
   /** Injected containment mechanism, for tests. Defaults to the process-wide detection. */
   containment?: Containment;
+  /** Engine-default run_as login (issue #181, CONDUIT_HARNESS_USER). A station's own run_as wins. */
+  runAs?: string;
 }
 
 /** Longest wait for the killed CLI's `exit` event before the adapter gives up on it. */
@@ -204,6 +207,8 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
     canRestrictTools: true,
     canGatePerCall: true,
     canConfineWrites: true,
+    canRunAs: true,
+    ...(config.runAs !== undefined ? { runAs: config.runAs } : {}),
     model: config.model,
     agent: config.agent,
 
@@ -229,7 +234,9 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
       const agent = call.agent ?? config.agent;
 
       // Built before the dir exists: nothing between the dir's creation and the try below can throw.
-      const baseEnv = buildHarnessChildEnv(config.envAllowlist, sourceEnv);
+      // Issue #181: under run_as the child gets that user's HOME, and every dir it writes is created as them.
+      const runAs = call.runAs;
+      const baseEnv = applyRunAsEnv(buildHarnessChildEnv(config.envAllowlist, sourceEnv), runAs);
       // Issue #180: a keyed session always runs in a run-scoped config dir, where its files are staged.
       const session = call.session;
       // The session the CLI reported, and whether a fresh retry took the call over. Read by the finally.
@@ -248,15 +255,16 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
       // point at (the CLI writes version locks and logs under them).
       const confined = call.confinement;
       // Throws before anything is spawned when the child could not authenticate.
+      // A run_as child cannot read the operator's config dir either, so it gets one too.
       const configDir =
-        config.isolateConfig === true || confined !== undefined || session !== undefined
-          ? createRunScopedClaudeConfigDir(sourceEnv, config.envAllowlist)
+        config.isolateConfig === true || confined !== undefined || runAs !== undefined || session !== undefined
+          ? createRunScopedClaudeConfigDir(sourceEnv, config.envAllowlist, runAs)
           : undefined;
       let callTmp: CallTempDir | undefined;
       try {
-        if (confined !== undefined) callTmp = createCallTempDir();
+        if (confined !== undefined) callTmp = createCallTempDir(runAs);
       } catch (err) {
-        if (configDir !== undefined) removeRunScopedClaudeConfigDir(configDir);
+        if (configDir !== undefined) removeRunScopedClaudeConfigDir(configDir, runAs);
         throw err;
       }
       const env: Record<string, string> = {
@@ -330,16 +338,19 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
             [opts.command, ...opts.args],
             { ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}), env: childEnv },
             spawnConfinement,
+            runAs,
           );
           let child: ChildProcess;
           try {
-            child = nodeSpawn(contained.argv[0]!, contained.argv.slice(1), {
-              ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
-              env: childEnv,
-              // setsid(): the CLI leads its own session and group, so its pid addresses the whole group.
-              detached: true,
-              stdio: ['pipe', 'pipe', 'pipe'],
-            });
+            child = contained.spawn(() =>
+              nodeSpawn(contained.argv[0]!, contained.argv.slice(1), {
+                ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
+                env: childEnv,
+                // setsid(): the CLI leads its own session and group, so its pid addresses the whole group.
+                detached: true,
+                stdio: ['pipe', 'pipe', 'pipe'],
+              }),
+            );
           } catch (err) {
             if (contained.cgroup !== undefined) void removeCgroup(contained.cgroup);
             throw err;
@@ -814,7 +825,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
             }
           }
         }
-        if (configDir !== undefined) removeRunScopedClaudeConfigDir(configDir);
+        if (configDir !== undefined) removeRunScopedClaudeConfigDir(configDir, runAs);
         if (callTmp !== undefined) removeCallTempDir(callTmp);
       }
     },

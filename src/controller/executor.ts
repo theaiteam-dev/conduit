@@ -55,6 +55,8 @@ import {
   resolveWriteConfinement,
   type WriteConfinement,
 } from '../worker/landlock-confinement';
+import { resolveContainment } from '../worker/cgroup-containment';
+import { prepareRunAsCall, readRunAsOutput, type RunAsSpec } from '../worker/run-as';
 import { attemptClaim, beginWork, renewLease, reconcile } from '../dispatch/claim';
 import { checkCommandAllowed, runDeterministic, deterministicCardEnv } from '../worker/deterministic';
 import { runTransformStation, coerciveParse, computeFindingsHash } from '../worker/transform';
@@ -4404,6 +4406,41 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       prompt += describeOutputDestinations(declaredOutputs);
     }
 
+    // Issue #181: run the child as another user. The station's run_as wins over
+    // the adapter's engine default, as for the model. Absent both, nothing below
+    // runs and the call is made exactly as before. Every check (the login, the
+    // switch capabilities, the cgroup kill, outputs inside the owned paths) and
+    // the grant of the owned paths to that user's group happen here, before
+    // the first attempt, and a failure holds the card: retrying cannot fix a
+    // deployment.
+    const effectiveRunAs = stationConfig.run_as ?? harnessAdapter.runAs;
+    let runAs: RunAsSpec | undefined;
+    const runAsOwnedPaths = (card.owned_paths ?? []).map((path) => resolve(projectRoot, path));
+    if (effectiveRunAs !== undefined) {
+      const prepared =
+        harnessAdapter.canRunAs !== true
+          ? { ok: false as const, reason: `adapter '${harnessAdapter.name}' cannot run its child as another user` }
+          : prepareRunAsCall({
+              name: effectiveRunAs,
+              projectRoot,
+              ownedPaths: runAsOwnedPaths,
+              declaredOutputs: declaredOutputs.map((output) => output.path),
+              containment: await resolveContainment(),
+            });
+      if (!prepared.ok) {
+        if (pendingIntentKey !== null) {
+          discardIntent(stateDb, pendingIntentKey);
+        }
+        escalateToHold(
+          stateDb, db, cardId, stationId, card,
+          `harness station '${stationId}' cannot run its child as '${effectiveRunAs}': ${prepared.reason}`,
+          err, runId, true,
+        );
+        return false;
+      }
+      runAs = prepared.spec;
+    }
+
     const timeoutMs =
       stationConfig.timeout_seconds !== undefined
         ? stationConfig.timeout_seconds * 1000
@@ -4550,6 +4587,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           ...(effectiveAgent !== undefined ? { agent: effectiveAgent } : {}),
           // Issue #180: read per invoke, so a retry resumes what the previous attempt stored.
           ...(keyedSession !== undefined ? { session: keyedSession.binding() } : {}),
+          ...(runAs !== undefined ? { runAs } : {}),
           // Issue #122, ADR-0013: an overlapped call runs write-confined to the
           // card's owned paths (plus the adapter's temp and config dirs).
           ...(overlap !== undefined
@@ -4849,8 +4887,26 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // "validated present" == the declared output file exists on disk at its
       // resolved path — the harness wrote it itself during invoke. A directory
       // at the path is not an output: it could not be hashed below.
+      // Under run_as the child can leave a symlink where an output belongs (it can
+      // write the owned path), so the output is read without following links
+      // (readRunAsOutput) and a link is as good as missing.
+      // Read once per attempt: the presence check, the parse and the hash share the buffer.
+      const runAsOutputs = new Map<string, Buffer>();
+      const readOutput = (p: string): Buffer => {
+        if (runAs === undefined) return readFileSync(p);
+        let buffer = runAsOutputs.get(p);
+        if (buffer === undefined) {
+          buffer = readRunAsOutput(runAsOwnedPaths, p);
+          runAsOutputs.set(p, buffer);
+        }
+        return buffer;
+      };
       const isFile = (p: string): boolean => {
         try {
+          if (runAs !== undefined) {
+            readOutput(p);
+            return true;
+          }
           return statSync(p).isFile();
         } catch {
           return false;
@@ -4874,7 +4930,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       let payload: unknown = null;
       if (outputFile !== undefined) {
         try {
-          payload = coerciveParse(readFileSync(outputFile.path, 'utf-8'));
+          payload = coerciveParse(readOutput(outputFile.path).toString('utf-8'));
         } catch {
           payload = null;
         }
@@ -4925,7 +4981,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       const artifactHashes: Record<string, string> = {};
       for (const { name, path } of declaredOutputs) {
         try {
-          artifactHashes[name] = createHash('sha256').update(readFileSync(path)).digest('hex');
+          artifactHashes[name] = createHash('sha256').update(readOutput(path)).digest('hex');
         } catch {
           /* best-effort — presence of this exact file was already confirmed above */
         }

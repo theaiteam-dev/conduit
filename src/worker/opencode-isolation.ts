@@ -24,6 +24,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createRunAsTempDir, ensureRunAsOwnedDirs, removeRunAsOwnedTree, type RunAsSpec } from './run-as';
 import { OPENCODE_PREFIX, taggedTempPrefix } from './stale-temp-dirs';
 
 /** Roots createRunScopedOpenCodeDirs returned and removeRunScopedOpenCodeDirs has not yet removed. */
@@ -32,6 +33,8 @@ const createdRoots = new Set<string>();
 /** The HOME and XDG variables the child is pointed at, all under one run-scoped directory. */
 export interface RunScopedOpenCodeDirs {
   root: string;
+  /** Issue #181: the user the dirs belong to when the server runs as another user; removed as them. */
+  runAs?: RunAsSpec;
   env: {
     HOME: string;
     XDG_CONFIG_HOME: string;
@@ -41,8 +44,33 @@ export interface RunScopedOpenCodeDirs {
   };
 }
 
-/** Create an empty HOME and the four empty XDG directories under a fresh temp directory. */
-export function createRunScopedOpenCodeDirs(): RunScopedOpenCodeDirs {
+/**
+ * Create an empty HOME and the four empty XDG directories under a fresh temp
+ * directory. With `runAs` (issue #181) all of them are created as that user.
+ */
+export function createRunScopedOpenCodeDirs(runAs?: RunAsSpec): RunScopedOpenCodeDirs {
+  if (runAs !== undefined) {
+    const owned = createRunAsTempDir(runAs, OPENCODE_PREFIX);
+    const dirs: RunScopedOpenCodeDirs = {
+      root: owned,
+      runAs,
+      env: {
+        HOME: join(owned, 'home'),
+        XDG_CONFIG_HOME: join(owned, 'config'),
+        XDG_DATA_HOME: join(owned, 'data'),
+        XDG_STATE_HOME: join(owned, 'state'),
+        XDG_CACHE_HOME: join(owned, 'cache'),
+      },
+    };
+    try {
+      ensureRunAsOwnedDirs(runAs, Object.values(dirs.env), { exclusive: true });
+    } catch (err) {
+      removeRunAsOwnedTree(runAs, owned);
+      throw err;
+    }
+    createdRoots.add(owned);
+    return dirs;
+  }
   const root = mkdtempSync(join(tmpdir(), taggedTempPrefix(OPENCODE_PREFIX)));
   try {
     const dir = (name: string): string => {
@@ -78,7 +106,8 @@ export function removeRunScopedOpenCodeDirs(dirs: RunScopedOpenCodeDirs): void {
   if (!createdRoots.has(root)) {
     throw new Error(`refusing to remove '${root}': not a run-scoped opencode directory`);
   }
-  rmSync(root, { recursive: true, force: true });
+  if (dirs.runAs !== undefined) removeRunAsOwnedTree(dirs.runAs, root);
+  else rmSync(root, { recursive: true, force: true });
   if (existsSync(root)) throw new Error(`could not remove run-scoped opencode directory '${root}'`);
   createdRoots.delete(root);
 }

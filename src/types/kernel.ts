@@ -235,6 +235,13 @@ export interface StationConfig {
    * the wall-clock timeout applies.
    */
   idle_timeout_seconds?: number;
+  /**
+   * Login a `kind: harness` station's child runs as (issue #181), from
+   * `worker.run_as`. Validated at load (a login name, harness only, an adapter
+   * with `canRunAs`). Absent: the adapter's engine default
+   * (`CONDUIT_HARNESS_USER`), else the kernel's own user.
+   */
+  run_as?: string;
   /** Path to the model station's prompt template, resolved relative to the flow.yaml dir. */
   prompt_file?: string;
   /**
