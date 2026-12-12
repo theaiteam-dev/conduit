@@ -36,6 +36,8 @@ interface FakeCliOptions {
   rateLimit?: boolean;
   /** Remove the transcript before the result, so the config dir holds none for the reported id. */
   dropTranscript?: boolean;
+  /** Never send the `system/init` message: the session id appears only on later messages. */
+  noInit?: boolean;
 }
 
 /** One fake CLI process per `query()` call. Records the options of each. */
@@ -80,7 +82,7 @@ function fakeCli(opts: FakeCliOptions = {}): {
         id = randomUUID();
         mkdirSync(slugDir, { recursive: true });
       }
-      yield { type: 'system', subtype: 'init', session_id: id, agents: [] };
+      if (opts.noInit !== true) yield { type: 'system', subtype: 'init', session_id: id, agents: [] };
       const transcript = join(slugDir, `${id}.jsonl`);
       appendFileSync(transcript, `${JSON.stringify({ role: 'user', text: prompt })}\n`);
       // The "model": asked to recall, it answers with the word from the earliest "remember" turn.
@@ -397,6 +399,23 @@ describe('agent-sdk keyed session: a rate limit mid-call (issue #180)', () => {
       code = (err as { code?: string }).code;
     }
     expect(code).toBe('harness-rate-limited');
+    expect(first.reported).toHaveLength(1);
+    const id = first.reported[0]!;
+    expect(storedSessionPresent(storeDir, id)).toBe(true);
+
+    const after = fakeCli();
+    const events: HarnessEvent[] = [];
+    await adapterFor(after.query).invoke(call('repeat the word', binding(id).session, events));
+    expect(after.seen[0]!.resume).toBe(id);
+    expect(lastAnswer(events)).toBe('zebra');
+  });
+});
+
+describe('agent-sdk keyed session: no system/init message (issue #180)', () => {
+  it('adopts the session id from a later message, stores the session and reports the id', async () => {
+    const cli = fakeCli({ noInit: true });
+    const first = binding();
+    await adapterFor(cli.query).invoke(call('remember zebra', first.session));
     expect(first.reported).toHaveLength(1);
     const id = first.reported[0]!;
     expect(storedSessionPresent(storeDir, id)).toBe(true);
