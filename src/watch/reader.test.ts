@@ -80,6 +80,23 @@ describe('read-only access', () => {
     }
   });
 
+  test('a PRAGMA that throws while opening closes the handle before rethrowing', () => {
+    const opened: Database[] = [];
+    const closeSpy = spyOn(Database.prototype, 'close');
+    const execSpy = spyOn(Database.prototype, 'exec').mockImplementation(function (this: Database, sql: string) {
+      opened.push(this);
+      throw new Error(`pragma failed: ${sql}`);
+    } as unknown as Database['exec']);
+    try {
+      expect(() => openReadOnly(fx.journalDbPath, 'journal database')).toThrow(/pragma failed/);
+      expect(opened).toHaveLength(1);
+      expect(closeSpy.mock.contexts).toContain(opened[0]);
+    } finally {
+      execSpy.mockRestore();
+      closeSpy.mockRestore();
+    }
+  });
+
   test('a missing database file is an error, not a new empty file', () => {
     expect(() => openReadOnly(join(fx.dir, 'nope.sqlite'), 'journal database')).toThrow(/not found/);
   });
@@ -336,6 +353,48 @@ describe('a busy state database', () => {
     expect(result.busy).toBe(false);
     if (!result.busy) expect(result.snapshot.run?.runId).toBe(fx.runId);
   });
+});
+
+describe('a busy journal database', () => {
+  test('poll returns no events and keeps its cursor while the journal is locked, then delivers the rows', () => {
+    writeStep(0);
+    // WAL readers are never blocked, so follow a rollback-journal copy of the journal.
+    const journalPath = join(fx.dir, 'locked.journal.sqlite');
+    const source = new Database(fx.journalDbPath, { readonly: true });
+    source.prepare('VACUUM INTO ?').run(journalPath);
+    source.close();
+    const setup = new Database(journalPath);
+    setup.exec('PRAGMA journal_mode = DELETE');
+    setup.close();
+
+    reader = openWatchReader({ stateDbPath: fx.stateDbPath, journalDbPath: journalPath }, fx.runId);
+    const r = reader;
+    expect(r.poll()).toHaveLength(3);
+    const before = r.cursor();
+
+    const writer = new Database(journalPath);
+    writer.exec('BEGIN EXCLUSIVE');
+    try {
+      expect(r.poll()).toEqual([]);
+      expect(r.cursor()).toEqual(before);
+      writer
+        .prepare("INSERT INTO card_log (run_id, card_id, station, attempt, kind, source_lane, dest_lane, reason_class) VALUES (?, 'c1', 'draft', 1, 'entered_lane', 'intake', 'review', 'forward')")
+        .run(fx.runId);
+      writer
+        .prepare("INSERT INTO journal (run_id, card_id, station, attempt, name, created_at) VALUES (?, 'c1', 'draft', 1, 'draft.harness', 1000010)")
+        .run(fx.runId);
+      writer.exec('COMMIT');
+    } catch (err) {
+      writer.exec('ROLLBACK');
+      throw err;
+    } finally {
+      writer.close();
+    }
+
+    const after = r.poll();
+    expect(after.map((e) => e.source)).toEqual(['card_log', 'journal']);
+    expect(r.cursor()).toEqual({ ...before, cardLog: before.cardLog + 1, journal: before.journal + 1 });
+  }, 15_000);
 });
 
 describe('state snapshot column discovery', () => {
