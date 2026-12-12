@@ -34,23 +34,47 @@
  * socket or device is skipped, never followed. A transcript that is not a
  * regular file counts as no transcript. Modes are set on the copies the
  * kernel creates, never on a path the child chose.
+ *
+ * Under run_as (issue #182) the call's config dir belongs to the login, mode
+ * 0700, and the kernel can neither read nor write inside it. The key's files
+ * then live in a directory that login owns, and are moved by a helper running
+ * as the login (./run-as-session-helper.ts). The layout, under the same key
+ * directory:
+ *
+ *   <root>/<hash>/                 the kernel's, 0700, as above
+ *     run-as/                      the kernel's, group = the login's primary
+ *                                  group, mode 0710 (01730 while a login's
+ *                                  directory is being created or removed)
+ *       <uid>/                     the login's, 0700: its per-key directory,
+ *         session/projects/...     made by ensureRunAsOwnedDirs
+ *     run-as-baseline.json         the kernel's, 0600: the billing baseline
+ *
+ * The login reaches `run-as/` only as the working directory the kernel starts
+ * the helper in: every directory above it is the kernel's, mode 0700, so no
+ * process of the login can name it, and a third user cannot either. The
+ * baseline stays with the kernel because billing is the kernel's record: a
+ * login that could write it could lower what its next call is billed.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
-  readSync, renameSync, rmSync, writeFileSync, writeSync,
+  chmodSync, closeSync, constants, existsSync, fchownSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync,
+  readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import {
+  callRunAsHelper, ensureRunAsOwnedDirs, fchmodKeepingSetgid, removeRunAsOwnedTree, resolveRunAsByUid, RUN_AS_FAILED_CODE,
+  type RunAsSpec,
+} from './run-as';
 
 /** Name of the directory, next to the state DB, that holds every key's session files. */
 export const HARNESS_SESSIONS_DIRNAME = 'harness-sessions';
 
-const SESSION_SUBDIR = 'session';
+export const SESSION_SUBDIR = 'session';
 const BASELINE_FILE = 'baseline.json';
 /** A baseline is a few hundred bytes; anything far larger is not one. */
 const BASELINE_MAX_BYTES = 64 * 1024;
-const PROJECTS_DIR = 'projects';
+export const PROJECTS_DIR = 'projects';
 const COPY_CHUNK_BYTES = 1 << 20;
 
 /**
@@ -92,8 +116,14 @@ export function ensureHarnessSessionDir(dir: string, owner: { flow: string; stat
   if (!existsSync(keyFile)) writeFileSync(keyFile, `${JSON.stringify(owner)}\n`, { mode: 0o600 });
 }
 
-/** Remove a key's directory and everything in it. */
+/**
+ * Remove a key's directory and everything in it. A login's directory under
+ * `run-as/` (issue #182) cannot be read by the kernel, so each is removed
+ * first as the login that owns it; that needs the switch capabilities, and a
+ * failure throws before anything of the kernel's is removed.
+ */
 export function removeHarnessSessionDir(dir: string): void {
+  if (lstatSync(runAsSessionParent(dir), { throwIfNoEntry: false })?.isDirectory() === true) removeRunAsSessionSlots(dir);
   rmSync(dir, { recursive: true, force: true });
 }
 
@@ -326,6 +356,227 @@ export function swapInSession(current: string, staging: string, rename: (from: s
       rmSync(old, { recursive: true, force: true });
     } catch {
       /* the new session is in place; a leftover old copy is not a persist failure */
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Under run_as (issue #182)
+// ---------------------------------------------------------------------------
+
+const RUN_AS_SUBDIR = 'run-as';
+const RUN_AS_BASELINE_FILE = 'run-as-baseline.json';
+/** `run-as/` between calls: the login may search it, not list or change it. */
+const RUN_AS_PARENT_MODE = 0o710;
+/** `run-as/` while a login's directory is created or removed: the login may add or remove its own entry only. */
+const RUN_AS_PARENT_OPEN_MODE = 0o1730;
+/** The helper's exit status for "no session to stage or keep" (run-as-session-helper.ts). */
+const HELPER_EXIT_ABSENT = 3;
+const HELPER_SCRIPT = join(import.meta.dir, 'run-as-session-helper.ts');
+
+/** The kernel's directory that holds each login's per-key directory. */
+export function runAsSessionParent(dir: string): string {
+  return join(dir, RUN_AS_SUBDIR);
+}
+
+/** The per-key directory of the login with `uid`. */
+export function runAsSessionSlot(dir: string, uid: number): string {
+  return join(dir, RUN_AS_SUBDIR, String(uid));
+}
+
+function runAsFailure(message: string): Error {
+  return Object.assign(new Error(message), { code: RUN_AS_FAILED_CODE });
+}
+
+/**
+ * Open `run-as/` (creating it, 0700, when missing) and check it is the
+ * kernel's own real directory. Its ancestors are the kernel's, mode 0700, so
+ * the path cannot have been swapped; the open still refuses a link.
+ */
+function openRunAsParent(dir: string): number {
+  const parent = runAsSessionParent(dir);
+  try {
+    mkdirSync(parent, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+  }
+  const fd = openSync(parent, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+  const st = fstatSync(fd);
+  if (!st.isDirectory() || st.uid !== (process.getuid?.() ?? -1)) {
+    closeSync(fd);
+    throw runAsFailure(`'${parent}' is not a directory owned by the kernel's user`);
+  }
+  return fd;
+}
+
+/** Give `run-as/` to the login's group, so the login can search it. */
+function giveParentToGroup(fd: number, parent: string, spec: RunAsSpec): void {
+  if (fstatSync(fd).gid === spec.user.gid) return;
+  try {
+    fchownSync(fd, process.getuid?.() ?? -1, spec.user.gid);
+  } catch (err) {
+    throw runAsFailure(
+      (err as NodeJS.ErrnoException).code === 'EPERM'
+        ? `the kernel's user is not a member of group ${spec.user.gid} (the primary group of run_as user ` +
+            `'${spec.user.name}'), so it cannot let that user reach '${parent}'`
+        : `could not give '${parent}' to group ${spec.user.gid}: ${(err as Error).message}`,
+    );
+  }
+}
+
+/** Run `fn` with `run-as/` open to the login for adding or removing its own entry, and close it again. */
+function withParentOpen<T>(fd: number, fn: () => T): T {
+  fchmodKeepingSetgid(fd, RUN_AS_PARENT_OPEN_MODE);
+  try {
+    return fn();
+  } finally {
+    fchmodKeepingSetgid(fd, RUN_AS_PARENT_MODE);
+  }
+}
+
+/**
+ * Make the login's per-key directory, before the call, while the key's lease
+ * is held. `run-as/` is given to the login's primary group with mode 0710, and
+ * the login's directory is made, or checked, by `ensureRunAsOwnedDirs` as that
+ * login, opening `run-as/` to the group for writing only while a new one is
+ * made. Throws a sentence naming what is missing; the executor holds the card.
+ */
+export function ensureRunAsSessionSlot(dir: string, spec: RunAsSpec): string {
+  const parent = runAsSessionParent(dir);
+  const slot = runAsSessionSlot(dir, spec.user.uid);
+  const fd = openRunAsParent(dir);
+  try {
+    giveParentToGroup(fd, parent, spec);
+    if (lstatSync(slot, { throwIfNoEntry: false }) === undefined) {
+      withParentOpen(fd, () => ensureRunAsOwnedDirs(spec, [slot], { exclusive: true, within: parent }));
+    } else {
+      if ((fstatSync(fd).mode & 0o7777) !== RUN_AS_PARENT_MODE) fchmodKeepingSetgid(fd, RUN_AS_PARENT_MODE);
+      ensureRunAsOwnedDirs(spec, [slot], { within: parent });
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return slot;
+}
+
+/** Run the session helper as the login, in `run-as/`. */
+function runHelper(dir: string, spec: RunAsSpec, args: readonly string[]): { status: number | null; stderr: string } {
+  return callRunAsHelper(spec, [process.execPath, HELPER_SCRIPT, ...args], undefined, {
+    cwd: runAsSessionParent(dir),
+    // The helper is small; a transpiler cache would be written under the login's HOME.
+    env: { BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' },
+  });
+}
+
+function helperError(action: string, spec: RunAsSpec, result: { status: number | null; stderr: string }): Error {
+  return runAsFailure(
+    `could not ${action} as '${spec.user.name}' (exit ${String(result.status)}${result.stderr !== '' ? `: ${result.stderr.slice(0, 500)}` : ''})`,
+  );
+}
+
+/**
+ * Copy the login's stored session into the call's config dir, as the login.
+ * 'absent' when there is no regular transcript for `sessionId` in the login's
+ * directory. Throws when the copy failed; the helper has then removed what it
+ * staged.
+ */
+export function stageRunAsSession(dir: string, spec: RunAsSpec, sessionId: string, configDir: string): 'staged' | 'absent' {
+  if (!isValidSessionId(sessionId)) return 'absent';
+  const result = runHelper(dir, spec, ['stage', String(spec.user.uid), sessionId, configDir]);
+  if (result.status === 0) return 'staged';
+  if (result.status === HELPER_EXIT_ABSENT) return 'absent';
+  throw helperError('stage the stored session', spec, result);
+}
+
+/** The stored billing baseline for the login's session, as text, or undefined. The kernel's own file. */
+export function readRunAsBaselineText(dir: string): string | undefined {
+  return readRegularFile(join(dir, RUN_AS_BASELINE_FILE), BASELINE_MAX_BYTES);
+}
+
+/**
+ * Keep the call's session under run_as: the helper copies its files from the
+ * config dir into the login's directory, and the kernel writes `baselineText`
+ * (or removes the old baseline when there is none) beside it in its own
+ * directory. The new baseline is written before the copy and moved into place
+ * only after the copy is in place, so a failed copy leaves the old session and
+ * its baseline as they were. Returns false, store unchanged, when the config
+ * dir holds no transcript for the id; throws when the copy failed.
+ */
+export function persistRunAsSession(
+  configDir: string, dir: string, spec: RunAsSpec, sessionId: string, baselineText?: string,
+): boolean {
+  if (!isValidSessionId(sessionId)) return false;
+  const baseline = join(dir, RUN_AS_BASELINE_FILE);
+  const pending = baselineText !== undefined ? `${baseline}.new-${randomBytes(6).toString('hex')}` : undefined;
+  if (pending !== undefined) writeFileSync(pending, baselineText!, { mode: 0o600, flag: 'wx' });
+  let result: { status: number | null; stderr: string };
+  try {
+    result = runHelper(dir, spec, ['persist', String(spec.user.uid), sessionId, configDir]);
+  } catch (err) {
+    if (pending !== undefined) rmSync(pending, { force: true });
+    throw err;
+  }
+  if (result.status !== 0) {
+    if (pending !== undefined) rmSync(pending, { force: true });
+    if (result.status === HELPER_EXIT_ABSENT) return false;
+    throw helperError('keep the session', spec, result);
+  }
+  try {
+    if (pending !== undefined) renameSync(pending, baseline);
+    else rmSync(baseline, { force: true });
+  } catch (err) {
+    // The new transcript is in place: a baseline that does not describe it must not stay beside it.
+    rmSync(baseline, { force: true });
+    if (pending !== undefined) rmSync(pending, { force: true });
+    throw err;
+  }
+  return true;
+}
+
+/**
+ * Remove every login's directory under `run-as/`, each as the login that owns
+ * it. An entry the kernel's user owns is left for the caller's own removal.
+ */
+function removeRunAsSessionSlots(dir: string): void {
+  const parent = runAsSessionParent(dir);
+  const fd = openRunAsParent(dir);
+  try {
+    for (const name of readdirSync(parent)) {
+      const path = join(parent, name);
+      const st = lstatSync(path, { throwIfNoEntry: false });
+      if (st === undefined || st.uid === (process.getuid?.() ?? -1)) continue;
+      const resolved = resolveRunAsByUid(st.uid);
+      if (!resolved.ok) throw runAsFailure(`cannot remove '${path}' as its owner, uid ${st.uid}: ${resolved.reason}`);
+      giveParentToGroup(fd, parent, resolved.spec);
+      withParentOpen(fd, () => removeRunAsOwnedTree(resolved.spec, path, undefined, { within: parent }));
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * `conduit doctor`'s check that a keyed session can be kept for a login
+ * (issue #182): in a scratch key directory under `root`, make the login's
+ * directory, have the helper write and read a file in it as the login, and
+ * remove it all. Undefined when it works, else the sentence that says why not.
+ */
+export function checkRunAsSessionStore(root: string, spec: RunAsSpec): string | undefined {
+  const dir = join(root, `.doctor-${process.pid}-${randomBytes(4).toString('hex')}`);
+  try {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    mkdirSync(dir, { mode: 0o700 });
+    ensureRunAsSessionSlot(dir, spec);
+    const result = runHelper(dir, spec, ['probe', String(spec.user.uid)]);
+    if (result.status !== 0) return helperError('use the session directory', spec, result).message;
+    return undefined;
+  } catch (err) {
+    return (err as Error).message.replace(/^run_as: /, '');
+  } finally {
+    try {
+      removeHarnessSessionDir(dir);
+    } catch {
+      /* the check's own result is what is reported */
     }
   }
 }
