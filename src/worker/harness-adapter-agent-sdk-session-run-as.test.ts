@@ -26,8 +26,8 @@ import { createAgentSdkHarnessAdapter, type AgentSdkQueryFn } from './harness-ad
 import type { HarnessInvocation, HarnessSessionBinding, KnownUsage } from './harness-adapter';
 import type { HarnessEvent } from './harness-events';
 import {
-  ensureHarnessSessionDir, ensureRunAsSessionSlot, harnessSessionDir, persistSession, runAsSessionParent, runAsSessionSlot,
-  storedSessionPresent,
+  ensureHarnessSessionDir, ensureRunAsSessionSlot, harnessSessionDir, persistRunAsSession, persistSession, runAsSessionParent,
+  runAsSessionSlot, stageRunAsSession, storedSessionPresent,
 } from './harness-session-store';
 import { setRunAsHelperForTesting, type RunAsHelper, type RunAsSpec } from './run-as';
 
@@ -316,5 +316,54 @@ describeLinux(`issue #182: keyed agent-sdk sessions under run_as${unavailable !=
       expect(persistSession(config, storeDir, id)).toBe(true);
       expect(readdirSync(storeDir).sort()).toEqual(['key.json', 'run-as', 'session']);
     });
+  });
+});
+
+describeLinux('the run_as store functions (issue #182)', () => {
+  const SID = '0b6f2a4e-1c3d-4e5f-8a9b-0c1d2e3f4a5b';
+  let config: string;
+  beforeEach(() => {
+    config = join(scratch, 'config');
+    mkdirSync(join(config, 'projects', '-work'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(config, 'projects', '-work', `${SID}.jsonl`), '{"role":"user"}\n');
+    ensureRunAsSessionSlot(storeDir, spec);
+  });
+
+  /** The helper as the test's own user, then `after()` runs once the copy is in place. */
+  function helperThen(after: () => void): RunAsHelper {
+    const real = helperAsMe(helperCalls);
+    return (s, argv, input, options) => {
+      const r = real(s, argv, input, options);
+      if (argv[2] === 'persist') after();
+      return r;
+    };
+  }
+  const baselinePath = () => join(storeDir, 'run-as-baseline.json');
+  const pendingFiles = () => readdirSync(storeDir).filter((n) => n.startsWith('run-as-baseline.json.new-'));
+
+  it('refuses a session id that names a path, with no helper started', () => {
+    helperCalls.length = 0; // the slot's own set-up started helpers
+    for (const bad of ['../x', 'a/b', '..', '']) {
+      expect(stageRunAsSession(storeDir, spec, bad, config)).toBe('absent');
+      expect(persistRunAsSession(config, storeDir, spec, bad, '{}')).toBe(false);
+    }
+    expect(helperCalls).toEqual([]);
+  });
+
+  it('removes the old baseline, and throws, when the new one cannot be moved into place after the copy', () => {
+    writeFileSync(baselinePath(), 'old baseline', { mode: 0o600 });
+    setRunAsHelperForTesting(helperThen(() => { for (const n of pendingFiles()) rmSync(join(storeDir, n)); }));
+    expect(() => persistRunAsSession(config, storeDir, spec, SID, 'new baseline')).toThrow();
+    expect(existsSync(baselinePath())).toBe(false);
+    expect(pendingFiles()).toEqual([]);
+  });
+
+  it('says so when the old baseline cannot be removed either, instead of dropping the first failure', () => {
+    setRunAsHelperForTesting(helperThen(() => {
+      // A non-empty directory in the baseline's place: the rename fails and so does removing a file.
+      mkdirSync(baselinePath());
+      writeFileSync(join(baselinePath(), 'x'), 'x');
+    }));
+    expect(() => persistRunAsSession(config, storeDir, spec, SID, 'new baseline')).toThrow('old baseline could not be removed');
   });
 });

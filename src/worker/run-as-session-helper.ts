@@ -63,6 +63,8 @@ const PROBE_FILE = 'probe';
 /** Test hook: runs for each entry after it is inspected and before it is opened, the window a racing process would use. */
 export interface AnchoredDeps {
   beforeOpen?: (parentFd: number, name: string) => void;
+  /** Test hook: replaces the renames that put a new session in place. */
+  rename?: (from: string, to: string) => void;
 }
 
 /** A name inside the directory open at `fd`, reached through that descriptor rather than a path. */
@@ -74,6 +76,15 @@ const myUid = (): number => process.getuid?.() ?? -1;
 
 function errnoOf(err: unknown): string | undefined {
   return (err as { code?: string }).code;
+}
+
+/** Remove a file or an empty directory that a racing process may already have removed: missing is done. */
+function removeEntry(path: string, remove: (p: string) => void): void {
+  try {
+    remove(path);
+  } catch (err) {
+    if (errnoOf(err) !== 'ENOENT') throw err;
+  }
 }
 
 function lstatAt(fd: number, name: string): Stats | undefined {
@@ -194,13 +205,13 @@ export function removeAt(parentFd: number, name: string, deps: AnchoredDeps = {}
   const st = lstatAt(parentFd, name);
   if (st === undefined) return;
   if (!st.isDirectory()) {
-    unlinkSync(at(parentFd, name));
+    removeEntry(at(parentFd, name), unlinkSync);
     return;
   }
   const fd = openDirAt(parentFd, name, deps);
   if (fd === undefined) {
     // Swapped for something that is not a directory since the lstat: remove that entry instead.
-    unlinkSync(at(parentFd, name));
+    removeEntry(at(parentFd, name), unlinkSync);
     return;
   }
   try {
@@ -208,7 +219,7 @@ export function removeAt(parentFd: number, name: string, deps: AnchoredDeps = {}
   } finally {
     closeSync(fd);
   }
-  rmdirSync(at(parentFd, name));
+  removeEntry(at(parentFd, name), rmdirSync);
 }
 
 /**
@@ -372,14 +383,15 @@ export function persistSessionToSlot(configFd: number, slotFd: number, sessionId
 /** Put `staging` in place of `session/` inside the slot, moving the old one back if the second rename fails. */
 function swapIn(slotFd: number, staging: string, deps: AnchoredDeps): void {
   const old = `${SESSION_SUBDIR}.old-${randomBytes(6).toString('hex')}`;
+  const rename = deps.rename ?? ((from: string, to: string) => renameSync(from, to));
   const hadCurrent = lstatAt(slotFd, SESSION_SUBDIR) !== undefined;
-  if (hadCurrent) renameSync(at(slotFd, SESSION_SUBDIR), at(slotFd, old));
+  if (hadCurrent) rename(at(slotFd, SESSION_SUBDIR), at(slotFd, old));
   try {
-    renameSync(at(slotFd, staging), at(slotFd, SESSION_SUBDIR));
+    rename(at(slotFd, staging), at(slotFd, SESSION_SUBDIR));
   } catch (err) {
     if (hadCurrent) {
       try {
-        renameSync(at(slotFd, old), at(slotFd, SESSION_SUBDIR));
+        rename(at(slotFd, old), at(slotFd, SESSION_SUBDIR));
       } catch {
         /* recoverSlot moves it back on the next call */
       }

@@ -535,8 +535,23 @@ export function persistRunAsSession(
     else rmSync(baseline, { force: true });
   } catch (err) {
     // The new transcript is in place: a baseline that does not describe it must not stay beside it.
-    rmSync(baseline, { force: true });
-    if (pending !== undefined) rmSync(pending, { force: true });
+    // Each step is tried on its own; if the old baseline cannot be removed, that is reported with the cause.
+    let stale: Error | undefined;
+    try {
+      rmSync(baseline, { force: true });
+    } catch (removeErr) {
+      stale = removeErr as Error;
+    }
+    try {
+      if (pending !== undefined) rmSync(pending, { force: true });
+    } catch {
+      /* a leftover pending file is never read as a baseline */
+    }
+    if (stale !== undefined) {
+      throw runAsFailure(
+        `the session was kept but its old baseline could not be removed (${stale.message}) after: ${(err as Error).message}`,
+      );
+    }
     throw err;
   }
   return true;

@@ -13,13 +13,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import {
   chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
-  renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  HELPER_EXIT_ABSENT, HELPER_EXIT_USAGE, openConfigDir, openSlot, persistSessionToSlot, recoverSlot, runSessionHelper,
+  HELPER_EXIT_ABSENT, removeAt, HELPER_EXIT_USAGE, openConfigDir, openSlot, persistSessionToSlot, recoverSlot, runSessionHelper,
   stageSession, type AnchoredDeps,
 } from './run-as-session-helper';
 
@@ -28,6 +28,8 @@ const SLUG = '-work-project';
 
 const unavailable = process.platform !== 'linux' ? `the session helper needs /proc/self/fd (Linux), and this is ${process.platform}` : undefined;
 if (unavailable !== undefined) process.stderr.write(`run-as-session-helper.test.ts: skipping the copy tests: ${unavailable}\n`);
+const isRoot = process.getuid?.() === 0;
+const itNotRoot = isRoot ? it.skip : it;
 const describeLinux = unavailable === undefined ? describe : describe.skip;
 
 let root: string;
@@ -284,8 +286,7 @@ describeLinux(`the run_as session helper's copies${unavailable !== undefined ? `
     closeSync(openConfigDir(config));
   });
 
-  it('refuses a config dir owned by another uid', () => {
-    if (process.getuid?.() === 0) return; // root owns every directory it could name here
+  itNotRoot('refuses a config dir owned by another uid', () => {
     expect(() => openConfigDir('/')).toThrow('owned by uid');
   });
 
@@ -305,8 +306,7 @@ describeLinux(`the run_as session helper's copies${unavailable !== undefined ? `
     expect(projectsOpens).toBe(2);
   });
 
-  it('keep: a project directory that cannot be searched closes its descriptor and throws', () => {
-    if (process.getuid?.() === 0) return; // root searches any directory
+  itNotRoot('keep: a project directory that cannot be searched closes its descriptor and throws', () => {
     writeConfigSession();
     const slugDir = join(config, 'projects', SLUG);
     const count = () => readdirSync('/proc/self/fd').length;
@@ -319,6 +319,30 @@ describeLinux(`the run_as session helper's copies${unavailable !== undefined ? `
     } finally {
       chmodSync(slugDir, 0o700);
     }
+  });
+
+  it('swap: when the second rename fails, the old session is back in place and no staging copy is left', () => {
+    writeConfigSession();
+    persistSessionToSlot(dirFd(config), dirFd(slot), ID);
+    writeFileSync(join(config, 'projects', SLUG, `${ID}.jsonl`), 'second turn\n');
+    let renames = 0;
+    const deps: AnchoredDeps = {
+      rename: (from, to) => {
+        renames += 1;
+        if (renames === 2) throw new Error('second rename failed');
+        renameSync(from, to);
+      },
+    };
+    expect(() => persistSessionToSlot(dirFd(config), dirFd(slot), ID, deps)).toThrow('second rename failed');
+    expect(readdirSync(slot)).toEqual(['session']);
+    expect(readFileSync(join(slot, 'session', 'projects', SLUG, `${ID}.jsonl`), 'utf8')).toContain('remember zebra');
+  });
+
+  it('removeAt: an entry another process removed after the look is done, not an error', () => {
+    mkdirSync(join(slot, 'victim'));
+    const gone: AnchoredDeps = { beforeOpen: (parent, name) => name === 'victim' && rmdirSync(`/proc/self/fd/${parent}/${name}`) };
+    expect(() => removeAt(dirFd(slot), 'victim', gone)).not.toThrow();
+    expect(readdirSync(slot)).toEqual([]);
   });
 
   it('exits 3 for absent and 0 for done, through its command line', () => {
@@ -339,7 +363,6 @@ describeLinux(`the run_as session helper's copies${unavailable !== undefined ? `
 });
 
 // Root holds CAP_SYS_PTRACE, which opens a non-dumpable process's /proc entries anyway.
-const isRoot = process.getuid?.() === 0;
 const describeProc = unavailable === undefined && !isRoot ? describe : describe.skip;
 if (unavailable === undefined && isRoot) process.stderr.write('run-as-session-helper.test.ts: skipping the /proc tests: running as root\n');
 
