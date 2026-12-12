@@ -5,7 +5,7 @@
  */
 import { describe, it, expect } from 'bun:test';
 import {
-  baselineFromResult, billSinceBaseline, OwnRequestUsage, parseSessionBaseline, serializeSessionBaseline,
+  baselineFromResult, billSinceBaseline, OwnRequestUsage, parseSessionBaseline, serializeSessionBaseline, totalsWentBackwards,
 } from './harness-session-billing';
 
 const usage = { input_tokens: 1, output_tokens: 2, cache_read_input_tokens: 3, cache_creation_input_tokens: 4 };
@@ -182,5 +182,33 @@ describe('OwnRequestUsage.bill cost scaling', () => {
     const reported = { total_cost_usd: 3, usage: { input_tokens: 10, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } };
     const billed = own.bill(reported) as { total_cost_usd: number };
     expect(billed.total_cost_usd).toBe(3);
+  });
+});
+
+describe('totalsWentBackwards (issue #182)', () => {
+  const cls = { inputTokens: 10, outputTokens: 10, cacheReadInputTokens: 10, cacheCreationInputTokens: 10, costUSD: 1 };
+  const baseline = { sessionId: 's1', totalCostUsd: 1, modelUsage: { m: cls } };
+  const result = (over: Record<string, unknown> = {}, entry: unknown = cls) => ({ total_cost_usd: 1, modelUsage: { m: entry }, ...over });
+
+  it('is false for equal and for higher totals', () => {
+    expect(totalsWentBackwards(result(), baseline)).toBe(false);
+    expect(totalsWentBackwards(result({ total_cost_usd: 2 }, { ...cls, inputTokens: 11 }), baseline)).toBe(false);
+  });
+  it('is true when the cost is below the baseline', () => {
+    expect(totalsWentBackwards(result({ total_cost_usd: 0.5 }), baseline)).toBe(true);
+  });
+  it('is true when any class of a baseline model is below it', () => {
+    for (const key of Object.keys(cls)) {
+      expect(totalsWentBackwards(result({}, { ...cls, [key]: 0 }), baseline)).toBe(true);
+    }
+  });
+  it('is true when a baseline model is absent or not an object', () => {
+    expect(totalsWentBackwards({ total_cost_usd: 1, modelUsage: {} }, baseline)).toBe(true);
+    expect(totalsWentBackwards({ total_cost_usd: 1 }, baseline)).toBe(true);
+    expect(totalsWentBackwards(result({}, 'x'), baseline)).toBe(true);
+  });
+  it('counts a value that is not a number as 0', () => {
+    expect(totalsWentBackwards(result({ total_cost_usd: '5' }), baseline)).toBe(true);
+    expect(totalsWentBackwards(result({}, { ...cls, outputTokens: NaN }), baseline)).toBe(true);
   });
 });

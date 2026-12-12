@@ -2973,8 +2973,9 @@ const SESSION_USAGE = 'usage: conduit session drop <flow> <station> <key part>..
  * keyed harness station keeps for one key, so the key's next invocation starts
  * fresh. `<flow>` is the flow's `flow:` name and the key parts are the values
  * the station's `session.key` paths resolved to, in order. The stored id and
- * the key's session files are both removed. Refused while an invocation holds
- * the key.
+ * the key's session files are both removed; files a run_as login owns are
+ * removed as that login (issue #182). Refused while an invocation holds the
+ * key.
  */
 async function cmdSession(argv: string[], deps: CliDeps): Promise<number> {
   if (argv[1] !== 'drop') {
@@ -2990,12 +2991,25 @@ async function cmdSession(argv: string[], deps: CliDeps): Promise<number> {
   // Files are removed inside the drop's write transaction, also when the DB has no row, so a store left by a
   // lost write does not outlive the drop and no invocation can take the key between the check and the removal.
   const root = harnessSessionsRoot(deps.db.getStateDb().filename);
-  const result = dropHarnessSession(
-    deps.db,
-    ref,
-    {},
-    root === undefined ? undefined : () => removeHarnessSessionDir(harnessSessionDir(root, ref.flow, ref.station, ref.key)),
-  );
+  let result: ReturnType<typeof dropHarnessSession>;
+  try {
+    result = dropHarnessSession(
+      deps.db,
+      ref,
+      {},
+      root === undefined ? undefined : () => removeHarnessSessionDir(harnessSessionDir(root, ref.flow, ref.station, ref.key)),
+    );
+  } catch (err) {
+    // Issue #182: a run_as login's files are removed as that login, which needs the switch capabilities. The
+    // stored id is kept when a removal fails, but a key with more than one login's directory may have lost
+    // some of its files before the failure, so the message does not say the files are intact.
+    deps.io.err(
+      `error: could not remove all the session files of ${flowName}/${station} ${ref.key}, so its stored id was ` +
+        `kept and some files may already be gone; run the drop again once this is fixed: ` +
+        `${(err as Error).message.replace(/^run_as: /, '')}`,
+    );
+    return 1;
+  }
   if (!result.dropped && result.reason === 'in_use') {
     deps.io.err(
       `error: session ${flowName}/${station} ${ref.key} is in use by process ${result.holderPid}; ` +
@@ -3148,6 +3162,10 @@ export function buildProductionDeps(): CliDeps {
     err: (line: string) => process.stderr.write(line + '\n'),
   };
 
+  // Issue #182: the run_as check also makes sure a keyed session can be kept for the login, next to the state DB.
+  const sessionsRoot = harnessSessionsRoot(stateDbPath);
+  const checkRunAsWithSessions = (name: string) => checkRunAs(name, sessionsRoot !== undefined ? { sessionsRoot } : {});
+
   // buildStateDirProbe replaces the legacy SELECT-1 read check with a real write
   // test so a read-only bind mount (FR-7 footgun) is detected at doctor time.
   const prereqs: PrereqProbe[] = [
@@ -3157,7 +3175,7 @@ export function buildProductionDeps(): CliDeps {
     buildWriteConfinementProbe(),
     // Issue #181: only when an engine default is configured, so doctor's output is otherwise unchanged.
     ...(process.env[HARNESS_USER_ENV]?.trim()
-      ? [buildRunAsProbe([process.env[HARNESS_USER_ENV]!.trim()], undefined, () => runAsCredentialNotice())]
+      ? [buildRunAsProbe([process.env[HARNESS_USER_ENV]!.trim()], checkRunAsWithSessions, () => runAsCredentialNotice())]
       : []),
     {
       name: 'model_api_key',
@@ -3282,7 +3300,7 @@ export function buildProductionDeps(): CliDeps {
       // Issue #181: the logins this flow's stations name, when any do.
       ...(flowRunAsUsers(flow).length > 0
         ? [
-            buildRunAsProbe(flowRunAsUsers(flow), undefined, () =>
+            buildRunAsProbe(flowRunAsUsers(flow), checkRunAsWithSessions, () =>
               runAsCredentialNotice(
                 Object.values(flow.stations).flatMap((s) => (s.run_as !== undefined && s.harness !== undefined ? [s.harness] : [])),
               ),

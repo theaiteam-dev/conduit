@@ -109,7 +109,10 @@ export function parsePasswdEntry(line: string): RunAsUser | undefined {
   return { name, uid: Number(uidText), gid: Number(gidText), home };
 }
 
-/** The passwd line for `name`: `getent passwd`, which also reads NSS sources, else /etc/passwd. */
+/**
+ * The passwd line for `name`: `getent passwd`, which also reads NSS sources, else /etc/passwd. A key of
+ * digits only is a uid (a login name never is, by RUN_AS_NAME_RE).
+ */
 function defaultLookup(name: string): string | undefined {
   const getent = Bun.which('getent', { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' });
   if (getent !== null) {
@@ -120,7 +123,7 @@ function defaultLookup(name: string): string | undefined {
   try {
     return readFileSync('/etc/passwd', 'utf8')
       .split('\n')
-      .find((line) => line.startsWith(`${name}:`));
+      .find((line) => (/^\d+$/.test(name) ? line.split(':')[2] === name : line.startsWith(`${name}:`)));
   } catch {
     return undefined;
   }
@@ -173,6 +176,25 @@ export function resolveRunAs(name: string, deps: ResolveRunAsDeps = {}): RunAsRe
     return { ok: false, reason: 'setpriv (util-linux) was not found in /usr/bin, /bin, /usr/sbin or /sbin, and run_as switches users through it' };
   }
   return { ok: true, spec: { user, setpriv } };
+}
+
+/**
+ * Resolve the login that has `uid`, with every check `resolveRunAs` makes.
+ * Used where only an owner is known: `conduit session drop` removing a keyed
+ * session's directory as the login that owns it (issue #182).
+ */
+export function resolveRunAsByUid(uid: number, deps: ResolveRunAsDeps = {}): RunAsResolution {
+  if (!Number.isInteger(uid) || uid < 0) return { ok: false, reason: `uid ${uid} is not a user id` };
+  const line = (deps.lookup ?? defaultLookup)(String(uid));
+  const user = line !== undefined ? parsePasswdEntry(line) : undefined;
+  if (user === undefined || user.uid !== uid) {
+    return { ok: false, reason: `no login with uid ${uid} exists on this host` };
+  }
+  const resolved = resolveRunAs(user.name, deps);
+  if (resolved.ok && resolved.spec.user.uid !== uid) {
+    return { ok: false, reason: `login '${user.name}' no longer has uid ${uid}` };
+  }
+  return resolved;
 }
 
 /**
@@ -353,19 +375,32 @@ export function holdsSwitchCapabilities(sets: { permitted: bigint; inheritable: 
 // Files the target user owns
 // ---------------------------------------------------------------------------
 
+/**
+ * Where a helper runs. `cwd` defaults to `/`. The directory change is made by
+ * the spawn before setpriv switches users, so a helper can start inside a
+ * directory of the kernel's that the target user can search but could not
+ * reach by path (issue #182: a keyed session's directory). `env` adds to the
+ * helper's fixed PATH and HOME.
+ */
+export interface RunAsHelperOptions {
+  cwd?: string;
+  env?: Record<string, string>;
+}
+
 /** Run a short helper as the target user. Synchronous, so a finally block can call it. */
 export type RunAsHelper = (
   spec: RunAsSpec,
   argv: readonly string[],
   input?: Buffer,
+  options?: RunAsHelperOptions,
 ) => { status: number | null; stderr: string; stdout?: string };
 
-export const defaultRunAsHelper: RunAsHelper = (spec, argv, input) =>
+export const defaultRunAsHelper: RunAsHelper = (spec, argv, input, options = {}) =>
   withSwitchCapabilities(() => {
     const full = buildRunAsArgv(spec, argv);
     const result = spawnSync(full[0]!, full.slice(1), {
-      cwd: '/',
-      env: { PATH: '/usr/bin:/bin', HOME: spec.user.home },
+      cwd: options.cwd ?? '/',
+      env: { ...options.env, PATH: '/usr/bin:/bin', HOME: spec.user.home },
       ...(input !== undefined ? { input } : {}),
       stdio: [input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       timeout: 30_000,
@@ -386,6 +421,16 @@ let activeHelper: RunAsHelper = defaultRunAsHelper;
  */
 export function setRunAsHelperForTesting(helper?: RunAsHelper): void {
   activeHelper = helper ?? defaultRunAsHelper;
+}
+
+/** Run `argv` as the target user through the helper the ownership functions use (the test seam above included). */
+export function callRunAsHelper(
+  spec: RunAsSpec,
+  argv: readonly string[],
+  input?: Buffer,
+  options?: RunAsHelperOptions,
+): { status: number | null; stderr: string; stdout?: string } {
+  return activeHelper(spec, argv, input, options);
 }
 
 function helperFailure(action: string, spec: RunAsSpec, result: { status: number | null; stderr: string }): Error {
@@ -420,7 +465,7 @@ function notOwned(spec: RunAsSpec, path: string, kind: 'dir' | 'file'): Error {
  * kernel when it can see the path. A path inside a directory only the target
  * user can search is checked by the helper instead, as that user.
  */
-function verifyOwned(spec: RunAsSpec, paths: readonly string[], kind: 'dir' | 'file', helper: RunAsHelper): void {
+function verifyOwned(spec: RunAsSpec, paths: readonly string[], kind: 'dir' | 'file', helper: RunAsHelper, within?: string): void {
   const hidden: string[] = [];
   for (const path of paths) {
     let st;
@@ -438,7 +483,11 @@ function verifyOwned(spec: RunAsSpec, paths: readonly string[], kind: 'dir' | 'f
     if (!typeOk || st.isSymbolicLink() || st.uid !== spec.user.uid || !modeOk) throw notOwned(spec, path, kind);
   }
   if (hidden.length === 0) return;
-  const result = helper(spec, ['/bin/sh', '-c', kind === 'dir' ? VERIFY_DIR_SCRIPT : VERIFY_FILE_SCRIPT, 'sh', ...hidden]);
+  const args = within !== undefined ? hidden.map((path) => relative(within, path)) : hidden;
+  const result = helper(
+    spec, ['/bin/sh', '-c', kind === 'dir' ? VERIFY_DIR_SCRIPT : VERIFY_FILE_SCRIPT, 'sh', ...args], undefined,
+    within !== undefined ? { cwd: within } : undefined,
+  );
   if (result.status !== 0) throw notOwned(spec, result.stdout?.trim() || hidden[0]!, kind);
 }
 
@@ -451,28 +500,63 @@ function verifyOwned(spec: RunAsSpec, paths: readonly string[], kind: 'dir' | 'f
  * Created by a helper running as that user, so each path's parent must be
  * writable by them (the OS temp dir, or another dir made here). With
  * `exclusive`, a path that already exists is an error; without it, an existing
- * directory is accepted when the target user owns it, and set to 0700.
+ * directory is accepted when the target user owns it, and set to 0700. An
+ * existing entry the kernel can see that is a symlink, not a directory, or
+ * another user's is refused before the helper runs.
  * Verified with lstat afterwards: a symlink, a non-directory or another
  * owner is refused.
+ *
+ * With `within` (issue #182), every path lies inside that directory, which
+ * belongs to the kernel and which the target user can search but whose
+ * ancestors it cannot: the helper starts there and is given each path
+ * relative to it. The kernel still verifies each path by its absolute name.
  */
 export function ensureRunAsOwnedDirs(
   spec: RunAsSpec,
   paths: readonly string[],
-  options: { exclusive?: boolean } = {},
+  options: { exclusive?: boolean; within?: string } = {},
   helper: RunAsHelper = activeHelper,
 ): void {
   if (paths.length === 0) return;
   for (const path of paths) {
     if (!isAbsolute(path)) throw new Error(`run_as: '${path}' is not an absolute path`);
   }
-  const made = helper(spec, ['/bin/mkdir', ...(options.exclusive === true ? [] : ['-p']), '-m', '0700', '--', ...paths]);
+  const { within } = options;
+  const args = within !== undefined ? relativeInside(within, paths) : paths;
+  const where = within !== undefined ? { cwd: within } : undefined;
+  // mkdir -p and chmod act by name and follow a link: an entry the kernel can see that is a link, not a
+  // directory, or another user's is refused before either runs, so neither touches what a link points at.
+  // A path inside a directory only the target user can search is not visible here; verifyOwned checks it after.
+  for (const path of paths) {
+    let st;
+    try {
+      st = lstatSync(path, { throwIfNoEntry: false });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EACCES') continue;
+      throw err;
+    }
+    if (st !== undefined && (!st.isDirectory() || st.uid !== spec.user.uid)) throw notOwned(spec, path, 'dir');
+  }
+  const made = helper(spec, ['/bin/mkdir', ...(options.exclusive === true ? [] : ['-p']), '-m', '0700', '--', ...args], undefined, where);
   if (made.status !== 0) throw helperFailure(`create ${paths.join(', ')}`, spec, made);
   if (options.exclusive !== true) {
     // mkdir -p leaves an existing directory's mode alone. A link is refused by the check below.
-    const chmod = helper(spec, ['/bin/chmod', '0700', ...paths]);
+    const chmod = helper(spec, ['/bin/chmod', '0700', ...args], undefined, where);
     if (chmod.status !== 0) throw helperFailure(`set the mode of ${paths.join(', ')}`, spec, chmod);
   }
-  verifyOwned(spec, paths, 'dir', helper);
+  verifyOwned(spec, paths, 'dir', helper, within);
+}
+
+/** Each of `paths` relative to `within`; throws for one that is not strictly inside it. */
+function relativeInside(within: string, paths: readonly string[]): string[] {
+  if (!isAbsolute(within)) throw new Error(`run_as: '${within}' is not an absolute path`);
+  return paths.map((path) => {
+    const rel = relative(within, path);
+    if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error(`run_as: '${path}' is not inside '${within}'`);
+    }
+    return rel;
+  });
 }
 
 /** A fresh, tagged temp dir owned by the target user, named like the kernel's own run-scoped dirs. */
@@ -507,9 +591,16 @@ export function writeRunAsOwnedFile(spec: RunAsSpec, path: string, data: Buffer,
 /**
  * Remove a tree the target user owns, as that user. `rm -rf` does not follow
  * links, and as that user it can remove nothing the user could not. Throws
- * when the path is still there afterwards.
+ * when the path is still there afterwards. `within` is as for
+ * `ensureRunAsOwnedDirs`: the helper starts there and removes the path by its
+ * name relative to it.
  */
-export function removeRunAsOwnedTree(spec: RunAsSpec, path: string, helper: RunAsHelper = activeHelper): void {
+export function removeRunAsOwnedTree(
+  spec: RunAsSpec,
+  path: string,
+  helper: RunAsHelper = activeHelper,
+  options: { within?: string } = {},
+): void {
   // existsSync reports a path the kernel cannot search (inside a 0700 dir of the target user) as absent, so only ENOENT skips the removal.
   const present = (): boolean => {
     try {
@@ -520,7 +611,11 @@ export function removeRunAsOwnedTree(spec: RunAsSpec, path: string, helper: RunA
     }
   };
   if (!present()) return;
-  const result = helper(spec, ['/bin/rm', '-rf', '--', path]);
+  const { within } = options;
+  const result =
+    within !== undefined
+      ? helper(spec, ['/bin/rm', '-rf', '--', ...relativeInside(within, [path])], undefined, { cwd: within })
+      : helper(spec, ['/bin/rm', '-rf', '--', path]);
   // After a clean rm -rf, a path the kernel still cannot stat is not evidence that it survived.
   if (result.status !== 0 || existsSync(path)) throw helperFailure(`remove ${path}`, spec, result);
 }
@@ -549,8 +644,9 @@ let libcFchmod: ((fd: number, mode: number) => number) | null | undefined;
  * mode to 0o777 (seen with Bun 1.3.11, as root too), which would leave a
  * granted directory without setgid, so libc's fchmod is called through
  * bun:ffi. Throws when it fails; the walk checks the result with fstat.
+ * Also sets the sticky bit when asked (a keyed session's directory, issue #182).
  */
-function fchmodKeepingSetgid(fd: number, mode: number): void {
+export function fchmodKeepingSetgid(fd: number, mode: number): void {
   if (libcFchmod === undefined) {
     libcFchmod = null;
     const { dlopen, FFIType } = require('bun:ffi') as typeof import('bun:ffi');

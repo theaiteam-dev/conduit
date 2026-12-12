@@ -68,6 +68,12 @@
  * the difference. Without a readable baseline the call bills its own
  * requests and emits `session-baseline-missing`. Without `call.session` every
  * invocation is a fresh session, as before.
+ *
+ * Under run_as (issue #182) the config dir belongs to the login, so both copies
+ * are made as the login by its helper (`stageRunAsSession`,
+ * `persistRunAsSession`), into and out of the login's own directory for the
+ * key. The outcomes are the same: a copy that fails is `session-lost` before
+ * the call or `session-not-kept` after it.
  */
 
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
@@ -88,12 +94,15 @@ import {
   type GateDenyCode,
 } from './harness-gate';
 import { buildHarnessChildEnv } from './harness-runner';
-import { applyRunAsEnv } from './run-as';
+import { applyRunAsEnv, removeRunAsOwnedTree } from './run-as';
 import { resolveClaudePluginAgent } from './claude-plugin-agents';
 import { createRunScopedClaudeConfigDir, removeRunScopedClaudeConfigDir } from './claude-config-isolation';
-import { persistSession, readStoredBaselineText, stageStoredSession, storedSessionPresent } from './harness-session-store';
 import {
-  baselineFromResult, billSinceBaseline, hasModelUsage, OwnRequestUsage, parseSessionBaseline, serializeSessionBaseline,
+  persistRunAsSession, persistSession, readRunAsBaselineText, readStoredBaselineText, stageRunAsSession, stageStoredSession,
+  storedSessionPresent,
+} from './harness-session-store';
+import {
+  baselineFromResult, billSinceBaseline, hasModelUsage, OwnRequestUsage, parseSessionBaseline, serializeSessionBaseline, totalsWentBackwards,
   zeroBaseline, type SessionBaseline,
 } from './harness-session-billing';
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
@@ -294,20 +303,33 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         let resumeId: string | undefined;
         if (session?.resumeId !== undefined) {
           let staged = false;
-          try {
-            // Inside the try: a store whose `session` entry is not a directory makes the lookup throw.
-            if (storedSessionPresent(session.storeDir, session.resumeId)) {
-              stageStoredSession(session.storeDir, configDir!);
-              staged = true;
+          if (runAs !== undefined) {
+            // Issue #182: the config dir is the login's, so the login's helper stages the session into it. A
+            // failed copy removes what it staged; the removal here covers a helper that died before it could.
+            try {
+              staged = stageRunAsSession(session.storeDir, runAs, session.resumeId, configDir!) === 'staged';
+            } catch {
+              removeRunAsOwnedTree(runAs, join(configDir!, 'projects'));
             }
-          } catch {
-            // A copy that failed leaves part of the session in the config dir: remove it, and start fresh.
-            rmSync(join(configDir!, 'projects'), { recursive: true, force: true });
+          } else {
+            try {
+              // Inside the try: a store whose `session` entry is not a directory makes the lookup throw.
+              if (storedSessionPresent(session.storeDir, session.resumeId)) {
+                stageStoredSession(session.storeDir, configDir!);
+                staged = true;
+              }
+            } catch {
+              // A copy that failed leaves part of the session in the config dir: remove it, and start fresh.
+              rmSync(join(configDir!, 'projects'), { recursive: true, force: true });
+            }
           }
           if (staged) {
             resumeId = session.resumeId;
             // What the kernel has billed for this session so far; the result's totals are billed against it.
-            billing.baseline = parseSessionBaseline(readStoredBaselineText(session.storeDir), resumeId);
+            billing.baseline = parseSessionBaseline(
+              runAs !== undefined ? readRunAsBaselineText(session.storeDir) : readStoredBaselineText(session.storeDir),
+              resumeId,
+            );
             if (billing.baseline === undefined) emit?.({ type: 'lifecycle', phase: 'session-baseline-missing' });
           } else {
             emit?.({ type: 'lifecycle', phase: 'session-lost' });
@@ -585,6 +607,12 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
               if (m.type === 'assistant') billing.own.add(m);
               if (m.type === 'result') {
                 billing.rawResult = m;
+                // Totals below the baseline were restored from a transcript rewritten since the last call: the
+                // difference would under-bill, so the call is billed its own requests and says why.
+                if (billing.baseline !== undefined && totalsWentBackwards(m, billing.baseline)) {
+                  billing.baseline = undefined;
+                  emit?.({ type: 'lifecycle', phase: 'session-totals-backwards' });
+                }
                 m = billing.baseline !== undefined ? billSinceBaseline(m, billing.baseline) : billing.own.bill(m);
               }
             } else if (session !== undefined && m.type === 'result') {
@@ -806,9 +834,12 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
                 : billing.resumed
                   ? billing.baseline
                   : zeroBaseline(id);
-            kept = persistSession(
-              configDir, session.storeDir, id, next !== undefined ? serializeSessionBaseline(next) : undefined,
-            );
+            const baselineText = next !== undefined ? serializeSessionBaseline(next) : undefined;
+            // Issue #182: under run_as the login's helper copies the session out of its config dir.
+            kept =
+              runAs !== undefined
+                ? persistRunAsSession(configDir, session.storeDir, runAs, id, baselineText)
+                : persistSession(configDir, session.storeDir, id, baselineText);
           } catch {
             kept = false;
           }

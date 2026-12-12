@@ -22,6 +22,16 @@
  * fallback's cost is the reported total scaled by the call's share of the
  * reported tokens: an estimate.
  *
+ * The CLI restores the session's totals on `--resume` from a cost entry it
+ * writes into the transcript, and the transcript is the child's to write. A
+ * child that rewrites or truncates it between calls lowers the totals the next
+ * resumed call reports, and a difference floored at zero would bill that call
+ * less than it spent. So a reported total below the baseline (the cost, any
+ * class of any model, or a model the baseline holds and the result leaves out)
+ * means the baseline does not describe this session: the call is billed its
+ * own requests, as when the baseline is missing, and journals
+ * `session-totals-backwards`. Its result's totals become the next baseline.
+ *
  * The baseline file is written by the kernel, but it lives on disk beside a
  * transcript the child wrote, so its contents are parsed as untrusted: any
  * value that is not a finite, non-negative number makes the whole baseline
@@ -139,6 +149,26 @@ export function billSinceBaseline(result: Json, baseline: SessionBaseline): Json
     out.modelUsage = modelUsage;
   }
   return out;
+}
+
+/**
+ * Whether `result` reports less than `baseline` holds: a lower `total_cost_usd`,
+ * a model entry of the baseline that is absent or not an object, or any class
+ * or cost of such an entry below the baseline's. A value that is not a number
+ * counts as 0. Totals from an untampered session never decrease, so this means
+ * the totals were restored from a transcript that no longer matches what was
+ * billed.
+ */
+export function totalsWentBackwards(result: Json, baseline: SessionBaseline): boolean {
+  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  if (num(result.total_cost_usd) < baseline.totalCostUsd) return true;
+  const reported = isObject(result.modelUsage) ? result.modelUsage : {};
+  for (const [model, base] of Object.entries(baseline.modelUsage)) {
+    const entry = Object.hasOwn(reported, model) ? reported[model] : undefined;
+    if (!isObject(entry)) return true;
+    for (const key of [...CLASSES, 'costUSD'] as const) if (num(entry[key]) < base[key]) return true;
+  }
+  return false;
 }
 
 /** Per-request usage of the assistant messages one call received, deduplicated by message id. */

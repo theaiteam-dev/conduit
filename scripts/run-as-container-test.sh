@@ -5,6 +5,10 @@
 # CAP_SETUID and CAP_SETGID as its only capabilities (permitted, inheritable,
 # ambient and bounding), and `conduit` a member of the second login's group.
 #
+# A second login, conduit-other, is the login a keyed session's station is
+# switched to mid-test and the third user that must not read the first
+# login's session (issue #182); `conduit` is in its group too.
+#
 # The tests run with CONDUIT_REQUIRE_RUN_AS=1 and
 # CONDUIT_REQUIRE_CGROUP_CONTAINMENT=1, so a missing prerequisite fails them
 # rather than skipping them.
@@ -30,6 +34,10 @@ docker build -t "$image" "$root"
 # adapter); run-as.container.test.ts holds the rest.
 tests='src/worker/run-as.container.test.ts
 src/controller/executor-harness-run-as.container.test.ts
+src/controller/executor-harness-session-run-as.container.test.ts
+src/worker/run-as-session-helper.test.ts
+src/worker/harness-session-store.test.ts
+src/worker/harness-adapter-agent-sdk-session-run-as.test.ts
 src/worker/harness-adapter-claude.test.ts
 src/worker/harness-adapter-codex.test.ts
 src/worker/harness-adapter-agent-sdk.test.ts
@@ -39,12 +47,14 @@ src/worker/harness-adapter-opencode.test.ts'
 # shellcheck disable=SC2086 # $tests is a whitespace-separated list of paths without spaces.
 docker run --rm --init --privileged --cgroupns=private --user root --entrypoint /bin/sh \
   -e CONDUIT_RUN_AS_TEST_USER=conduit-agent \
+  -e CONDUIT_RUN_AS_OTHER_USER=conduit-other \
   -e CONDUIT_REQUIRE_RUN_AS=1 \
   -e CONDUIT_REQUIRE_CGROUP_CONTAINMENT=1 \
   "$image" -c '
     set -eu
     useradd --system --create-home --shell /bin/false conduit-agent
-    usermod -aG conduit-agent conduit
+    useradd --system --create-home --shell /bin/false conduit-other
+    usermod -aG conduit-agent,conduit-other conduit
     mkdir -p /sys/fs/cgroup/conduit
     chown -R conduit:conduit /sys/fs/cgroup/conduit
     echo $$ > /sys/fs/cgroup/conduit/cgroup.procs

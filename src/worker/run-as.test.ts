@@ -26,6 +26,7 @@ import {
   readRunAsOutput,
   removeRunAsOwnedTree,
   resolveRunAs,
+  resolveRunAsByUid,
   withSwitchCapabilities,
   writeRunAsOwnedFile,
   type AmbientCapabilityOps,
@@ -282,6 +283,93 @@ describe('files the target user owns', () => {
     const stubborn = join(scratch, 'stubborn');
     mkdirSync(stubborn);
     expect(() => removeRunAsOwnedTree(meSpec, stubborn, () => ({ status: 0, stderr: '' }))).toThrow('could not remove');
+  });
+
+  // Issue #182: a keyed session's directory lies under directories of the kernel's that the login cannot
+  // search. The helper starts in the one it can (`within`) and names the path relative to it.
+  describe('within a directory the helper starts in (issue #182)', () => {
+    /** Like recordingHelper, honouring the working directory, and recording it. */
+    function cwdHelper(): { helper: RunAsHelper; calls: Array<{ argv: string[]; cwd?: string }> } {
+      const calls: Array<{ argv: string[]; cwd?: string }> = [];
+      const helper: RunAsHelper = (_spec, argv, _input, options) => {
+        calls.push({ argv: [...argv], ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}) });
+        const result = Bun.spawnSync([...argv], { cwd: options?.cwd ?? '/', stdout: 'pipe', stderr: 'pipe' });
+        return { status: result.exitCode, stderr: result.stderr.toString(), stdout: result.stdout.toString() };
+      };
+      return { helper, calls };
+    }
+
+    it('creates, sets and verifies a dir by its name relative to `within`, started there', () => {
+      const { helper, calls } = cwdHelper();
+      const parent = join(scratch, 'run-as');
+      mkdirSync(parent);
+      const slot = join(parent, '1000');
+      ensureRunAsOwnedDirs(meSpec, [slot], { within: parent }, helper);
+      expect(calls).toEqual([
+        { argv: ['/bin/mkdir', '-p', '-m', '0700', '--', '1000'], cwd: parent },
+        { argv: ['/bin/chmod', '0700', '1000'], cwd: parent },
+      ]);
+      expect(lstatSync(slot).mode & 0o777).toBe(0o700);
+    });
+
+    it('refuses a path that is not strictly inside `within`, before running anything', () => {
+      const { helper, calls } = cwdHelper();
+      const parent = join(scratch, 'run-as');
+      mkdirSync(parent);
+      for (const path of [parent, join(scratch, 'elsewhere'), join(parent, '..', 'up')]) {
+        expect(() => ensureRunAsOwnedDirs(meSpec, [path], { within: parent }, helper)).toThrow('is not inside');
+      }
+      expect(() => removeRunAsOwnedTree(meSpec, scratch, helper, { within: parent })).toThrow('is not inside');
+      expect(calls).toEqual([]);
+    });
+
+    it('refuses an existing link, file or other user\'s entry before mkdir or chmod runs, leaving a link\'s target alone', () => {
+      const { helper, calls } = cwdHelper();
+      const parent = join(scratch, 'run-as');
+      const target = join(scratch, 'target');
+      mkdirSync(parent);
+      mkdirSync(target, { mode: 0o755 });
+      chmodSync(target, 0o755);
+      symlinkSync(target, join(parent, '1000'));
+      writeFileSync(join(parent, '1001'), '');
+      for (const name of ['1000', '1001']) {
+        expect(() => ensureRunAsOwnedDirs(meSpec, [join(parent, name)], { within: parent }, helper)).toThrow('is not a directory owned by');
+      }
+      // Another user's directory: the spec names a uid the scratch dir's owner does not have.
+      mkdirSync(join(parent, '1002'));
+      const other = { ...meSpec, user: { ...meSpec.user, uid: meSpec.user.uid + 1 } };
+      expect(() => ensureRunAsOwnedDirs(other, [join(parent, '1002')], { within: parent }, helper)).toThrow('is not a directory owned by');
+      expect(calls).toEqual([]);
+      expect(lstatSync(target).mode & 0o777).toBe(0o755);
+    });
+
+    it('removes a tree by its name relative to `within`, started there', () => {
+      const { helper, calls } = cwdHelper();
+      const parent = join(scratch, 'run-as');
+      mkdirSync(join(parent, '1000', 'session'), { recursive: true });
+      removeRunAsOwnedTree(meSpec, join(parent, '1000'), helper, { within: parent });
+      expect(calls).toEqual([{ argv: ['/bin/rm', '-rf', '--', '1000'], cwd: parent }]);
+      expect(existsSync(join(parent, '1000'))).toBe(false);
+    });
+  });
+});
+
+describe('resolveRunAsByUid (issue #182)', () => {
+  const byUid = { ...linuxDeps, lookup: (key: string) => (key === '998' || key === 'agent' ? AGENT_LINE : undefined) };
+
+  it('resolves the login that has the uid, with every resolveRunAs check', () => {
+    expect(resolveRunAsByUid(998, byUid)).toEqual({ ok: true, spec });
+  });
+
+  it('names a uid no login has', () => {
+    expect(resolveRunAsByUid(4242, byUid)).toEqual({ ok: false, reason: 'no login with uid 4242 exists on this host' });
+  });
+
+  it('refuses the kernel\'s own uid, as resolveRunAs does', () => {
+    const kernel = { ...byUid, kernelUid: 998 };
+    const result = resolveRunAsByUid(998, kernel);
+    expect(result.ok).toBe(false);
+    expect(!result.ok && result.reason).toContain("the kernel's own user");
   });
 });
 

@@ -12,7 +12,11 @@
  *      grant of a card's owned paths needs;
  *   5. a real child, started through the same spawn path a harness call uses,
  *      runs as that uid, and a descendant it starts in a new session with
- *      SIGTERM ignored is gone after the kernel kills the invocation.
+ *      SIGTERM ignored is gone after the kernel kills the invocation;
+ *   6. with a session store root (the state DB is a file), a keyed session can
+ *      be kept for the login (issue #182): its directory for a scratch key is
+ *      made as the login, the session helper writes and reads a file in it as
+ *      the login, and the scratch key is removed again.
  */
 
 import type { HarnessAdapterConfigDef } from './harness-config';
@@ -20,6 +24,7 @@ import { claudeAuthVarAllowlisted } from './claude-config-isolation';
 import { CODEX_AUTH_ENV_VARS, codexAuthVarAllowlisted } from './codex-home-isolation';
 import { existsSync, readFileSync } from 'node:fs';
 import { killContained } from './process-group';
+import { checkRunAsSessionStore } from './harness-session-store';
 import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
 import {
   holdsSwitchCapabilities,
@@ -49,6 +54,10 @@ export interface RunAsProbeDeps extends ResolveRunAsDeps {
   /** Whether /proc can be read. Injected by tests of the host without one. */
   procPresent?: () => boolean;
   endToEnd?: (spec: RunAsSpec, containment: Containment & { mechanism: 'cgroup' }) => Promise<{ ok: true } | { ok: false; reason: string }>;
+  /** Step 6 runs when given: the `harness-sessions/` directory next to the state DB. */
+  sessionsRoot?: string;
+  /** Step 6. Injected by tests that cannot switch users. */
+  sessionStore?: (root: string, spec: RunAsSpec) => string | undefined;
 }
 
 function procUid(pid: number): number | undefined {
@@ -193,6 +202,16 @@ export async function checkRunAs(name: string, deps: RunAsProbeDeps = {}): Promi
   }
   const ended = await (deps.endToEnd ?? probeRunAsEndToEnd)(spec, containment);
   if (!ended.ok) return ended;
+  if (deps.sessionsRoot !== undefined) {
+    const failed = (deps.sessionStore ?? checkRunAsSessionStore)(deps.sessionsRoot, spec);
+    if (failed !== undefined) {
+      return { ok: false, reason: `a keyed session (worker.session.key) cannot be kept for '${name}' in ${deps.sessionsRoot}: ${failed}` };
+    }
+    return {
+      ok: true,
+      detail: `${name} (uid ${spec.user.uid}, gid ${spec.user.gid}): switch, cgroup kill and session directory verified`,
+    };
+  }
   return { ok: true, detail: `${name} (uid ${spec.user.uid}, gid ${spec.user.gid}): switch and cgroup kill verified` };
 }
 
