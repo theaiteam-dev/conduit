@@ -966,8 +966,9 @@ session. The call is billed its own requests, as when the baseline is missing, a
 journals `lifecycle session-totals-backwards`; its result's totals become the next
 baseline. This holds with and without `run_as`. It does not catch a rewrite that leaves
 every total at or above the baseline: a child with a write tool or a shell can raise the
-restored totals to just under what an honest call would report, and the call is then billed
-near zero, up to its own spend less than it should be. A station whose child has no write
+restored totals to just under what an honest call would report. The call is then billed the
+raised total minus the baseline, which can be near zero, so it is under-billed by up to its
+own spend. A station whose child has no write
 tool and no shell is not exposed. Tracked in issue #190.
 `conduit session drop <flow> <station> <key part>...` removes a key's id and files, and
 is refused while an invocation holds the key.
