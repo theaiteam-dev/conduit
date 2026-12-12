@@ -293,3 +293,61 @@ describe('a resumed session is billed for what the call added (issue #180)', () 
     expect(cli.configFiles[1]!.some((p) => p.includes('baseline'))).toBe(false);
   });
 });
+
+/** The stored session's totals file, which the fake CLI restores its reported totals from, as the CLI does from the transcript. */
+function storedTotalsFile(id: string): string {
+  const projects = join(storeDir, 'session', 'projects');
+  const [slug] = readdirSync(projects);
+  return join(projects, slug!, id, 'totals.json');
+}
+
+describe('a resumed call whose reported totals went below the baseline (issue #182)', () => {
+  it('bills its own requests when the stored totals were truncated, journals it, and stores a fresh baseline', async () => {
+    const cli = fakeCli([{ requests: [req(100, 10)] }, { requests: [req(5, 20)] }]);
+    const id = (await invoke(cli, undefined)).reported[0]!;
+    // The child of a later call (or the login, between calls) empties the totals the next resume restores.
+    writeFileSync(storedTotalsFile(id), '{}');
+    const second = await invoke(cli, id);
+    expect(phases(second.events)).toEqual(['start', 'session-totals-backwards', 'end']);
+    // Billed by difference this would be 0: the reported 25 tokens are below the baseline's 110.
+    expect(second.usage!.tokens).toBe(25);
+    expect(usageEvents(second.events).at(-1)!.tokens).toBe(25);
+    expect(second.usage!.cost).toBeCloseTo(25 * PRICE, 12);
+    // The result's totals are the new baseline: the next call is billed by difference again.
+    const third = await invoke(fakeCli([{ requests: [req(1, 1)] }]), id);
+    expect(phases(third.events)).toEqual(['start', 'end']);
+    expect(third.usage!.tokens).toBe(2);
+  });
+
+  it('bills its own requests when one class went backwards while the total cost rose', async () => {
+    const cli = fakeCli([{ requests: [req(100, 50)] }, { requests: [req(5, 20)] }]);
+    const id = (await invoke(cli, undefined)).reported[0]!;
+    // Input raised past what was spent, output cleared: the cost and input totals still rise.
+    writeFileSync(storedTotalsFile(id), JSON.stringify({ [H]: { input: 1000, output: 0, read: 0, create: 0 } }));
+    const second = await invoke(cli, id);
+    expect(phases(second.events)).toEqual(['start', 'session-totals-backwards', 'end']);
+    expect(second.usage!.tokens).toBe(25);
+  });
+
+  it('bills its own requests when a model the baseline holds is gone from the totals', async () => {
+    const cli = fakeCli([{ requests: [req(100, 10)], side: req(5, 0, 0, 0, 'claude-side') }, { requests: [req(5, 20)] }]);
+    const id = (await invoke(cli, undefined)).reported[0]!;
+    const file = storedTotalsFile(id);
+    const totals = JSON.parse(readFileSync(file, 'utf-8')) as Record<string, Tokens>;
+    delete totals['claude-side'];
+    // The remaining model is raised by more than the removed one held, so the reported cost still rises.
+    totals[H]!.input += 1000;
+    writeFileSync(file, JSON.stringify(totals));
+    const second = await invoke(cli, id);
+    expect(phases(second.events)).toEqual(['start', 'session-totals-backwards', 'end']);
+    expect(second.usage!.tokens).toBe(25);
+  });
+
+  it('bills by difference, with no event, when the totals only grew', async () => {
+    const cli = fakeCli([{ requests: [req(100, 10)] }, { requests: [req(5, 20)] }]);
+    const id = (await invoke(cli, undefined)).reported[0]!;
+    const second = await invoke(cli, id);
+    expect(phases(second.events)).toEqual(['start', 'end']);
+    expect(second.usage!.tokens).toBe(25);
+  });
+});

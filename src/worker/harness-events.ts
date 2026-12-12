@@ -101,8 +101,14 @@ export type HarnessEventBody =
        * `session-baseline-missing` (issue #180) precedes `start` when a
        * resumed session has no readable billing baseline, so the call is
        * billed from its own requests rather than the CLI's session totals.
+       * `session-totals-backwards` (issue #182) comes before the call's usage
+       * when a resumed session's reported totals are below its billing
+       * baseline (the transcript the CLI restores them from was rewritten),
+       * so the call is billed from its own requests too.
        */
-      phase: 'start' | 'end' | 'timeout' | 'idle-timeout' | 'session-lost' | 'session-not-kept' | 'session-baseline-missing';
+      phase:
+        | 'start' | 'end' | 'timeout' | 'idle-timeout'
+        | 'session-lost' | 'session-not-kept' | 'session-baseline-missing' | 'session-totals-backwards';
       /** On `end`, when the process reported one. */
       exitCode?: number;
     };

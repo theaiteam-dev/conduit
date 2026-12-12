@@ -102,7 +102,7 @@ import {
   storedSessionPresent,
 } from './harness-session-store';
 import {
-  baselineFromResult, billSinceBaseline, hasModelUsage, OwnRequestUsage, parseSessionBaseline, serializeSessionBaseline,
+  baselineFromResult, billSinceBaseline, hasModelUsage, OwnRequestUsage, parseSessionBaseline, serializeSessionBaseline, totalsWentBackwards,
   zeroBaseline, type SessionBaseline,
 } from './harness-session-billing';
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
@@ -607,6 +607,12 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
               if (m.type === 'assistant') billing.own.add(m);
               if (m.type === 'result') {
                 billing.rawResult = m;
+                // Totals below the baseline were restored from a transcript rewritten since the last call: the
+                // difference would under-bill, so the call is billed its own requests and says why.
+                if (billing.baseline !== undefined && totalsWentBackwards(m, billing.baseline)) {
+                  billing.baseline = undefined;
+                  emit?.({ type: 'lifecycle', phase: 'session-totals-backwards' });
+                }
                 m = billing.baseline !== undefined ? billSinceBaseline(m, billing.baseline) : billing.own.bill(m);
               }
             } else if (session !== undefined && m.type === 'result') {
