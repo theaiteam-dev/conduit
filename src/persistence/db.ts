@@ -82,7 +82,7 @@ export function parseColumn(cardId: string, column: string, raw: string): unknow
 // Schema version — stored as PRAGMA user_version on the state DB.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 export const DEFAULT_RUN_ID = 'default';
 
@@ -296,6 +296,26 @@ CREATE TABLE IF NOT EXISTS run_pass_events (
   pass     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_run_pass_events_run ON run_pass_events(run_id, pass);
+
+-- v13 (issue #180): the stored session of each keyed agent-sdk harness
+-- station, per (flow name, station, key). session_key is the resolved key
+-- parts as a JSON array. session_id is the session the last invocation ended
+-- in, NULL before the first. The holder_* columns are a lease, taken for the
+-- length of one invocation, so two invocations never use one key at once; the
+-- holder is identified as for the run lease (pid and process start time).
+-- The session's files live on disk (worker/harness-session-store.ts).
+-- updated_at and lease_acquired_at are epoch seconds, as the run lease's are.
+CREATE TABLE IF NOT EXISTS harness_sessions (
+  flow              TEXT NOT NULL,
+  station           TEXT NOT NULL,
+  session_key       TEXT NOT NULL,
+  session_id        TEXT,
+  updated_at        INTEGER,
+  holder_pid        INTEGER,
+  holder_start_time INTEGER,
+  lease_acquired_at INTEGER,
+  PRIMARY KEY (flow, station, session_key)
+);
 `;
 
 const JOURNAL_DDL = `
@@ -453,6 +473,9 @@ CREATE TABLE IF NOT EXISTS harness_events (
   cache_read_input_tokens      INTEGER,
   cache_creation_input_tokens  INTEGER,
   cost_usd                     REAL,
+  -- Issue #180: on usage, the context size of the invocation's last
+  -- main-thread request (uncached input + cache reads + cache writes).
+  context_tokens               INTEGER,
   rate_limit_status            TEXT,
   rate_limit_windows_json      TEXT,
   phase                        TEXT,
@@ -720,9 +743,11 @@ export interface HarnessEventRowInput {
   tokens?: number;
   breakdown?: UsageBreakdown;
   costUsd?: number;
+  /** On usage (issue #180): the context size of the last main-thread request. */
+  contextTokens?: number;
   rateLimitStatus?: string;
   rateLimitWindows?: RateLimitWindow[];
-  /** On lifecycle: start, end, timeout or idle-timeout. */
+  /** On lifecycle: start, end, timeout, idle-timeout, session-lost, session-not-kept or session-baseline-missing. */
   phase?: string;
   /** On gate-decision (issue #21): the gate's answer, its code, the subagent id, and a sanitised reason. */
   decision?: string;
@@ -749,6 +774,7 @@ export interface StoredHarnessEvent {
   tokens: number | null;
   breakdown: UsageBreakdown | null;
   costUsd: number | null;
+  contextTokens: number | null;
   rateLimitStatus: string | null;
   rateLimitWindows: RateLimitWindow[] | null;
   phase: string | null;
@@ -1067,6 +1093,7 @@ interface RawHarnessEventRow {
   cache_read_input_tokens: number | null;
   cache_creation_input_tokens: number | null;
   cost_usd: number | null;
+  context_tokens: number | null;
   rate_limit_status: string | null;
   rate_limit_windows_json: string | null;
   phase: string | null;
@@ -1768,12 +1795,12 @@ class ConduitDBImpl implements ConduitDB {
            (run_id, card_id, station, attempt, invocation_id, seq, kind,
             tool_call_id, tool_name, path, exit_code, is_error,
             tokens, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cost_usd,
-            rate_limit_status, rate_limit_windows_json, phase, decision, gate_code, agent_id, reason, at_ms)
+            context_tokens, rate_limit_status, rate_limit_windows_json, phase, decision, gate_code, agent_id, reason, at_ms)
          VALUES
            ($run_id, $card_id, $station, $attempt, $invocation_id, $seq, $kind,
             $tool_call_id, $tool_name, $path, $exit_code, $is_error,
             $tokens, $input_tokens, $output_tokens, $cache_read_input_tokens, $cache_creation_input_tokens, $cost_usd,
-            $rate_limit_status, $rate_limit_windows_json, $phase, $decision, $gate_code, $agent_id, $reason, $at_ms)`,
+            $context_tokens, $rate_limit_status, $rate_limit_windows_json, $phase, $decision, $gate_code, $agent_id, $reason, $at_ms)`,
       ));
     const params = {
       $run_id: event.runId,
@@ -1794,6 +1821,7 @@ class ConduitDBImpl implements ConduitDB {
       $cache_read_input_tokens: event.breakdown?.cacheReadInputTokens ?? null,
       $cache_creation_input_tokens: event.breakdown?.cacheCreationInputTokens ?? null,
       $cost_usd: event.costUsd ?? null,
+      $context_tokens: event.contextTokens ?? null,
       $rate_limit_status: event.rateLimitStatus ?? null,
       $rate_limit_windows_json: event.rateLimitWindows === undefined ? null : JSON.stringify(event.rateLimitWindows),
       $phase: event.phase ?? null,
@@ -1812,7 +1840,7 @@ class ConduitDBImpl implements ConduitDB {
         `SELECT run_id, card_id, station, attempt, invocation_id, seq, kind,
                 tool_call_id, tool_name, path, exit_code, is_error,
                 tokens, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cost_usd,
-                rate_limit_status, rate_limit_windows_json, phase, decision, gate_code, agent_id, reason, at_ms
+                context_tokens, rate_limit_status, rate_limit_windows_json, phase, decision, gate_code, agent_id, reason, at_ms
          FROM harness_events
          WHERE run_id = $run_id AND card_id = $card_id
          ORDER BY id ASC`,
@@ -1843,6 +1871,7 @@ class ConduitDBImpl implements ConduitDB {
               cacheCreationInputTokens: r.cache_creation_input_tokens ?? 0,
             },
       costUsd: r.cost_usd,
+      contextTokens: r.context_tokens,
       rateLimitStatus: r.rate_limit_status,
       rateLimitWindows:
         r.rate_limit_windows_json === null
@@ -2751,6 +2780,7 @@ export function openConduitDB({
   let needsV9ToV10Migration = false;
   let needsV10ToV11Migration = false;
   let needsV11ToV12Migration = false;
+  let needsV12ToV13Migration = false;
 
   const tableExists = (name: string): boolean => {
     const row = stateDb
@@ -2788,6 +2818,7 @@ export function openConduitDB({
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 3) {
     needsV3ToV4Migration = true;
     needsV4ToV5Migration = true;
@@ -2798,6 +2829,7 @@ export function openConduitDB({
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 4) {
     needsV4ToV5Migration = true;
     needsV5ToV6Migration = true;
@@ -2807,6 +2839,7 @@ export function openConduitDB({
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 5) {
     needsV5ToV6Migration = true;
     needsV6ToV7Migration = true;
@@ -2815,6 +2848,7 @@ export function openConduitDB({
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 6) {
     needsV6ToV7Migration = true;
     needsV7ToV8Migration = true;
@@ -2822,26 +2856,34 @@ export function openConduitDB({
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 7) {
     needsV7ToV8Migration = true;
     needsV8ToV9Migration = true;
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 8) {
     needsV8ToV9Migration = true;
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 9) {
     needsV9ToV10Migration = true;
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 10) {
     needsV10ToV11Migration = true;
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
   } else if (user_version === 11) {
     needsV11ToV12Migration = true;
+    needsV12ToV13Migration = true;
+  } else if (user_version === 12) {
+    needsV12ToV13Migration = true;
   } else if (user_version !== SCHEMA_VERSION) {
     stateDb.close();
     throw new Error(stateSchemaMismatchMessage(stateDbPath, user_version));
@@ -2999,7 +3041,6 @@ export function openConduitDB({
       )
     `);
 
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   if (needsV6ToV7Migration) {
@@ -3024,7 +3065,6 @@ export function openConduitDB({
         if (!msg.includes('duplicate column name')) throw err;
       }
     }
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   if (needsV7ToV8Migration) {
@@ -3045,7 +3085,6 @@ export function openConduitDB({
       const msg = err instanceof Error ? err.message : String(err);
       if (!msg.includes('duplicate column name')) throw err;
     }
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   if (needsV8ToV9Migration) {
@@ -3068,7 +3107,6 @@ export function openConduitDB({
         if (!msg.includes('duplicate column name') && !msg.includes('no such table')) throw err;
       }
     }
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   if (needsV9ToV10Migration) {
@@ -3095,7 +3133,6 @@ export function openConduitDB({
       const msg = err instanceof Error ? err.message : String(err);
       if (!msg.includes('no such table')) throw err;
     }
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   if (needsV10ToV11Migration) {
@@ -3118,7 +3155,6 @@ export function openConduitDB({
       );
       CREATE INDEX IF NOT EXISTS idx_run_pass_events_run ON run_pass_events(run_id, pass);
     `);
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
   if (needsV11ToV12Migration) {
@@ -3131,6 +3167,27 @@ export function openConduitDB({
       const msg = err instanceof Error ? err.message : String(err);
       if (!msg.includes('duplicate column name')) throw err;
     }
+  }
+
+  if (needsV12ToV13Migration) {
+    // Additive v12→v13 migration (issue #180): the keyed harness session table.
+    // A new table, so IF NOT EXISTS makes it idempotent.
+    stateDb.exec(`
+      CREATE TABLE IF NOT EXISTS harness_sessions (
+        flow              TEXT NOT NULL,
+        station           TEXT NOT NULL,
+        session_key       TEXT NOT NULL,
+        session_id        TEXT,
+        updated_at        INTEGER,
+        holder_pid        INTEGER,
+        holder_start_time INTEGER,
+        lease_acquired_at INTEGER,
+        PRIMARY KEY (flow, station, session_key)
+      );
+    `);
+    // The only stamp on the migration ladder. Every migratable DB passes through this branch, and stamping in an
+    // earlier branch would mark the DB current before the later migrations ran, so an interrupted upgrade would
+    // never be retried.
     stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
@@ -3273,6 +3330,8 @@ export function openConduitDB({
     'ALTER TABLE harness_events ADD COLUMN gate_code TEXT',
     'ALTER TABLE harness_events ADD COLUMN agent_id TEXT',
     'ALTER TABLE harness_events ADD COLUMN reason TEXT',
+    // Issue #180: the usage event's context size. Nullable, no backfill.
+    'ALTER TABLE harness_events ADD COLUMN context_tokens INTEGER',
   ]) {
     try {
       journalDb.exec(column);

@@ -677,7 +677,9 @@ variable `CONDUIT_HARNESS_USER`; the station's value wins, as for `model`. With 
 set, nothing below runs and a call is made exactly as before. Every shipped adapter
 supports it. An adapter that does not declare `canRunAs` is rejected at load
 (`HARNESS_ADAPTER_CANNOT_RUN_AS`) or at boot when the engine default would reach it.
-`run_as` is not part of the binding stamp.
+`run_as` and a keyed session (`worker.session.key`) on the same station are not supported
+yet: the loader rejects the pair (`HARNESS_SESSION_RUN_AS_UNSUPPORTED`) and the executor
+holds the card if one reaches it (issue #182). `run_as` is not part of the binding stamp.
 
 **The switch.** The child is started through util-linux `setpriv`, after it joins its
 cgroup and before Landlock: `setpriv --reuid --regid --init-groups --inh-caps=-all
@@ -871,6 +873,90 @@ What isolation does **not** fence, stated so the claim stays narrow:
   run-scoped and only the model provider's credential entry is passed in, as
   `OPENCODE_AUTH_CONTENT`. A credential the child refreshes is not written back to the
   operator's `auth.json`.
+
+## Keyed sessions on `agent-sdk`
+
+A station with `worker.session.key` (issue #180, `agent-sdk` only) continues one Claude
+Code session per key across invocations. The kernel keeps two things per key:
+
+- **The session id**, in the state DB table `harness_sessions`, keyed by flow name,
+  station id and the key's resolved values. The same row holds the lease that lets only
+  one invocation use a key at a time.
+- **The session's files**, next to the state DB in `harness-sessions/<hash>/`, where
+  `<hash>` is the first 32 hex digits of the SHA-256 of the flow, station and key.
+  `key.json` in that directory names the flow, station and key it belongs to, so an
+  operator can find a key's files without computing the hash. `session/projects/<cwd
+  slug>/` holds the transcript, `<id>.jsonl`, and the `<id>/` directory of its subagent
+  transcripts, as Claude Code writes them. Nothing else from the config dir is kept:
+  no credentials, settings, plugin or account state.
+
+**Who can read them.** Directories are created mode 0700 and files 0600, owned by the
+kernel's OS user. Any process running as that user can read them, which includes every
+harness child: a transcript holds the whole conversation, including tool output, so
+whatever a call read (file contents, command output, an echoed secret) is on disk until
+the key is dropped. During a keyed call the kernel copies the key's `projects/` tree
+into the call's run-scoped `CLAUDE_CONFIG_DIR`, so the child reads its own session there,
+and copies the transcript back when the call ends; the run-scoped dir is deleted as for
+any isolated call. A keyed call always gets a run-scoped config dir, whatever
+`CONDUIT_HARNESS_AGENT_SDK_ISOLATE_CONFIG` says, so it loads no operator plugin, user
+agent, user settings or user `CLAUDE.md`. Keyed sessions are not supported when the child
+runs as a different OS user (`run_as`): the kernel cannot read a config dir another user
+owns. A station that sets `worker.session.key` and runs as another user, through
+`worker.run_as` or `CONDUIT_HARNESS_USER`, is rejected at load
+(`HARNESS_SESSION_RUN_AS_UNSUPPORTED`), and the executor holds the card if one reaches it.
+That case is tracked in issue #182.
+
+**What resuming carries.** A resumed session replays every earlier turn for the key.
+Text a previous call took in, such as an issue body, is part of every later call's
+context until the key is dropped; it is not re-checked by the gate, which sees tool
+calls, not context. Size and cost grow with the transcript: the `usage` event's
+`contextTokens` reports the last request's context size, so a flow can watch it.
+
+A re-invoked call sends its prompt again into the resumed session. After a rate-limit
+park, the session already holds the parked attempt's prompt and whatever the model did
+before the cap, and the re-invocation adds the same prompt as a new turn. The same holds
+for a retry after a failed attempt, since a failed call's session is kept too. Write a
+keyed station's prompt so that seeing it twice in a row is harmless, for example by
+saying what to do when the work is already done.
+
+**Lost and refused sessions.** When the stored transcript is missing, or the CLI refuses
+the resume ("No conversation found with session ID"), the call starts a fresh session,
+journals a `lifecycle session-lost` event and continues; the new id replaces the old.
+When the kernel cannot keep a call's session (the copy back failed, or the config dir
+held no regular transcript for the reported id), it journals `lifecycle session-not-kept`
+after the call's `end`; the stored session stays as it was, so the key's next call
+resumes the older one, and the call's own outcome does not change.
+
+**Links in the config dir.** The child writes the run-scoped config dir, so the kernel
+treats every path in it as untrusted. Both copies keep only regular files and real
+directories: entries are inspected with `lstat`, files are opened with `O_NOFOLLOW` and
+checked on the open descriptor, and a symlink, FIFO, socket or device is skipped, never
+followed. A transcript that is not a regular file counts as no transcript. Modes are set
+only on the copies the kernel creates. One race remains: a directory can be swapped for a
+link between its `lstat` and the read of its entries, because Node has no `openat` walk;
+it needs a process of the child's still running after the call, which containment kills
+except for a `setsid` descendant under the process-group fallback.
+
+**How a resumed call is billed.** On `--resume` the CLI reports `modelUsage` and
+`total_cost_usd` as the whole session's running totals, earlier invocations included. The
+kernel stores a billing baseline, `baseline.json` (0600, read back under the same no-link
+rule and parsed as untrusted), beside the transcript and replaced in the same rename: what
+it has billed for the session so far. A resumed call is billed the reported totals minus
+the baseline, per model and token class and for cost, floored at zero; a model new to the
+session is billed in full. The baseline sits in the key's directory, which a harness child
+running as the same OS user can write: a serial child that rewrites it can lower or raise
+what the next resumed call is billed, so a keyed session's budget figures are not
+tamper-proof against the child. A fresh session, including the one after `session-lost`, starts
+from zero. A call that ends without a result message (a park, a timeout, a crash) reported
+nothing and is billed nothing, and it leaves the baseline as it was, so the next resumed
+call's difference includes what the interrupted turn spent. A resumed call with no readable
+baseline journals `lifecycle session-baseline-missing` and is billed its own requests (each
+assistant message's usage, once per request), which leaves out the side-task requests only
+`modelUsage` reports; its cost is the reported total scaled by its share of the reported
+tokens. The returned usage, the budget folds and the journaled usage event all get the
+billed figure. The baseline never enters the child's config dir.
+`conduit session drop <flow> <station> <key part>...` removes a key's id and files, and
+is refused while an invocation holds the key.
 
 ## Network posture: full egress in v1
 

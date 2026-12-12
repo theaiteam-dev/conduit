@@ -102,6 +102,12 @@ export type StationKind = 'deterministic' | 'transform' | 'harness' | 'subflow';
  * The `effectful` flag distinguishes pure (replayable) from effectful
  * (billed call or irreversible side-effect) stations.
  */
+/** A harness station's keyed session (issue #180). */
+export interface HarnessSessionConfig {
+  /** One entry per key part, each a list of '$.'-rooted JSON path alternatives. */
+  key: Array<{ json_path: string[] }>;
+}
+
 export interface StationConfig {
   /** Execution kind — determines which worker runtime handles this station. */
   kind: StationKind;
@@ -280,6 +286,15 @@ export interface StationConfig {
    * promptTemplateVersion (computeAgentAwarePromptTemplateVersion).
    */
   agent?: string;
+  /**
+   * Keyed session for a `kind: harness` station on the `agent-sdk` adapter
+   * (issue #180), from `worker.session`. Each key part lists '$.'-rooted JSON
+   * path alternatives, read against the station's first declared input; the
+   * first that resolves to a non-empty scalar is the part's value, as for an
+   * ingress `run_key`. Absent when undeclared: every invocation is a fresh
+   * session.
+   */
+  session?: HarnessSessionConfig;
   /**
    * Absolute path to the child flow.yaml for a `kind: subflow` station
    * (the original multi-flow engine work, flow-as-station composition) — required for subflow stations,

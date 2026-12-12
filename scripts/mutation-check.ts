@@ -174,6 +174,24 @@ const MUTANTS: Mutant[] = [
       "message's `usage`, which can be a quarter of the session's tokens.",
   },
   {
+    // Not a fold site: the line that turns a resumed keyed session's result
+    // (the CLI's running totals, every earlier invocation included) into what
+    // this call added, before the usage event and buildKnownUsage read it
+    // (issue #180). Without it nothing breaks a type or a journal row.
+    id: 'agent-sdk-resumed-session-difference',
+    file: 'src/worker/harness-adapter-agent-sdk.ts',
+    find: 'm = billing.baseline !== undefined ? billSinceBaseline(m, billing.baseline) : billing.own.bill(m);',
+    replace: '/* MUTATION-CHECK: resumed-session difference deleted */',
+    guards: [
+      'src/controller/executor-harness-session.test.ts',
+      'src/worker/harness-adapter-agent-sdk-session-billing.test.ts',
+    ],
+    why:
+      'every resumed call of a keyed agent-sdk session is billed the whole ' +
+      "session again, so the run and wave budgets over-count by the session's " +
+      'age and trip on spend that was already counted.',
+  },
+  {
     // Not a fold site: the term trackingAdapter adds to tokensSpent for a
     // transform call's cache reads. With a cache split, `inputTokens` is
     // uncached input, so dropping the term breaks no type and no journal row

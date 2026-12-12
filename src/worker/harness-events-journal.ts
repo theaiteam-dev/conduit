@@ -141,6 +141,7 @@ export function harnessEventRow(
         tokens: event.tokens,
         breakdown: event.breakdown,
         ...(event.costUsd !== undefined ? { costUsd: event.costUsd } : {}),
+        ...(event.contextTokens !== undefined ? { contextTokens: event.contextTokens } : {}),
       };
     case 'rate-limit':
       return {
@@ -228,6 +229,7 @@ export function formatHarnessEvent(row: StoredHarnessEvent): string {
     case 'usage':
       if (row.tokens !== null) parts.push(`tokens=${row.tokens}`);
       if (row.costUsd !== null) parts.push(`cost=$${row.costUsd}`);
+      if (row.contextTokens !== null) parts.push(`context=${row.contextTokens}`);
       break;
     case 'rate-limit':
       if (row.rateLimitStatus !== null) parts.push(`status=${renderHarnessString(row.rateLimitStatus)}`);
