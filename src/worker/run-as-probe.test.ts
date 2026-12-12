@@ -159,3 +159,38 @@ describe('the end-to-end probe helpers (issue #181)', () => {
     expect(procAlive(1, () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); })).toBe(true);
   });
 });
+
+describe('checkRunAs: the session directory a keyed station needs (issue #182)', () => {
+  it('passes, saying the session directory was verified, when a store root is given and works', async () => {
+    const seen: Array<{ root: string; uid: number }> = [];
+    const result = await checkRunAs('conduit-agent', host({
+      sessionsRoot: '/data/harness-sessions',
+      sessionStore: (root, spec) => {
+        seen.push({ root, uid: spec.user.uid });
+        return undefined;
+      },
+    }));
+    expect(result).toEqual({ ok: true, detail: 'conduit-agent (uid 1001, gid 1001): switch, cgroup kill and session directory verified' });
+    expect(seen).toEqual([{ root: '/data/harness-sessions', uid: 1001 }]);
+  });
+
+  it('names the login, the store and the reason when the session directory cannot be set up', async () => {
+    const result = await checkRunAs('conduit-agent', host({
+      sessionsRoot: '/data/harness-sessions',
+      sessionStore: () => "could not use the session directory as 'conduit-agent' (exit 1: permission denied)",
+    }));
+    expect(result).toEqual({
+      ok: false,
+      reason:
+        "a keyed session (worker.session.key) cannot be kept for 'conduit-agent' in /data/harness-sessions: " +
+        "could not use the session directory as 'conduit-agent' (exit 1: permission denied)",
+    });
+  });
+
+  it('does not check the session directory without a store root (an in-memory state DB)', async () => {
+    let called = false;
+    const result = await checkRunAs('conduit-agent', host({ sessionStore: () => ((called = true), undefined) }));
+    expect(result.ok).toBe(true);
+    expect(called).toBe(false);
+  });
+});
