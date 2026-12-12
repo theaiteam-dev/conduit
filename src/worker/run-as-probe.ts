@@ -235,6 +235,14 @@ export interface SwitchCapsProbeDeps {
   childStatus?: () => string;
 }
 
+/** Why a spawned child's run failed: its stderr when it wrote some, else the spawn error (a timeout), else its exit status or signal. */
+export function childFailure(result: { stderr?: Buffer | null; error?: Error; status?: number | null; signal?: string | null }): string {
+  const stderr = printable(result.stderr?.toString('utf8') ?? '');
+  if (stderr !== '') return stderr;
+  if (result.error !== undefined) return printable(String(result.error));
+  return result.signal ? `killed by ${result.signal}` : `exit ${String(result.status)}`;
+}
+
 /** A child's status, read by `cat` started with the switch capabilities raised, through the same helper the station's spawn uses. */
 function keptChildStatus(): string {
   const result = withSwitchCapabilities(
@@ -243,7 +251,7 @@ function keptChildStatus(): string {
     'switch_caps',
   );
   if (result.status !== 0) {
-    throw new Error(`a child started with the switch capabilities could not read its status (${printable(result.stderr?.toString('utf8') ?? String(result.error))})`);
+    throw new Error(`a child started with the switch capabilities could not read its status (${childFailure(result)})`);
   }
   return result.stdout.toString('utf8');
 }

@@ -35,6 +35,11 @@ describe('explain shows worker.switch_caps (issue #191)', () => {
     expect(lines.filter((line) => /\bother\b/.test(line) && line.includes('switch_caps')).length).toBe(0);
   });
 
+  it.each(MODES)('%s: shows the key on a keyed station that has no command', (_mode, opts) => {
+    const bare: StationConfig = { kind: 'deterministic', effectful: false, wip: 1, inputs: [], outputs: [], switch_caps: 'keep' };
+    expect(renderFlow(makeFlow({ bare }), opts)).toContain('switch_caps=keep');
+  });
+
   it.each(MODES)('%s: a flow without the key does not mention it', (_mode, opts) => {
     expect(renderFlow(makeFlow({ a: deterministic() }), opts)).not.toContain('switch_caps');
   });

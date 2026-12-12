@@ -5,7 +5,7 @@
  * suite runs the real check in the engine image.
  */
 import { describe, it, expect } from 'bun:test';
-import { checkSwitchCaps } from './run-as-probe';
+import { checkSwitchCaps, childFailure } from './run-as-probe';
 import { SWITCH_CAPS_MISSING } from './run-as';
 import { buildSwitchCapsProbe, flowSwitchCapsStations } from '../cli/main';
 import type { FlowConfig } from '../types/kernel';
@@ -70,5 +70,18 @@ describe('the doctor probe for switch_caps (issue #191)', () => {
   it('passes with the check detail', async () => {
     const probe = buildSwitchCapsProbe(['a'], () => ({ ok: true, detail: 'fine' }));
     expect(await probe.check()).toEqual({ ok: true, detail: "station 'a' keeps the switch capabilities: fine" });
+  });
+});
+
+describe('childFailure (issue #191)', () => {
+  it('keeps the stderr the child wrote', () => {
+    expect(childFailure({ stderr: Buffer.from('boom\n'), error: new Error('ETIMEDOUT') })).toBe('boom');
+  });
+  it('names the spawn error when stderr is empty, as for a timeout', () => {
+    expect(childFailure({ stderr: Buffer.from(''), error: new Error('spawnSync /bin/cat ETIMEDOUT') })).toContain('ETIMEDOUT');
+  });
+  it('falls back to the signal or the exit status', () => {
+    expect(childFailure({ stderr: Buffer.from(''), signal: 'SIGKILL' })).toBe('killed by SIGKILL');
+    expect(childFailure({ stderr: null, status: 2 })).toBe('exit 2');
   });
 });

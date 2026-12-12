@@ -194,7 +194,9 @@ function renderNode(
   if (station.fan_in !== undefined) markers.push(`(fan-in: ${describeFanIn(station.fan_in)})`);
 
   if (isNoWorker(station)) {
-    return pre + [pad(id, idW), ...markers].join('  ');
+    const bare = [pad(id, idW), ...markers];
+    if (station.switch_caps !== undefined) bare.push(SWITCH_CAPS_NOTE);
+    return pre + bare.join('  ');
   }
 
   const cells = [pad(id, idW), pad(`[${station.kind}]`, kindW)];

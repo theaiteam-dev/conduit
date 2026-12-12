@@ -851,15 +851,20 @@ and each shows `CapAmb` zero.
 
 **What the station's process holds.** `CAP_SETUID` and `CAP_SETGID` in its ambient,
 permitted and effective sets. Its inheritable and bounding sets are the kernel's, and it keeps
-`no_new_privs` when the kernel has it. It holds nothing the kernel does not.
+`no_new_privs` when the kernel has it. Beyond the kernel's own permitted and inheritable sets,
+it holds only the two capabilities above; its ambient set holds them although the kernel's does not.
 
 **What it is trusted with.** The station can become any user, root included; with the
 recommended `--bounding-set=-all,+setuid,+setgid`, a process that becomes root holds at most
 those two capabilities. It runs as the kernel's user until it switches, with everything that
 user can read and write. Its own code is responsible for dropping both capabilities before it
-starts anything untrusted: `setpriv --inh-caps=-all --ambient-caps=-all` does that, and
-`--no-new-privs` stops the child gaining any back. A keyed station that execs an untrusted
-program without dropping them hands that program the power to become any user. Put the key on
+starts anything untrusted. For a station that runs as a non-root user, `setpriv
+--inh-caps=-all --ambient-caps=-all` does that, and `--no-new-privs` stops the child gaining
+any back. That recipe is not enough for a station that is root: an exec as root takes the new
+permitted set from the bounding set, which still holds both, so a root station must switch to
+a non-root user before it execs anything untrusted (a switch to a non-root uid clears the
+permitted and effective sets). A keyed station that execs an untrusted program without
+dropping them hands that program the power to become any user. Put the key on
 as few stations as possible, and keep their commands fixed in the flow.
 
 **When the kernel does not hold them.** Before the first attempt, and before an effectful
