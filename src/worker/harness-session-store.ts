@@ -402,10 +402,14 @@ function openRunAsParent(dir: string): number {
     if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
   }
   const fd = openSync(parent, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
-  const st = fstatSync(fd);
-  if (!st.isDirectory() || st.uid !== (process.getuid?.() ?? -1)) {
+  try {
+    const st = fstatSync(fd);
+    if (!st.isDirectory() || st.uid !== (process.getuid?.() ?? -1)) {
+      throw runAsFailure(`'${parent}' is not a directory owned by the kernel's user`);
+    }
+  } catch (err) {
     closeSync(fd);
-    throw runAsFailure(`'${parent}' is not a directory owned by the kernel's user`);
+    throw err;
   }
   return fd;
 }
@@ -522,9 +526,9 @@ export function persistRunAsSession(
   if (!isValidSessionId(sessionId)) return false;
   const baseline = join(dir, RUN_AS_BASELINE_FILE);
   const pending = baselineText !== undefined ? `${baseline}.new-${randomBytes(6).toString('hex')}` : undefined;
-  if (pending !== undefined) writeFileSync(pending, baselineText!, { mode: 0o600, flag: 'wx' });
   let result: { status: number | null; stderr: string };
   try {
+    if (pending !== undefined) writeFileSync(pending, baselineText!, { mode: 0o600, flag: 'wx' });
     result = runHelper(dir, spec, ['persist', String(spec.user.uid), sessionId, configDir]);
   } catch (err) {
     if (pending !== undefined) rmSync(pending, { force: true });
