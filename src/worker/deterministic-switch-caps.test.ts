@@ -111,4 +111,24 @@ describe('runDeterministic with keepSwitchCaps (issue #191)', () => {
     expect(existsSync(marker)).toBe(false);
     expect(ambient.size).toBe(0);
   });
+
+  it('lowers what it raised, and lets the error out, when the spawn itself fails', async () => {
+    const { ops, log, ambient } = fakeOps([CAP_SETUID, CAP_SETGID]);
+    const missing = join(dir, 'no-such-binary');
+    let caught: unknown;
+    let result: { ok: boolean } | undefined;
+    try {
+      result = await runDeterministic(
+        { command: missing, args: [] },
+        { allowlist: [missing], cwd: dir, containment: processGroup, keepSwitchCaps: true, ambientOps: ops },
+      );
+    } catch (err) {
+      caught = err;
+    }
+    // Either the spawn throws or the run reports failure; in both cases nothing stays raised.
+    expect(caught !== undefined || result?.ok === false).toBe(true);
+    expect(log.filter((l) => l.startsWith('raise')).length).toBe(2);
+    expect(log.filter((l) => l.startsWith('lower')).length).toBe(2);
+    expect(ambient.size).toBe(0);
+  });
 });

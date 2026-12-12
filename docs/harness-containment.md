@@ -843,9 +843,9 @@ station holds the power.
 `withSwitchCapabilities`, the same helper the `run_as` switch uses: both capabilities are raised
 into the ambient set of the kernel thread that spawns, `Bun.spawn` creates the child, and both
 are lowered again before the call returns. The raise, the spawn and the lower are one
-synchronous call, and the kernel's other spawns are made by the same thread, so no other child
-can start while they are raised. A keyed station is never sent to the worker pool, whose
-processes start without them. The container suite starts a second deterministic station, a
+synchronous call, so nothing else runs on that thread between the raise and the lower. Ambient
+capabilities belong to the thread that raised them, so a child started from any other thread
+never inherits them. A keyed station is never sent to the worker pool, whose processes start without them. The container suite starts a second deterministic station, a
 harness child through the harness spawn path, and a transform call while a keyed station runs,
 and each shows `CapAmb` zero.
 

@@ -1015,8 +1015,8 @@ any other value (`INVALID_SWITCH_CAPS`), the key on any other kind of station or
 effectful station's outbox intent, the executor checks that the kernel holds both in its permitted
 and inheritable sets; otherwise the card holds with a sentence naming the station and what is
 missing, and no attempt is spent. The spawn raises both into the kernel thread's ambient set,
-creates the child and lowers them again in one synchronous call, so that station's process, and
-no other child, starts with both in its ambient, permitted and effective sets; its inheritable and
+creates the child and lowers them again in one synchronous call. Ambient capabilities belong to
+the thread that raised them, so that station's process, and no other child, starts with both in its ambient, permitted and effective sets; its inheritable and
 bounding sets and `no_new_privs` are the kernel's. A raise that fails at the spawn holds the card
 the same way and discards the unfired intent. Such a station is never sent to the worker pool. Its
 command can become any user and is responsible for dropping both before it runs anything
