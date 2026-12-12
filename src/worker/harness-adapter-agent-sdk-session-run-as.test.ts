@@ -33,6 +33,8 @@ import { setRunAsHelperForTesting, type RunAsHelper, type RunAsSpec } from './ru
 
 const unavailable = process.platform !== 'linux' ? `run_as sessions need Linux, and this is ${process.platform}` : undefined;
 if (unavailable !== undefined) process.stderr.write(`harness-adapter-agent-sdk-session-run-as.test.ts: skipping: ${unavailable}\n`);
+const isRoot = (process.getuid?.() ?? 0) === 0;
+const itNotRoot = isRoot ? it.skip : it;
 const describeLinux = unavailable === undefined ? describe : describe.skip;
 
 const containment = { mechanism: 'process-group', reason: 'unit test' } as const;
@@ -222,8 +224,8 @@ describeLinux(`issue #182: keyed agent-sdk sessions under run_as${unavailable !=
     expect(phases(events)).toContain('session-lost');
   });
 
-  it('starts fresh with session-lost, with nothing half-staged, when the stage fails partway', async () => {
-    if ((process.getuid?.() ?? 0) === 0) return; // root reads a mode-000 directory; the CI runner and the image are not root
+  // Root reads a mode-000 directory, so the stage would not fail: skipped there, with the runner and the image not being root.
+  itNotRoot('starts fresh with session-lost, with nothing half-staged, when the stage fails partway', async () => {
     ensureRunAsSessionSlot(storeDir, spec);
     const cli = fakeCli();
     const adapter = adapterFor(cli.query);

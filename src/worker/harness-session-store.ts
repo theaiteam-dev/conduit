@@ -459,7 +459,8 @@ export function ensureRunAsSessionSlot(dir: string, spec: RunAsSpec): string {
     if (lstatSync(slot, { throwIfNoEntry: false }) === undefined) {
       withParentOpen(fd, () => ensureRunAsOwnedDirs(spec, [slot], { exclusive: true, within: parent }));
     } else {
-      if ((fstatSync(fd).mode & 0o7777) !== RUN_AS_PARENT_MODE) fchmodKeepingSetgid(fd, RUN_AS_PARENT_MODE);
+      // setgid is kept as it is (fchmodKeepingSetgid), so it is not drift; the other special bits are.
+      if ((fstatSync(fd).mode & 0o5777) !== RUN_AS_PARENT_MODE) fchmodKeepingSetgid(fd, RUN_AS_PARENT_MODE);
       ensureRunAsOwnedDirs(spec, [slot], { within: parent });
     }
   } finally {
