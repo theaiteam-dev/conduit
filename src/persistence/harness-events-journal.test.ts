@@ -243,3 +243,44 @@ describe('migration from a journal written before issue #71', () => {
     }
   });
 });
+
+describe('harness_events.context_tokens (issue #180)', () => {
+  it('round-trips a usage row\'s context size, and reads NULL where none was recorded', () => {
+    const db = memDb();
+    try {
+      db.appendHarnessEvent(
+        row({
+          seq: 0,
+          kind: 'usage',
+          tokens: 120,
+          breakdown: { inputTokens: 10, outputTokens: 20, cacheReadInputTokens: 60, cacheCreationInputTokens: 30 },
+          contextTokens: 95,
+        }),
+      );
+      db.appendHarnessEvent(row({ seq: 1, kind: 'usage', tokens: 1 }));
+      const [withContext, without] = db.getHarnessEventsForRun('r1', 'c1');
+      expect(withContext!.contextTokens).toBe(95);
+      expect(without!.contextTokens).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('adds the column to a journal whose harness_events table predates it, keeping its rows', () => {
+    const journalPath = join(dir, 'journal.sqlite');
+    const first = openConduitDB({ stateDbPath: join(dir, 'state.sqlite'), journalDbPath: journalPath });
+    first.appendHarnessEvent(row({ seq: 0, kind: 'lifecycle', phase: 'start' }));
+    first.close();
+    const raw = new Database(journalPath);
+    raw.exec('ALTER TABLE harness_events DROP COLUMN context_tokens');
+    raw.close();
+
+    const reopened = openConduitDB({ stateDbPath: join(dir, 'state.sqlite'), journalDbPath: journalPath });
+    try {
+      reopened.appendHarnessEvent(row({ seq: 1, kind: 'usage', tokens: 5, contextTokens: 4 }));
+      expect(reopened.getHarnessEventsForRun('r1', 'c1').map((r) => r.contextTokens)).toEqual([null, 4]);
+    } finally {
+      reopened.close();
+    }
+  });
+});

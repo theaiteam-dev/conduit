@@ -993,7 +993,9 @@ before the exec, and the call fails as a spawn failure does. Each overlapped spa
 may set `CONDUIT_HARNESS_USER` for every adapter; the station's value wins. The loader rejects a
 value that is not a login name (`INVALID_RUN_AS`), `run_as` on a station that is not a harness
 station (`RUN_AS_REQUIRES_HARNESS`), and an adapter without `canRunAs`
-(`HARNESS_ADAPTER_CANNOT_RUN_AS`). Before the first attempt the executor checks the login, the
+(`HARNESS_ADAPTER_CANNOT_RUN_AS`). `run_as` together with `worker.session.key` is not
+supported yet (issue #182): the loader rejects it (`HARNESS_SESSION_RUN_AS_UNSUPPORTED`) and the
+executor holds such a card before invoking. Before the first attempt the executor checks the login, the
 kernel's `CAP_SETUID` and `CAP_SETGID`, cgroup containment, and that every declared output lies
 inside the card's owned paths, then gives the owned paths to the login's primary group (an owned path may not be the project
 root or contain the kernel's state or journal database),
@@ -1042,6 +1044,35 @@ to its batch. `conduit run status` reports busy time per station and in total as
 call intervals, and waited card-time over overlapped calls as, at each moment, the largest
 `ready_waiting` among the calls running then. A span without `started_at_ms`, including every
 span of a journal written before overlap existed, adds its full duration.
+
+### Keyed harness sessions (issue #180)
+
+A `kind: harness` station on the `agent-sdk` adapter may declare `worker.session.key`, a
+non-empty list of JSON paths into the station's first declared input. The loader rejects it
+on any other adapter, naming the adapter, on a station with `overlap: true`, in a flow
+with no `flow:` name, and, until issue #182, on a station whose child runs as another user
+through `worker.run_as` or `CONDUIT_HARNESS_USER` (`HARNESS_SESSION_RUN_AS_UNSUPPORTED`). The key's resolved values, with the flow name and station id, name one
+session. An invocation with a key continues that session's conversation: the kernel stores
+the session id in the state DB and the session's transcript next to it, and passes both to
+the next invocation with the same key. At most one invocation uses a key at a time; an
+invocation that cannot take the key within its call timeout plus 60 seconds, or whose key
+does not resolve, holds the card. A keyed call always runs with a run-scoped Claude
+configuration directory. When the stored transcript is missing or the CLI refuses it, the
+call starts a fresh session, journals a `lifecycle session-lost` event and continues. A
+rate-limit park does not end a session: the re-invocation resumes it. A re-invoked call,
+after a park or a failed attempt, sends its prompt again into the resumed session, which
+already holds the earlier attempt's turn, so a keyed station's prompt must tolerate being
+seen twice. A call whose session the kernel could not store journals `lifecycle
+session-not-kept`, keeps the previously stored session, and keeps its own outcome. A resumed
+call is billed what it added to the session: the CLI's reported session totals minus the
+totals already billed, which the kernel stores with the session, per model, token class and
+cost, floored at zero. A call that ends without reporting totals is billed nothing and leaves
+the stored totals unchanged, so the next resumed call bills what it spent. Without stored
+totals a resumed call is billed its own requests and journals `lifecycle
+session-baseline-missing`. Sessions are not part
+of the binding stamp, and a checkpoint skip on resume does not invoke the harness or touch
+the session. `conduit session drop` removes a key's session. Storage and readers are in
+[`docs/harness-containment.md`](docs/harness-containment.md).
 
 ### The atomic claim (rev-1 C6)
 deps + WIP + worker-slot must become true at a **single linearization point**. They live

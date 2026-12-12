@@ -58,6 +58,14 @@ export type HarnessEventBody =
       tokens: number;
       breakdown: UsageBreakdown;
       costUsd?: number;
+      /**
+       * Issue #180: the context size of the invocation's last main-thread
+       * request, in tokens (its uncached input plus cache reads plus cache
+       * writes). It is what the next request would start from, so a flow can
+       * end a session that has grown large. Absent when the adapter did not
+       * see a main-thread request with usage.
+       */
+      contextTokens?: number;
     }
   /**
    * The per-call gate's answer for one tool call (issue #21). Emitted for every
@@ -78,11 +86,23 @@ export type HarnessEventBody =
   | {
       type: 'lifecycle';
       /**
-       * `start` precedes the spawn; exactly one of the other three closes the
-       * call. `end` covers every exit that was not a timeout kill, including a
-       * nonzero exit and a runner that threw before reporting one.
+       * `start` precedes the spawn; exactly one of `end`, `timeout` and
+       * `idle-timeout` closes the call. `end` covers every exit that was not a
+       * timeout kill, including a nonzero exit and a runner that threw before
+       * reporting one. `session-lost` (issue #180) says a keyed session could
+       * not be resumed (its stored transcript was missing, or the CLI refused
+       * the id) and the call went on in a fresh session. When the CLI refused
+       * it, the refused process's `start` and `end` precede it and the fresh
+       * session's `start` follows it, under the same invocation.
+       * `session-not-kept` (issue #180) follows the closing phase when the
+       * session the call ran in could not be stored for its key (the copy
+       * failed, or no regular transcript was found for the id), so the key's
+       * next call resumes the session stored before this one.
+       * `session-baseline-missing` (issue #180) precedes `start` when a
+       * resumed session has no readable billing baseline, so the call is
+       * billed from its own requests rather than the CLI's session totals.
        */
-      phase: 'start' | 'end' | 'timeout' | 'idle-timeout';
+      phase: 'start' | 'end' | 'timeout' | 'idle-timeout' | 'session-lost' | 'session-not-kept' | 'session-baseline-missing';
       /** On `end`, when the process reported one. */
       exitCode?: number;
     };

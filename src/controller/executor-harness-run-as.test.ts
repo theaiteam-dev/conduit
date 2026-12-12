@@ -50,10 +50,10 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function fakeHarness(opts: { canRunAs?: boolean; runAs?: string }): { adapter: HarnessAdapter; calls: HarnessInvocation[] } {
+function fakeHarness(opts: { canRunAs?: boolean; runAs?: string; name?: string }): { adapter: HarnessAdapter; calls: HarnessInvocation[] } {
   const calls: HarnessInvocation[] = [];
   const adapter: HarnessAdapter = {
-    name: 'fake-harness',
+    name: opts.name ?? 'fake-harness',
     reportsUsage: true,
     canRestrictTools: true,
     ...(opts.canRunAs !== undefined ? { canRunAs: opts.canRunAs } : {}),
@@ -203,5 +203,56 @@ describe('issue #181: run_as through the executor', () => {
     expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('hold');
     expect(calls).toHaveLength(0);
     expect(getIntentStatus(db.getStateDb(), '1:entry:coder:0')).toBe('none');
+  });
+});
+
+describe('issue #182: a keyed session under run_as', () => {
+  it('holds before invoking, naming both settings, when a flow loaded without the registry reaches an engine default', async () => {
+    db = openDb();
+    const { adapter, calls } = fakeHarness({ name: 'agent-sdk', canRunAs: true, runAs: ABSENT_LOGIN });
+    const registry = createHarnessRegistry([adapter]);
+    mkdirSync(join(dir, 'prompts'), { recursive: true });
+    writeFileSync(join(dir, 'prompts', 'coder.md'), 'TASK: {{task.json}}');
+    writeFileSync(join(dir, 'task.json'), '{"task":"build"}');
+    writeFileSync(
+      join(dir, 'flow.yaml'),
+      `
+flow: run-as-session
+project_root: .
+flow_version: 1
+budgets:
+  run: { wall_clock_minutes: 10, max_tokens: 100000 }
+  per_card: { max_execution_attempts: 2 }
+  liveness: { no_progress_minutes: 3 }
+terminal_lanes: [done, scrap, hold]
+stations:
+  - id: coder
+    worker:
+      kind: harness
+      harness: agent-sdk
+      model: sonnet
+      prompt_file: prompts/coder.md
+      prompt_version: "1"
+      tools: [Read, Write, Bash]
+      session:
+        key: ["$.task"]
+      output_schema:
+        fields:
+          - { name: summary, type: string, required: true }
+    inputs: [task.json]
+    outputs: [result.json]
+    next: done
+`,
+    );
+    // Loaded without the registry, so the loader cannot see the engine default and the executor must refuse.
+    const loaded = loadFlow(join(dir, 'flow.yaml'));
+    if (!loaded.ok) throw new Error(`fixture flow invalid: ${JSON.stringify(loaded.errors)}`);
+    await run(loaded.flow, registry);
+
+    expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('hold');
+    expect(calls).toHaveLength(0);
+    expect(terminalReasons(db).join('\n')).toContain(
+      `harness station 'coder' cannot run its child as '${ABSENT_LOGIN}': worker.session.key and run_as together are not supported yet`,
+    );
   });
 });
