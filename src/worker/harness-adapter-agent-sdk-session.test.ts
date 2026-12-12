@@ -10,7 +10,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import {
-  appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
+  appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -39,13 +39,25 @@ interface FakeCliOptions {
 }
 
 /** One fake CLI process per `query()` call. Records the options of each. */
-function fakeCli(opts: FakeCliOptions = {}): { query: AgentSdkQueryFn; seen: Options[]; configDirs: string[] } {
+function fakeCli(opts: FakeCliOptions = {}): {
+  query: AgentSdkQueryFn;
+  seen: Options[];
+  configDirs: string[];
+  /** Every file and directory under each call's config dir `projects/`, as the call found it. */
+  stagedAtStart: string[][];
+} {
   const seen: Options[] = [];
   const configDirs: string[] = [];
+  const stagedAtStart: string[][] = [];
   const query: AgentSdkQueryFn = ({ prompt, options }) => {
     seen.push(options);
     const configDir = options.env!.CLAUDE_CONFIG_DIR!;
     configDirs.push(configDir);
+    stagedAtStart.push(
+      existsSync(join(configDir, 'projects'))
+        ? (readdirSync(join(configDir, 'projects'), { recursive: true }) as string[]).map(String)
+        : [],
+    );
     const slugDir = join(configDir, 'projects', options.cwd!.replace(/[^A-Za-z0-9]/g, '-'));
     async function* run(): AsyncGenerator<Msg, void> {
       if (opts.failFresh === true && options.resume === undefined) throw new Error('Claude Code process exited with code 1: fresh start failed');
@@ -116,7 +128,7 @@ function fakeCli(opts: FakeCliOptions = {}): { query: AgentSdkQueryFn; seen: Opt
       },
     };
   };
-  return { query, seen, configDirs };
+  return { query, seen, configDirs, stagedAtStart };
 }
 
 function resultFor(sessionId: string, answer: string): Msg {
@@ -253,6 +265,65 @@ describe('agent-sdk keyed session: a session that cannot be resumed (issue #180)
     expect(second.reported[0]).not.toBe(oldId);
     expect(storedSessionPresent(storeDir, second.reported[0]!)).toBe(true);
   });
+
+  it('starts fresh, emits session-lost and succeeds when the stored session entry is a file, not a directory', async () => {
+    // The presence lookup throws ENOTDIR on such a store. It must take the fresh-session path, not fail the call.
+    const cli = fakeCli();
+    const oldId = randomUUID();
+    writeFileSync(join(storeDir, 'session'), 'not a directory');
+
+    const events: HarnessEvent[] = [];
+    const second = binding(oldId);
+    const out = await adapterFor(cli.query).invoke(call('repeat the word', second.session, events));
+    expect('tokens' in out.usage).toBe(true);
+    expect(cli.seen[0]!.resume).toBeUndefined();
+    expect(events.filter((e) => e.type === 'lifecycle').map((e) => (e as { phase: string }).phase)).toEqual([
+      'session-lost', 'start', 'end',
+    ]);
+    expect(second.reported).toHaveLength(1);
+    expect(storedSessionPresent(storeDir, second.reported[0]!)).toBe(true);
+  });
+
+  // chmod 0o000 does not stop root from reading a directory, so as root the copy would not fail.
+  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+  it.skipIf(isRoot)(
+    'starts fresh with nothing partly staged when copying the stored session in fails',
+    async () => {
+      const cli = fakeCli();
+      const first = binding();
+      await adapterFor(cli.query).invoke(call('remember zebra', first.session));
+      const oldId = first.reported[0]!;
+      // An unreadable directory beside the transcript: the copy creates part of the tree, then throws on it.
+      const projects = join(storeDir, 'session', 'projects');
+      const slugName = readdirSync(projects)[0]!;
+      const locked = join(projects, slugName, 'locked');
+      mkdirSync(locked);
+      writeFileSync(join(locked, 'note.txt'), 'x');
+      chmodSync(locked, 0o000);
+      try {
+        const events: HarnessEvent[] = [];
+        const second = binding(oldId);
+        const out = await adapterFor(cli.query).invoke(call('repeat the word', second.session, events));
+        expect('tokens' in out.usage).toBe(true);
+        expect(cli.seen[1]!.resume).toBeUndefined();
+        // The CLI found an empty projects/ tree: no transcript or directory from the failed copy was left.
+        expect(cli.stagedAtStart[1]).toEqual([]);
+        expect(events.filter((e) => e.type === 'lifecycle').map((e) => (e as { phase: string }).phase)).toEqual([
+          'session-lost', 'start', 'end',
+        ]);
+        expect(lastAnswer(events)).toBe('I do not know');
+        expect(second.reported).toHaveLength(1);
+        expect(second.reported[0]).not.toBe(oldId);
+      } finally {
+        // The next copy-back moves the old session aside, so the locked directory may now be under session.old-*.
+        for (const entry of readdirSync(storeDir)) {
+          const moved = join(storeDir, entry, 'projects', slugName, 'locked');
+          if (existsSync(moved)) chmodSync(moved, 0o700);
+        }
+      }
+    },
+  );
 
   it('retries once in a fresh session when the CLI refuses the stored id, keeping the event numbering', async () => {
     const setup = fakeCli();

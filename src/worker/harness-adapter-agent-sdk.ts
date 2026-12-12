@@ -294,14 +294,15 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         let resumeId: string | undefined;
         if (session?.resumeId !== undefined) {
           let staged = false;
-          if (storedSessionPresent(session.storeDir, session.resumeId)) {
-            try {
+          try {
+            // Inside the try: a store whose `session` entry is not a directory makes the lookup throw.
+            if (storedSessionPresent(session.storeDir, session.resumeId)) {
               stageStoredSession(session.storeDir, configDir!);
               staged = true;
-            } catch {
-              // A copy that failed leaves part of the session in the config dir: remove it, and start fresh.
-              rmSync(join(configDir!, 'projects'), { recursive: true, force: true });
             }
+          } catch {
+            // A copy that failed leaves part of the session in the config dir: remove it, and start fresh.
+            rmSync(join(configDir!, 'projects'), { recursive: true, force: true });
           }
           if (staged) {
             resumeId = session.resumeId;
