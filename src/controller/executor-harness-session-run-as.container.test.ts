@@ -427,7 +427,7 @@ describeRunAs(`issue #182: keyed sessions under run_as in the engine image${unav
       encoding: 'utf8',
       timeout: 60_000,
     });
-    expect(r.stderr).toContain('nothing was dropped');
+    expect(r.stderr).toContain('some files may already be gone');
     expect(r.stderr).toContain('CAP_SETUID');
     expect(r.status).toBe(1);
     db = openConduitDB({ stateDbPath: join(dataDir, 'conduit.sqlite'), journalDbPath: join(dataDir, 'journal.sqlite') });

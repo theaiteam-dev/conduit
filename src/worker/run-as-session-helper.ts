@@ -240,7 +240,16 @@ export function recoverSlot(slotFd: number, deps: AnchoredDeps = {}): void {
           .map((n) => ({ n, t: lstatAt(slotFd, n)?.mtimeMs ?? 0 }))
           .sort((a, b) => b.t - a.t)[0]?.n;
   if (keep !== undefined) renameSync(at(slotFd, keep), at(slotFd, SESSION_SUBDIR));
-  for (const n of leftovers) if (n !== keep) removeAt(slotFd, n, deps);
+  // Obsolete trees go on a best-effort basis: one the helper cannot remove (an unreadable directory the
+  // child left) must not stop a call from using the session that is in place.
+  for (const n of leftovers) {
+    if (n === keep) continue;
+    try {
+      removeAt(slotFd, n, deps);
+    } catch {
+      /* tried again on the next call */
+    }
+  }
 }
 
 /** Whether `projectsFd` has a project slug holding `<id>.jsonl` as a regular file. */
@@ -285,7 +294,15 @@ export function stageSession(slotFd: number, configFd: number, sessionId: string
         }
         throw err;
       }
-      closeSync(dst);
+      try {
+        // The transcript may have gone after the look above; copying nothing is not a staged session.
+        if (!holdsTranscript(dst, sessionId, deps)) {
+          removeAt(configFd, PROJECTS_DIR, deps);
+          return 'absent';
+        }
+      } finally {
+        closeSync(dst);
+      }
       return 'staged';
     } finally {
       closeSync(projectsFd);

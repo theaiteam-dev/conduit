@@ -1069,8 +1069,9 @@ kernel's as the login that owns it, whatever its name or type (`rm -rf` as that 
 removes a link, not what it points at), then the rest of the key's directory. It reads
 `run-as/` again after each pass, and fails with a sentence if entries are still appearing
 after four. That needs `CAP_SETUID` and `CAP_SETGID`,
-as the kernel has; a `session drop` run without them fails, says nothing was dropped, and
-leaves the stored id and the files as they were.
+as the kernel has; a `session drop` run without them fails and keeps the stored id. A key
+with more than one login's directory can lose some of its files before a removal fails, so
+the message says some files may already be gone and asks for the drop to be run again.
 
 ## Network posture: full egress in v1
 

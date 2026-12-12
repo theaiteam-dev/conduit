@@ -3000,10 +3000,12 @@ async function cmdSession(argv: string[], deps: CliDeps): Promise<number> {
       root === undefined ? undefined : () => removeHarnessSessionDir(harnessSessionDir(root, ref.flow, ref.station, ref.key)),
     );
   } catch (err) {
-    // Issue #182: a run_as login's files are removed as that login, which needs the switch capabilities. A
-    // removal that fails rolls the drop back, so the stored id and the files stay together.
+    // Issue #182: a run_as login's files are removed as that login, which needs the switch capabilities. The
+    // stored id is kept when a removal fails, but a key with more than one login's directory may have lost
+    // some of its files before the failure, so the message does not say the files are intact.
     deps.io.err(
-      `error: could not remove the session files of ${flowName}/${station} ${ref.key}, so nothing was dropped: ` +
+      `error: could not remove all the session files of ${flowName}/${station} ${ref.key}, so its stored id was ` +
+        `kept and some files may already be gone; run the drop again once this is fixed: ` +
         `${(err as Error).message.replace(/^run_as: /, '')}`,
     );
     return 1;

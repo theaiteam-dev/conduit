@@ -42,6 +42,10 @@ describe('harnessSessionsRoot', () => {
     expect(harnessSessionsRoot('')).toBeUndefined();
     expect(harnessSessionsRoot(undefined)).toBeUndefined();
   });
+
+  it('is absolute when the state DB path is relative', () => {
+    expect(harnessSessionsRoot('data/state.db')).toBe(join(process.cwd(), 'data', 'harness-sessions'));
+  });
 });
 
 describe('harnessSessionDir', () => {

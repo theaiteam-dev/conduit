@@ -345,6 +345,36 @@ describeLinux(`the run_as session helper's copies${unavailable !== undefined ? `
     expect(readdirSync(slot)).toEqual([]);
   });
 
+  itNotRoot('recoverSlot: an obsolete tree it cannot remove does not stop the session in place from being used', () => {
+    writeConfigSession();
+    persistSessionToSlot(dirFd(config), dirFd(slot), ID);
+    const stuck = join(slot, 'session.old-aaaa', 'locked');
+    mkdirSync(stuck, { recursive: true });
+    writeFileSync(join(stuck, 'f'), 'x');
+    chmodSync(stuck, 0o000);
+    try {
+      expect(() => recoverSlot(dirFd(slot))).not.toThrow();
+      expect(() => persistSessionToSlot(dirFd(config), dirFd(slot), ID)).not.toThrow();
+      expect(existsSync(join(slot, 'session', 'projects', SLUG, `${ID}.jsonl`))).toBe(true);
+    } finally {
+      chmodSync(stuck, 0o700);
+    }
+  });
+
+  it('stage: a transcript that goes between the look and the copy is absent, and nothing stays staged', () => {
+    writeConfigSession();
+    persistSessionToSlot(dirFd(config), dirFd(slot), ID);
+    const fresh = join(root, 'config4');
+    mkdirSync(fresh, { mode: 0o700 });
+    const deps: AnchoredDeps = {
+      beforeOpen: (parentFd, name) => {
+        if (name === `${ID}.jsonl`) rmSync(`/proc/self/fd/${parentFd}/${name}`);
+      },
+    };
+    expect(stageSession(dirFd(slot), dirFd(fresh), ID, deps)).toBe('absent');
+    expect(readdirSync(fresh)).toEqual([]);
+  });
+
   it('exits 3 for absent and 0 for done, through its command line', () => {
     const cwd = process.cwd();
     const errors: string[] = [];

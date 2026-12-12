@@ -61,7 +61,7 @@ import {
   chmodSync, closeSync, constants, existsSync, fchownSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync,
   readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync,
 } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   callRunAsHelper, ensureRunAsOwnedDirs, fchmodKeepingSetgid, removeRunAsOwnedTree, resolveRunAsByUid, RUN_AS_FAILED_CODE,
   type RunAsSpec,
@@ -95,7 +95,8 @@ export function isValidSessionId(id: string): boolean {
  */
 export function harnessSessionsRoot(stateDbFile: string | undefined): string | undefined {
   if (stateDbFile === undefined || stateDbFile === '' || stateDbFile === ':memory:') return undefined;
-  return join(dirname(stateDbFile), HARNESS_SESSIONS_DIRNAME);
+  // Absolute, because the run_as ownership functions refuse a relative path.
+  return join(resolve(dirname(stateDbFile)), HARNESS_SESSIONS_DIRNAME);
 }
 
 /**
