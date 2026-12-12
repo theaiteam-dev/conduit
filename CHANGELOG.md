@@ -13,6 +13,17 @@ historical context, not public releases or public repository history.
 
 ### Added
 
+- Harness stations can run their child as a second login, set per station
+  with `worker.run_as` or for every station with `CONDUIT_HARNESS_USER`
+  ([#181](https://github.com/theaiteam-dev/conduit/issues/181)). The child
+  then cannot read the kernel's environment or its private files, cannot
+  write in the project root outside the owned paths granted to that login
+  (grants are not revoked), and cannot leave its cgroup. Under run_as,
+  authenticate with an allowlisted token or key: a refresh made from the
+  copied credentials file is lost. Linux only; the kernel needs `CAP_SETUID` and `CAP_SETGID`, and
+  `conduit doctor` names any missing prerequisite. Without either setting,
+  nothing changes. See docs/harness-containment.md.
+
 - `conduit watch [--run <id>]` opens a read-only terminal view of a run's
   cards, stations, and status. It follows the newest run by default and
   requires a terminal at least 160 columns wide and 20 rows tall.

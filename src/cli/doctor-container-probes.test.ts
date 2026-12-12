@@ -53,6 +53,8 @@ import { tmpdir } from 'node:os';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
 import { ensureCheckpointSchema } from '../checkpoint/checkpoint';
 import type { ModelAdapter } from '../worker/adapter';
+import { checkRunAs } from '../worker/run-as-probe';
+import { SWITCH_CAPS_MISSING } from '../worker/run-as';
 import type { FlowConfig } from '../types/kernel';
 import type { ListenerConfig, StartListenerResult, Listener } from '../ingress/listener';
 import {
@@ -63,6 +65,8 @@ import {
   buildModelEndpointProbe,
   buildProcessContainmentProbe,
   buildWriteConfinementProbe,
+  buildRunAsProbe,
+  flowRunAsUsers,
   type CliDeps,
   type CliIO,
   type PrereqProbe,
@@ -529,5 +533,62 @@ describe('buildWriteConfinementProbe — Landlock write confinement (issue #122)
     const result = await probe.check();
     expect(result.ok).toBe(true);
     expect(result.detail).toStartWith('warning: unavailable (the llexec helper was not found); cards of overlap: true stations run one at a time');
+  });
+});
+
+// Issue #181: Done when 4. doctor fails with a sentence naming what is missing.
+describe('conduit doctor: run_as (issue #181)', () => {
+  /** checkRunAs on a Linux host whose facts are given, so the sentence is the one a real host would print. */
+  const checkOn =
+    (over: { users?: string[]; caps?: bigint }) =>
+    (name: string) =>
+      checkRunAs(name, {
+        platform: 'linux',
+        lookup: (n) => ((over.users ?? []).includes(n) ? `${n}:x:1001:1001::/home/${n}:/bin/false` : undefined),
+        kernelUid: 1000,
+        findSetpriv: () => '/usr/bin/setpriv',
+        capabilities: () => ({ permitted: over.caps ?? 0xc0n, inheritable: over.caps ?? 0xc0n }),
+        containment: async () => ({ mechanism: 'cgroup', root: '/sys/fs/cgroup/conduit' }) as never,
+        groups: () => [1000, 1001],
+        endToEnd: async () => ({ ok: true }),
+      });
+
+  it('fails, naming the login, when the login is absent', async () => {
+    const code = await main(['doctor'], makeDeps({ prereqs: [buildRunAsProbe(['conduit-agent'], checkOn({ users: [] }))] }));
+    expect(code).not.toBe(0);
+    const printed = io.lines.join('\n') + io.errors.join('\n');
+    expect(printed).toContain('run-as');
+    expect(printed).toContain(
+      "run_as 'conduit-agent': no login named 'conduit-agent' exists on this host (run_as names a user from the passwd database)",
+    );
+  });
+
+  it('fails, naming the capabilities, when the kernel lacks them', async () => {
+    const code = await main(['doctor'], makeDeps({ prereqs: [buildRunAsProbe(['conduit-agent'], checkOn({ users: ['conduit-agent'], caps: 0n }))] }));
+    expect(code).not.toBe(0);
+    expect(io.lines.join('\n') + io.errors.join('\n')).toContain(`run_as 'conduit-agent': ${SWITCH_CAPS_MISSING}`);
+  });
+
+  it('passes when every check passes, and checks each login once', async () => {
+    const seen: string[] = [];
+    const probe = buildRunAsProbe(['a-user', 'b-user', 'a-user'], async (name) => {
+      seen.push(name);
+      return { ok: true, detail: `${name} ok` };
+    });
+    expect(await probe.check()).toEqual({ ok: true, detail: 'a-user ok; b-user ok' });
+    expect(seen).toEqual(['a-user', 'b-user']);
+    expect(await main(['doctor'], makeDeps({ prereqs: [probe] }))).toBe(0);
+  });
+
+  it('passes with the credentials-copy notice appended, never failing on it', async () => {
+    const probe = buildRunAsProbe(['conduit-agent'], async () => ({ ok: true, detail: 'checked' }), () => 'notice: copied');
+    expect(await probe.check()).toEqual({ ok: true, detail: 'checked; notice: copied' });
+    expect(await main(['doctor'], makeDeps({ prereqs: [probe] }))).toBe(0);
+    expect(io.lines.join('\n') + io.errors.join('\n')).toContain('notice: copied');
+  });
+
+  it("lists the logins a flow's stations name", () => {
+    const flow = { stations: { a: { run_as: 'x-user' }, b: {}, c: { run_as: 'y-user' } } } as unknown as FlowConfig;
+    expect(flowRunAsUsers(flow)).toEqual(['x-user', 'y-user']);
   });
 });

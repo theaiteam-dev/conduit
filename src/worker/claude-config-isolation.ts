@@ -15,12 +15,17 @@
  * skills) into that directory as it runs, so it must be writable and is
  * deleted afterwards.
  *
- * The credentials file is LINKED, never copied, and never read here.
+ * The credentials file is LINKED, never copied, and never read here, except
+ * under run_as (issue #181): the child then runs as another user who cannot
+ * read the operator's file through a link, so the dir is created as that user
+ * and the kernel copies the file into it, mode 0600, through
+ * ./run-as.ts `writeRunAsOwnedFile`. The operator's file keeps its own mode.
  */
 
-import { existsSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createRunAsTempDir, removeRunAsOwnedTree, writeRunAsOwnedFile, type RunAsSpec } from './run-as';
 import { CLAUDE_CONFIG_PREFIX, taggedTempPrefix } from './stale-temp-dirs';
 
 const CREDENTIALS_FILE = '.credentials.json';
@@ -58,6 +63,11 @@ function authenticatingValue(name: string, value: string | undefined): boolean {
   return USE_FLAG_VARS.has(name) ? TRUTHY_VALUES.has(trimmed.toLowerCase()) : true;
 }
 
+/** Whether an allowlisted variable authenticates the child, so no credentials file is needed (issue #181's doctor notice). */
+export function claudeAuthVarAllowlisted(sourceEnv: Record<string, string | undefined>, envAllowlist: readonly string[]): boolean {
+  return CLAUDE_AUTH_ENV_VARS.some((name) => envAllowlist.includes(name) && authenticatingValue(name, sourceEnv[name]));
+}
+
 /** The operator's own config dir as the kernel sees it: CLAUDE_CONFIG_DIR, else $HOME/.claude. */
 export function operatorClaudeConfigDir(sourceEnv: Record<string, string | undefined>): string | undefined {
   const explicit = sourceEnv.CLAUDE_CONFIG_DIR;
@@ -76,6 +86,7 @@ export function operatorClaudeConfigDir(sourceEnv: Record<string, string | undef
 export function createRunScopedClaudeConfigDir(
   sourceEnv: Record<string, string | undefined>,
   envAllowlist: readonly string[],
+  runAs?: RunAsSpec,
 ): string {
   const authVar = CLAUDE_AUTH_ENV_VARS.find(
     (name) => envAllowlist.includes(name) && authenticatingValue(name, sourceEnv[name]),
@@ -92,12 +103,31 @@ export function createRunScopedClaudeConfigDir(
     );
   }
 
+  if (runAs !== undefined) {
+    const owned = createRunAsTempDir(runAs, CLAUDE_CONFIG_PREFIX);
+    try {
+      if (linkCredentials) writeRunAsOwnedFile(runAs, join(owned, CREDENTIALS_FILE), readFileSync(credentials!));
+    } catch (err) {
+      removeRunAsOwnedTree(runAs, owned);
+      throw err;
+    }
+    return owned;
+  }
+
   const dir = mkdtempSync(join(tmpdir(), taggedTempPrefix(CLAUDE_CONFIG_PREFIX)));
   if (linkCredentials) symlinkSync(credentials!, join(dir, CREDENTIALS_FILE));
   return dir;
 }
 
-/** Delete a dir made by createRunScopedClaudeConfigDir. Removes the link, never its target. */
-export function removeRunScopedClaudeConfigDir(dir: string): void {
+/**
+ * Delete a dir made by createRunScopedClaudeConfigDir. Removes the link, never
+ * its target. Pass the same `runAs`: such a dir belongs to that user and is
+ * removed as them.
+ */
+export function removeRunScopedClaudeConfigDir(dir: string, runAs?: RunAsSpec): void {
+  if (runAs !== undefined) {
+    removeRunAsOwnedTree(runAs, dir);
+    return;
+  }
   rmSync(dir, { recursive: true, force: true });
 }

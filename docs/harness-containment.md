@@ -392,7 +392,8 @@ hold it together:
   (trusted), never in `flow.yaml` (validated, untrusted). An allowlisted `HOME` is more
   than a variable: it hands a CLI the operator's home directory, including its config. See
   [The child's configuration surface](#the-childs-configuration-surface).
-  The harness runs as the same user as the kernel, so the allowlist alone would not keep the
+  Unless `run_as` is set ([below](#running-the-child-as-another-user-run_as)), the harness
+  runs as the same user as the kernel, so the allowlist alone would not keep the
   kernel's environment from it: any process of that user can read `/proc/<pid>/environ`.
   The kernel and each `__worker` process therefore make themselves non-dumpable at start
   (`prctl(PR_SET_DUMPABLE, 0)`, `src/cli/non-dumpable.ts`), which leaves that file readable
@@ -498,6 +499,9 @@ requirement below), so a command that writes its own pid there leaves the invoca
 cgroup and survives `cgroup.kill`. The mechanism covers commands that detach the ordinary
 ways, which is what Claude Code's Bash tool and backgrounded shell jobs do. It is not a
 boundary against a harness that sets out to evade it; the container is that boundary.
+A harness run with `run_as` cannot do this: the parent cgroup belongs to the kernel's user,
+so the write is refused, and `cgroup.kill` reaches the child whatever user it runs as
+([Running the child as another user](#running-the-child-as-another-user-run_as)).
 
 This requires:
 
@@ -658,7 +662,149 @@ those prefixes whose owner is gone, by the same rule as the cgroup sweep
 `sweepStaleRunScopedDirs` once per process). It keeps this kernel's own dirs, a
 live owner's, an owner it cannot decide about, and untagged names, which is what a host
 without `/proc` produces. Removal drops a credentials link without touching its target, and
-a dir it cannot remove, such as another user's, is skipped.
+a dir it cannot remove, such as another user's, is skipped. Under `run_as` the dirs belong
+to the `run_as` user, so the sweep skips them and a SIGKILLed kernel leaves them, holding
+that user's copy of the credentials, until someone removes them as that user or as root.
+
+## Running the child as another user (`run_as`)
+
+By default a harness child runs as the kernel's user. Everything that user can read, the
+child can read, and everything it can write inside or outside the project root, the child
+can write until the MARK_DONE check catches it. `run_as` runs the child as a second login
+instead ([#181](https://github.com/theaiteam-dev/conduit/issues/181)). It is set per
+station with `worker.run_as: <login>`, or for every harness station with the engine
+variable `CONDUIT_HARNESS_USER`; the station's value wins, as for `model`. With neither
+set, nothing below runs and a call is made exactly as before. Every shipped adapter
+supports it. An adapter that does not declare `canRunAs` is rejected at load
+(`HARNESS_ADAPTER_CANNOT_RUN_AS`) or at boot when the engine default would reach it.
+`run_as` is not part of the binding stamp.
+
+**The switch.** The child is started through util-linux `setpriv`, after it joins its
+cgroup and before Landlock: `setpriv --reuid --regid --init-groups --inh-caps=-all
+--ambient-caps=-all --no-new-privs`. Real, effective and saved uid and gid become the
+login's, the supplementary groups become the login's own, inheritable and ambient
+capabilities are cleared, and `no_new_privs` is set, so nothing the child runs, a setuid
+binary included, can gain privilege. `HOME` is the login's home.
+
+**What it adds to the profile.** Tested in the engine image, per adapter, by the run_as
+cases of the containment conformance suite, and by `src/worker/run-as.container.test.ts`:
+
+- The child cannot read the kernel's `/proc/<pid>/environ`, nor any other process of the
+  kernel's user, including a deterministic station running at the same time (one of the
+  two limits of the non-dumpable flag above).
+- The child cannot read a file the kernel's user wrote with mode 0600, or a directory with
+  0700. This covers the state DBs and the operator's credentials when their modes are set
+  that way.
+- The child can write the card's owned paths, and the OS refuses every other write in the
+  project root that has not been granted (below) before the MARK_DONE check runs. The
+  check is unchanged and stays the backstop. Before each call the kernel gives each file
+  and directory it owns under the owned paths to the login's primary group, adds group
+  read and write (and search and setgid on directories), and leaves the rest of the
+  project root alone. Declared outputs must lie inside the owned paths
+  (`output_scope: owned_dir` does this); otherwise the card holds before the call,
+  because the child could not write them. An owned path may not be the project root, nor
+  contain the files `CONDUIT_STATE_DB`, `CONDUIT_JOURNAL_DB` or `CONDUIT_DB` name, because
+  the grant would give the login's group those files; the card holds with a sentence
+  naming the path. After the call the kernel reads each declared
+  output without following links: the owned path and every directory below it are opened
+  with `O_NOFOLLOW` through their parent's descriptor, and the output must be a regular
+  file. A child that leaves a symlink where an output belongs, to a file only the kernel
+  can read, gets the output treated as missing.
+- The login's groups are the child's groups (`--init-groups`), and the grant gives the owned
+  paths to its primary group. Use a dedicated login with its own primary group that no other
+  account is in, and no supplementary group that confers privilege (`docker`, `sudo`, `wheel`,
+  `adm`): any member of that primary group can write every owned path granted to it, and the
+  child holds every group the login has. `conduit doctor` checks that the kernel's user is in
+  the group, not who else is.
+- The grant never follows a path twice, because a child of the same login can write
+  directories granted earlier and swap an entry for a symlink at any moment. Each entry
+  is opened with `O_NOFOLLOW` through its parent's descriptor, checked with `fstat`, and
+  changed with `fchown` and `fchmod` on that descriptor, and the owned path is reached
+  from the canonical project root one component at a time the same way. It skips
+  symlinks, entries that are neither files nor directories, entries another user owns,
+  and files with more than one hard link. It holds the card, with a sentence, when an
+  owned path lies outside the project root or passes through a symlink, or when the
+  kernel cannot open one of its own entries. The container suite swaps a file and a
+  directory for symlinks between the check and the change and shows the targets
+  outside the owned path keep their group and mode.
+- The child runs under umask 002, so what it creates in an owned path is group-writable
+  and its directories keep setgid. The kernel's user, a member of the group, can change
+  and remove it afterwards, as later stations and workspace cleanup need.
+- The child cannot move itself out of its cgroup, so `cgroup.kill` ends every process it
+  started, including one that called `setsid()` and ignores SIGTERM.
+- The child holds no capabilities and cannot signal the kernel or its other children.
+
+**What it does not change.**
+
+- **Network egress.** Unchanged; [#173](https://github.com/theaiteam-dev/conduit/issues/173)
+  tracks it.
+- **Reads of anything world-readable**, which includes a project root with the usual 0644
+  and 0755 modes. `run_as` separates writes and the kernel's private files; set modes on
+  anything else the child must not read.
+- **Writes anywhere world-writable**, such as `/tmp`, and anything the login itself owns.
+- **Two children run as the same login** can read each other's environment and files.
+- **Grants last.** A grant is not revoked after the call, and every granted owned path
+  shares the login's group. A child run as that login can therefore write any owned path
+  granted earlier, another card's included, in this run or an earlier one. The OS refuses
+  a write into a sibling card's dir only while that dir has not been granted.
+  A regular file with more than one hard link in an owned path is not granted and stays
+  read-only to the child: another link to it could sit outside the owned path, and a
+  child could have made the link itself to a kernel-owned file, so granting it would
+  grant that file.
+- **Gate critics** still run as the kernel's user: the critic writes `verdict.json` at the
+  project root, which the switch would refuse. Deterministic stations run as the kernel's
+  user, as before.
+- **Token refresh.** A link to the operator's credentials would only work if the login could
+  read the operator's file, so the kernel copies it instead: it reads `.credentials.json`
+  (Claude) or `auth.json` (Codex) and writes a 0600 copy, owned by the login, into the
+  call's run-scoped dir. The operator's file keeps its owner and mode. A token the child
+  refreshes is written to the copy and lost with it. If the provider rotates refresh
+  tokens on use, a refresh made from the copy could also leave the operator's stored
+  login unable to refresh; this has not been measured. Under `run_as`, authenticate with
+  an allowlisted token or key variable (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY` or `CODEX_API_KEY`). `conduit doctor`'s `run-as` probe prints a notice,
+  not a failure, naming each adapter that would authenticate from a copy. `codex-exec`
+  builds no run-scoped dir: its child reads the login's own `~/.codex`, or an allowlisted
+  key.
+- **Per adapter.** `claude-headless` and `agent-sdk` always construct the config dir under
+  `run_as`, as if `_ISOLATE_CONFIG` were set, since the child cannot read the operator's
+  `~/.claude`. Every run-scoped dir (config, `CODEX_HOME`, the opencode XDG root, the
+  per-call temp dir) is created, checked and removed by a helper running as the login,
+  because the kernel holds no `CAP_CHOWN`.
+
+**What the deployment needs.** `conduit doctor` checks each item and names the one missing:
+the login exists, is not root, is not in group 0, is not the kernel's own user, and has an
+absolute home; `setpriv` is installed; the kernel holds `CAP_SETUID` and `CAP_SETGID` in
+its permitted and inheritable sets; cgroup containment is available (`run_as` is refused on
+the process-group fallback, because the kernel cannot kill another user's processes
+without it); the kernel's user is a member of the login's primary group; and a process
+started as the login, in a new session with SIGTERM ignored, is ended by `cgroup.kill`. A
+station whose `run_as` fails any of these holds the card with the same sentence. Extending
+the cgroup setup above, with a login named `conduit-agent`:
+
+```sh
+podman run --systemd=always --user root --entrypoint sh <image> -c '
+  useradd --system --create-home --shell /bin/false conduit-agent &&
+  usermod -aG conduit-agent conduit &&
+  mkdir /sys/fs/cgroup/conduit &&
+  chown -R conduit:conduit /sys/fs/cgroup/conduit &&
+  echo $$ > /sys/fs/cgroup/conduit/cgroup.procs &&
+  exec setpriv --reuid=conduit --regid=conduit --init-groups \
+    --inh-caps=-all,+setuid,+setgid --ambient-caps=-all,+setuid,+setgid \
+    --bounding-set=-all,+setuid,+setgid \
+    env CONDUIT_HARNESS_USER=conduit-agent bun src/cli/main.ts "$@"' sh doctor
+```
+
+Add the login in the image rather than at start if the container's root filesystem is
+read-only. The kernel takes the two capabilities out of its ambient set at start and
+raises them only around a spawn that switches, so other children, deterministic stations
+and gate critics included, start with none. They stay in the kernel's permitted and
+inheritable sets; a child without `run_as` that executed a file carrying inheritable file
+capabilities could still gain them. The engine image has no such file: `getcap -r /`, run
+after installing `libcap2-bin` (the image does not ship it), lists none. The bounding set above limits the worst case to those two.
+`scripts/run-as-container-test.sh` runs the run_as tests in the engine image this way, and
+CI runs it with `CONDUIT_REQUIRE_RUN_AS=1`, so a missing prerequisite fails the job instead
+of skipping.
 
 ## The child's configuration surface
 
@@ -792,3 +938,6 @@ has the full rules.
   to the containment profile above.
 - Treat the container's network policy as the place to restrict egress if your deployment
   requires it — the kernel does not do this for you in v1.
+- On Linux, set `CONDUIT_HARNESS_USER` (or `worker.run_as`) so harness children run as a
+  second user, separate from the kernel and its files. See
+  [Running the child as another user](#running-the-child-as-another-user-run_as).

@@ -50,6 +50,7 @@ import { findCycleNodes } from './dag-utils';
 import { validateTokenWeights } from '../control/token-weights';
 import { FEEDBACK_INPUT } from './render';
 import { harnessOutputInputOverlap } from './resolve-output';
+import { RUN_AS_NAME_RE } from '../worker/run-as';
 import { flowHarnesses } from './station-harnesses';
 import { resolveSkill, type ResolveSkillResult } from '../skills/resolve';
 import type { ParsedSkill } from '../skills/parse';
@@ -140,6 +141,12 @@ interface RawWorker {
    * to a non-empty string on a harness station in collectErrors.
    */
   agent?: unknown;
+  /**
+   * Login the child of a `kind: harness` station runs as (issue #181).
+   * Untrusted: validated in collectErrors to a login name, on a harness
+   * station, whose adapter can switch users when a registry is given.
+   */
+  run_as?: unknown;
   /** Child flow.yaml path for a `kind: subflow` station (the original multi-flow engine work). */
   flow?: string;
   /** Tools allowlist for a harness station's underlying agent-CLI. */
@@ -451,6 +458,8 @@ function buildStationConfig(
   // Issue #28: absent stays absent (no key), as for model; collectErrors has
   // already rejected a non-string or empty value.
   if (typeof w?.agent === 'string') config.agent = w.agent;
+  // Issue #181: collectErrors has already rejected anything but a login name on a harness station.
+  if (typeof w?.run_as === 'string') config.run_as = w.run_as;
   // The original multi-flow engine work: lift the subflow child-flow reference, resolved to an absolute
   // path against the parent flow's directory (mirrors prompt_file resolution).
   if (w?.flow !== undefined) config.flow = isAbsolute(w.flow) ? w.flow : resolve(flowDir, w.flow);
@@ -1693,6 +1702,44 @@ function collectErrors(
           });
         }
       }
+    }
+  }
+
+  // ── Issue #181: worker.run_as ──
+  // Only a harness adapter switches users, so a run_as anywhere else would be
+  // ignored and is rejected. The login itself is looked up at dispatch and by
+  // `conduit doctor`, where the deployment is: a flow can be loaded on a host
+  // without that user.
+  for (const station of stations) {
+    const runAs = station.worker?.run_as;
+    if (runAs === undefined) continue;
+    if (typeof runAs !== 'string' || !RUN_AS_NAME_RE.test(runAs)) {
+      errors.push({
+        code: 'INVALID_RUN_AS',
+        message: `Station '${station.id}' has invalid worker.run_as '${String(runAs)}': must be a login name`,
+      });
+      continue;
+    }
+    if (resolveStationKind(station) !== 'harness') {
+      errors.push({
+        code: 'RUN_AS_REQUIRES_HARNESS',
+        message:
+          `Station '${station.id}' sets worker.run_as but is not a harness station. Only a harness ` +
+          `adapter runs its child as another user; remove it or set worker.kind: harness`,
+      });
+      continue;
+    }
+    const adapterName = station.worker?.harness;
+    const registry = harnessRegistry ?? options?.explainHarnessRegistry;
+    if (registry === undefined || adapterName === undefined) continue;
+    const resolved = registry.resolve(adapterName);
+    if (resolved.ok && resolved.adapter.canRunAs !== true) {
+      errors.push({
+        code: 'HARNESS_ADAPTER_CANNOT_RUN_AS',
+        message:
+          `Station '${station.id}' sets worker.run_as, and adapter '${resolved.adapter.name}' cannot run ` +
+          `its child as another user`,
+      });
     }
   }
 

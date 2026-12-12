@@ -25,6 +25,8 @@ import type { WorkerMessage } from '../worker/ipc-protocol';
 import { parseWorkerMessage, serializeWorkerMessage } from '../worker/ipc-protocol';
 import { startWorkerMain } from '../worker/worker-entry';
 import { protectProcessEnvironment } from './non-dumpable';
+import { HARNESS_USER_ENV, lowerSwitchCapabilities, passSwitchCapabilities } from '../worker/run-as';
+import { checkRunAs, credentialCopyNotice } from '../worker/run-as-probe';
 import { openConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
 import { validateRunId } from '../run/run-id';
 import { registerRun, computeFingerprint } from '../run/run-registry';
@@ -504,6 +506,47 @@ export function buildWriteConfinementProbe(
       return { ok: true, detail: confinement.available ? detail : `warning: ${detail}` };
     },
   };
+}
+
+/**
+ * run_as probe (issue #181): for each login a harness child is configured to
+ * run as (the engine default `CONDUIT_HARNESS_USER`, and with a flow argument
+ * each station's `worker.run_as`), whether the login exists, the kernel holds
+ * the capabilities to switch to it, the kernel's user is in its group, and a
+ * process started as it can be ended (./run-as-probe.ts). FAILs with a
+ * sentence naming what is missing: a station configured this way would hold.
+ * Added to doctor's list only when a login is configured.
+ */
+export function buildRunAsProbe(
+  names: readonly string[],
+  check: (name: string) => Promise<{ ok: true; detail: string } | { ok: false; reason: string }> = (name) => checkRunAs(name),
+  notice: () => string | undefined = () => undefined,
+): PrereqProbe {
+  return {
+    name: 'run-as',
+    async check() {
+      const details: string[] = [];
+      for (const name of [...new Set(names)]) {
+        const result = await check(name);
+        if (!result.ok) return { ok: false, detail: `run_as '${name}': ${result.reason}` };
+        details.push(result.detail);
+      }
+      // Issue #181: a notice, not a failure, when a child would authenticate from a copied credentials file.
+      const extra = notice();
+      return { ok: true, detail: [...details, ...(extra !== undefined ? [extra] : [])].join('; ') };
+    },
+  };
+}
+
+/** The credentials-copy notice for the configured adapters (issue #181), limited to `adapters` when given. */
+function runAsCredentialNotice(adapters?: readonly string[]): string | undefined {
+  const parsed = parseHarnessConfig(process.env);
+  return parsed.ok ? credentialCopyNotice(parsed.defs, process.env, adapters) : undefined;
+}
+
+/** The run_as logins a flow's harness stations name (issue #181). */
+export function flowRunAsUsers(flow: FlowConfig): string[] {
+  return Object.values(flow.stations).flatMap((station) => (station.run_as !== undefined ? [station.run_as] : []));
 }
 
 /**
@@ -3056,6 +3099,10 @@ export function buildProductionDeps(): CliDeps {
     buildProjectRootProbe(process.env.CONDUIT_PROJECT_ROOT),
     buildProcessContainmentProbe(),
     buildWriteConfinementProbe(),
+    // Issue #181: only when an engine default is configured, so doctor's output is otherwise unchanged.
+    ...(process.env[HARNESS_USER_ENV]?.trim()
+      ? [buildRunAsProbe([process.env[HARNESS_USER_ENV]!.trim()], undefined, () => runAsCredentialNotice())]
+      : []),
     {
       name: 'model_api_key',
       check: () => {
@@ -3104,10 +3151,14 @@ export function buildProductionDeps(): CliDeps {
   // cannot be exec'd — inside the async seams that surfaces as a rejected
   // promise, which runSpawnPath already treats as a spawn failure.
   const launchConduitRun = (args: string[]): { exited: Promise<{ code: number }> } => {
-    const proc = Bun.spawn([process.execPath, import.meta.path, 'run', ...args], {
-      stdout: null,
-      stderr: null,
-    });
+    // Issue #181: a child kernel gets this kernel's switch capabilities, when it holds them, so its
+    // run_as stations can switch too. It lowers them from its ambient set at start.
+    const proc = passSwitchCapabilities(() =>
+      Bun.spawn([process.execPath, import.meta.path, 'run', ...args], {
+        stdout: null,
+        stderr: null,
+      }),
+    );
     return { exited: proc.exited.then((code) => ({ code })) };
   };
 
@@ -3121,9 +3172,11 @@ export function buildProductionDeps(): CliDeps {
   // discipline as spawnConduitRun, `resume` subcommand. The run's recorded
   // project root re-anchors automatically (WI-593), so no --project-root here.
   const spawnConduitResume = async (req: { flowPath: string; runId: string }): Promise<{ ok: boolean; error?: string }> => {
-    const proc = Bun.spawn(
-      [process.execPath, import.meta.path, 'resume', req.flowPath, '--run', req.runId],
-      { stdout: null, stderr: null },
+    const proc = passSwitchCapabilities(() =>
+      Bun.spawn(
+        [process.execPath, import.meta.path, 'resume', req.flowPath, '--run', req.runId],
+        { stdout: null, stderr: null },
+      ),
     );
     const exitCode = await proc.exited;
     return exitCode === 0
@@ -3170,6 +3223,16 @@ export function buildProductionDeps(): CliDeps {
     flowProbes: (flow: FlowConfig): PrereqProbe[] => [
       buildFlowPrereqsProbe(flow.prerequisites ?? []),
       buildModelEndpointProbe(process.env.CONDUIT_BASE_URL),
+      // Issue #181: the logins this flow's stations name, when any do.
+      ...(flowRunAsUsers(flow).length > 0
+        ? [
+            buildRunAsProbe(flowRunAsUsers(flow), undefined, () =>
+              runAsCredentialNotice(
+                Object.values(flow.stations).flatMap((s) => (s.run_as !== undefined && s.harness !== undefined ? [s.harness] : [])),
+              ),
+            ),
+          ]
+        : []),
     ],
     // Real worker pool: one Bun subprocess per dispatched card (see buildWorkerPool).
     makeWorkerPool: (args) => buildWorkerPool(args, io),
@@ -3783,6 +3846,9 @@ if (import.meta.main) {
   // Before anything else, in the kernel and in every worker: harness children run as the same
   // user, so this process's /proc/<pid>/environ must not be readable to them (non-dumpable.ts).
   protectProcessEnvironment();
+  // Issue #181: a kernel granted CAP_SETUID and CAP_SETGID for run_as holds them in its ambient set,
+  // which every child would inherit. Take them out now; run_as raises them around its own spawns only.
+  lowerSwitchCapabilities();
   // Worker subprocess entry — intercepted BEFORE buildProductionDeps so a worker
   // never opens the state DB (NFR-3: workers do no DB I/O). startWorkerMain wires
   // the harness to real process IPC + timers and self-exits after one task.

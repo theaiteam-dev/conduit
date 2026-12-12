@@ -1,0 +1,161 @@
+/**
+ * Issue #181: the executor's collection of a declared output under run_as, with
+ * a real switch preparation (the login, the capabilities, the grant). A child
+ * can create a symlink where its output belongs; the kernel must treat it as
+ * missing and never read the file it points at. Run in the engine image by
+ * scripts/run-as-container-test.sh; elsewhere skipped with the reason, and
+ * CONDUIT_REQUIRE_RUN_AS=1 makes it fail instead.
+ */
+import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { RUN_AS_TEST_USER_ENV, runAsRequired } from '../worker/containment-fixture-files';
+import { join } from 'node:path';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { openConduitDB, type ConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
+import { ensureCheckpointSchema, readCheckpoint } from '../checkpoint/checkpoint';
+import { loadFlow } from '../flow/load';
+import type { FlowConfig } from '../types/kernel';
+import { runExecutor } from './executor';
+import type { RunEngineArgs } from '../cli/main';
+import type { ModelAdapter } from '../worker/adapter';
+import { createHarnessRegistry, type HarnessAdapter, type HarnessInvocation, type HarnessRegistry } from '../worker/harness-adapter';
+
+const throwingModel: ModelAdapter = {
+  async call() {
+    throw new Error('ModelAdapter.call must not be used by a harness station');
+  },
+};
+
+let originalCwd: string;
+let dir: string;
+let db: ConduitDB | null;
+
+beforeEach(() => {
+  originalCwd = process.cwd();
+  dir = mkdtempSync(join(tmpdir(), 'conduit-run-as-exec-'));
+  process.chdir(dir);
+  db = null;
+});
+
+afterEach(() => {
+  if (db) db.close();
+  db = null;
+  process.chdir(originalCwd);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function writeFlow(registry: HarnessRegistry, runAs?: string, effectful = false): FlowConfig {
+  mkdirSync(join(dir, 'prompts'), { recursive: true });
+  writeFileSync(join(dir, 'prompts', 'coder.md'), 'TASK: {{task.json}}');
+  writeFileSync(join(dir, 'task.json'), '{"task":"build"}');
+  writeFileSync(
+    join(dir, 'flow.yaml'),
+    `
+flow: run-as
+project_root: .
+flow_version: 1
+budgets:
+  run: { wall_clock_minutes: 10, max_tokens: 100000 }
+  per_card: { max_execution_attempts: 2 }
+  liveness: { no_progress_minutes: 3 }
+terminal_lanes: [done, scrap, hold]
+stations:
+  - id: coder${effectful ? '\n    effectful: true' : ''}
+    worker:
+      kind: harness
+      harness: fake-harness
+      model: sonnet
+      prompt_file: prompts/coder.md
+      prompt_version: "1"
+      tools: [Read, Write, Bash]${runAs !== undefined ? `\n      run_as: ${runAs}` : ''}
+      output_schema:
+        fields:
+          - { name: summary, type: string, required: true }
+    inputs: [task.json]
+    outputs: [result.json]
+    next: done
+`,
+  );
+  const loaded = loadFlow(join(dir, 'flow.yaml'), { harnessRegistry: registry });
+  if (!loaded.ok) throw new Error(`fixture flow invalid: ${JSON.stringify(loaded.errors)}`);
+  return loaded.flow;
+}
+
+function openDb(): ConduitDB {
+  const opened = openConduitDB({ stateDbPath: ':memory:', journalDbPath: ':memory:' });
+  ensureCheckpointSchema(opened.getStateDb());
+  opened.insertCard({
+    run_id: DEFAULT_RUN_ID, id: 'entry', parent_id: null, lane: 'coder', status: 'ready',
+    attempt: 0, wave: 0, owned_paths: ['task.json', 'result.json'], rework_count: 0,
+  });
+  return opened;
+}
+
+async function run(flow: FlowConfig, registry: HarnessRegistry): Promise<void> {
+  await runExecutor({
+    db: db!, flow, now: () => 1000, adapter: throwingModel, io: { out: () => {}, err: () => {} }, harnessRegistry: registry,
+  } as RunEngineArgs);
+}
+
+function terminalReasons(target: ConduitDB): string[] {
+  return target
+    .getCardLog('entry')
+    .filter((e): e is Extract<typeof e, { kind: 'terminal' }> => e.kind === 'terminal')
+    .map((e) => e.reason);
+}
+
+
+const user = process.env[RUN_AS_TEST_USER_ENV];
+const unavailable =
+  process.platform !== 'linux'
+    ? `run_as needs Linux (platform ${process.platform})`
+    : user === undefined || user === ''
+      ? `${RUN_AS_TEST_USER_ENV} is not set; scripts/run-as-container-test.sh runs this file in the engine image`
+      : undefined;
+const runIt = unavailable === undefined || runAsRequired();
+if (!runIt) process.stderr.write(`executor-harness-run-as.container.test.ts: skipping: ${unavailable}\n`);
+const describeRunAs = runIt ? describe : describe.skip;
+
+/** A harness that writes its declared output the way `leave` says: as a file, or as a link to the kernel's own file. */
+function writingHarness(leave: 'file' | 'link'): HarnessAdapter {
+  return {
+    name: 'fake-harness',
+    reportsUsage: true,
+    canRestrictTools: true,
+    canRunAs: true,
+    async probeBinary() {
+      return { present: true };
+    },
+    async invoke() {
+      const out = join(process.cwd(), 'result.json');
+      rmSync(out, { force: true }); // a retry finds the previous attempt's output
+      if (leave === 'link') symlinkSync(join(process.cwd(), 'kernel-state.json'), out);
+      else writeFileSync(out, JSON.stringify({ summary: 'from the child' }), 'utf-8');
+      return { outputs: [], usage: { tokens: 10, cost: 0.01 } };
+    },
+  };
+}
+
+describeRunAs(`issue #181: run_as output collection through the executor${unavailable !== undefined ? ` (${unavailable})` : ''}`, () => {
+  it('collects an output the child wrote as a regular file', async () => {
+    if (unavailable !== undefined) throw new Error(`run_as is required here but unavailable: ${unavailable}`);
+    db = openDb();
+    const registry = createHarnessRegistry([writingHarness('file')]);
+    writeFileSync(join(dir, 'kernel-state.json'), JSON.stringify({ summary: 'kernel-secret' }), { mode: 0o600 });
+    await run(writeFlow(registry, user), registry);
+    expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('done');
+    // What was collected is what the child wrote, not just some valid output.
+    expect(readCheckpoint(db.getStateDb(), { flow: '1', card: 'entry', station: 'coder', attempt: 0 })?.output.payload).toEqual({ summary: 'from the child' });
+  });
+
+  it("does not follow an output the child left as a link to a kernel-readable file: the output is missing, the card scraps", async () => {
+    if (unavailable !== undefined) throw new Error(`run_as is required here but unavailable: ${unavailable}`);
+    db = openDb();
+    const registry = createHarnessRegistry([writingHarness('link')]);
+    // Valid for the output schema: a followed link would be parsed, hashed and delivered.
+    writeFileSync(join(dir, 'kernel-state.json'), JSON.stringify({ summary: 'kernel-secret' }), { mode: 0o600 });
+    await run(writeFlow(registry, user), registry);
+    expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('scrap');
+    expect(terminalReasons(db).join('\n')).toContain('harness-output-missing');
+  });
+});

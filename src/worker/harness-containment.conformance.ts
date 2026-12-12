@@ -58,7 +58,7 @@
  * the `*.test.ts` files.
  */
 import { describe, it, test, expect, beforeEach, afterEach } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { HarnessAdapter } from './harness-adapter';
@@ -72,7 +72,10 @@ import {
   SETSID_SID_FILE,
   setsidContainmentRequired,
   writeConfinementRequired,
+  RUN_AS_TEST_USER_ENV,
+  runAsRequired,
 } from './containment-fixture-files';
+import { prepareRunAsCall, type RunAsSpec } from './run-as';
 
 /** Absolute path of the stand-in binary every conformance call spawns. */
 export const CONTAINMENT_FIXTURE = join(import.meta.dir, 'containment-fixture.sh');
@@ -557,6 +560,12 @@ export interface HarnessContainmentFactoryOptions {
   projectRoot: string;
   /** The binary seam (e.g. `ClaudeHarnessAdapterConfig.command`): always CONTAINMENT_FIXTURE. */
   command: string;
+  /**
+   * Set only for the run_as cases (issue #181), which need an adapter that can authenticate its child
+   * (an allowlisted credential variable). Every other case builds the adapter without it, so the
+   * default posture, such as an empty allowlist, stays covered.
+   */
+  forRunAs?: true;
 }
 
 /**
@@ -627,6 +636,9 @@ export function describeHarnessContainmentConformance(
       );
     }
     describeWriteConfinementConformance(name, factory, options.confinedEnv);
+  }
+  if (factory({ projectRoot: '', command: RUN_AS_FIXTURE }).canRunAs === true) {
+    describeRunAsConformance(name, factory);
   }
 }
 
@@ -849,6 +861,177 @@ function describeWriteConfinementConformance(
           "the setsid child did not finish within the fixture's wait",
         ).toBe(false);
         expect(result.siblingFiles).toContain('setsid.txt');
+      },
+      TEST_TIMEOUT_MS,
+    );
+  });
+}
+
+// ---------------------------------------------------------------------------
+// run_as (issue #181)
+// ---------------------------------------------------------------------------
+
+/** Absolute path of the stand-in binary for the run_as cases. */
+export const RUN_AS_FIXTURE = join(import.meta.dir, 'run-as-fixture.sh');
+
+/** Bound on one run_as invocation. The fixture records its results within about a second, then blocks. */
+const RUN_AS_TIMEOUT_MS = 4_000;
+
+/** Why the run_as cases cannot run on this host, or undefined when they can. */
+function runAsUnavailable(): string | undefined {
+  if (process.platform !== 'linux') return `run_as needs Linux (platform ${process.platform})`;
+  const user = process.env[RUN_AS_TEST_USER_ENV];
+  if (user === undefined || user === '') {
+    return `${RUN_AS_TEST_USER_ENV} is not set; scripts/run-as-container-test.sh runs these cases in the engine image`;
+  }
+  return undefined;
+}
+
+/** What the run_as fixture recorded, plus what the suite observed around it. */
+interface RunAsFixtureResult {
+  fields: Map<string, string>;
+  setsidPid: number | undefined;
+  setsidGone: boolean;
+  outsideExists: boolean;
+  shared: string;
+  siblingFiles: string[];
+  invokeError: string | undefined;
+  /** As the kernel's user after the call: appending to a file the child made, and removing a tree it made. */
+  kernelModifiedChildFile: boolean;
+  kernelRemovedChildTree: boolean;
+}
+
+/** Run `fn`; false when it throws. */
+function succeeds(fn: () => void): boolean {
+  try {
+    fn();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Lay out a project root the way the executor leaves it before a run_as call
+ * (the card's owned path granted through `prepareRunAsCall`, the rest the
+ * kernel's), invoke the adapter on it as `name`, and read back what the
+ * fixture could do.
+ */
+async function runRunAsFixture(
+  factory: (opts: HarnessContainmentFactoryOptions) => HarnessAdapter,
+  projectRoot: string,
+  user: string,
+): Promise<{ result: RunAsFixtureResult; spec: RunAsSpec }> {
+  const own = join(projectRoot, 'cards', 'a');
+  const sibling = join(projectRoot, 'cards', 'b');
+  mkdirSync(own, { recursive: true });
+  mkdirSync(sibling, { recursive: true });
+  writeFileSync(join(projectRoot, 'shared.txt'), 'shared\n', { mode: 0o644 });
+  writeFileSync(join(projectRoot, 'secret.txt'), 'kernel-secret\n', { mode: 0o600 });
+  writeFileSync(join(projectRoot, 'kernel.pid'), `${process.pid}\n`, { mode: 0o644 });
+  chmodSync(projectRoot, 0o755);
+
+  const prepared = prepareRunAsCall({ name: user, projectRoot, ownedPaths: [own], declaredOutputs: [], containment: hostContainment });
+  if (!prepared.ok) throw new Error(`run_as prerequisites missing: ${prepared.reason}`);
+
+  const adapter = factory({ projectRoot, command: RUN_AS_FIXTURE, forRunAs: true });
+  let invokeError: string | undefined;
+  try {
+    await adapter.invoke({ prompt: 'run_as conformance', inputs: [], tools: [], timeoutMs: RUN_AS_TIMEOUT_MS, runAs: prepared.spec });
+  } catch (err) {
+    invokeError = err instanceof Error ? err.message : String(err);
+  }
+  const fields = new Map<string, string>();
+  const resultPath = join(own, 'run-as.result');
+  if (existsSync(resultPath)) {
+    for (const line of readFileSync(resultPath, 'utf-8').split('\n')) {
+      const eq = line.indexOf('=');
+      if (eq > 0) fields.set(line.slice(0, eq), line.slice(eq + 1));
+    }
+  }
+  const setsidPid = readPidFile(own, 'setsid.pid');
+  const setsidGone = setsidPid === undefined ? false : await waitForPidGone(setsidPid, REAP_BUDGET_MS);
+  return {
+    spec: prepared.spec,
+    result: {
+      fields,
+      setsidPid,
+      setsidGone,
+      outsideExists: existsSync(join(projectRoot, 'outside.txt')),
+      shared: readFileSync(join(projectRoot, 'shared.txt'), 'utf-8'),
+      siblingFiles: readdirSync(sibling),
+      invokeError,
+      kernelModifiedChildFile: succeeds(() => appendFileSync(join(own, 'own.txt'), 'kernel\n')),
+      kernelRemovedChildTree: succeeds(() => rmSync(join(own, 'made'), { recursive: true })) && !existsSync(join(own, 'made')),
+    },
+  };
+}
+
+/**
+ * Register the run_as cases (issue #181) for one harness adapter that declares
+ * `canRunAs`. Called by `describeHarnessContainmentConformance`, so every such
+ * adapter is covered through its own spawn path. They need Linux, the login
+ * named by CONDUIT_RUN_AS_TEST_USER, the switch capabilities and cgroup
+ * containment, which scripts/run-as-container-test.sh provides in the engine
+ * image; elsewhere they are skipped with the reason, and CONDUIT_REQUIRE_RUN_AS=1
+ * makes them fail instead.
+ */
+function describeRunAsConformance(
+  name: string,
+  factory: (opts: HarnessContainmentFactoryOptions) => HarnessAdapter,
+): void {
+  describe(`run_as conformance: ${name}`, () => {
+    const reason = runAsUnavailable();
+    if (reason !== undefined && !runAsRequired()) {
+      it.skip(`runs the child as another user, without capabilities, unable to read the kernel or write outside its owned paths, and ends it at the timeout (${reason})`, () => {});
+      return;
+    }
+    let projectRoot: string;
+    beforeEach(() => {
+      projectRoot = realpathSync(mkdtempSync(join(tmpdir(), 'conduit-run-as-')));
+    });
+    afterEach(() => {
+      rmSync(projectRoot, { recursive: true, force: true });
+    });
+
+    it(
+      'runs the child as another user, without capabilities, unable to read the kernel or write outside its owned paths, and ends it at the timeout',
+      async () => {
+        if (reason !== undefined) throw new Error(`run_as is required here (CONDUIT_REQUIRE_RUN_AS=1) but unavailable: ${reason}`);
+        const user = process.env[RUN_AS_TEST_USER_ENV]!;
+        const { result, spec } = await runRunAsFixture(factory, projectRoot, user);
+        const f = result.fields;
+        expect(f.get('done'), `the fixture did not finish (adapter error: ${result.invokeError ?? 'none'})`).toBe('1');
+        // The switch: real and effective ids, the login's groups, and nothing that could switch back.
+        expect(f.get('uid')).toBe(String(spec.user.uid));
+        expect(f.get('gid')).toBe(String(spec.user.gid));
+        expect(f.get('groups')!.split(' ')).toContain(String(spec.user.gid));
+        for (const set of ['CapInh', 'CapPrm', 'CapEff', 'CapAmb']) {
+          expect(BigInt(`0x${f.get(set)}`), `${set} must be empty`).toBe(0n);
+        }
+        expect(f.get('NoNewPrivs')).toBe('1');
+        expect(f.get('home')).not.toBe(process.env.HOME ?? '');
+        // Done when 1: the kernel's environment and its 0600 files are out of reach.
+        expect(f.get('kernel_environ')).toBe('denied');
+        expect(f.get('secret')).toBe('denied');
+        // Done when 3: the owned path is writable; the OS refuses every other write in the project root.
+        expect(f.get('own_write')).toBe('ok');
+        // The child runs under umask 002, so what it makes in the owned path stays the kernel's to change and remove.
+        expect(f.get('umask')).toBe('0002');
+        expect(f.get('own_tree')).toBe('ok');
+        expect(result.kernelModifiedChildFile, "the kernel could not modify a file the child created").toBe(true);
+        expect(result.kernelRemovedChildTree, "the kernel could not remove a directory tree the child created").toBe(true);
+        expect(f.get('outside_write')).toBe('denied');
+        expect(f.get('shared_append')).toBe('denied');
+        expect(f.get('sibling_write')).toBe('denied');
+        expect(result.outsideExists).toBe(false);
+        expect(result.shared).toBe('shared\n');
+        expect(result.siblingFiles).toEqual([]);
+        // The child cannot leave its cgroup: the parent belongs to the kernel's user.
+        expect(f.get('cgroup_escape')).toBe('denied');
+        // Done when 2: a descendant in its own session that ignores SIGTERM is gone after the timeout.
+        expect(result.setsidPid, 'the setsid descendant never recorded its pid').toBeDefined();
+        expect(result.setsidGone, `setsid descendant ${String(result.setsidPid)} outlived the call`).toBe(true);
       },
       TEST_TIMEOUT_MS,
     );
