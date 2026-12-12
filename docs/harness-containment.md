@@ -863,7 +863,8 @@ starts anything untrusted. For a station that runs as a non-root user, `setpriv
 any back. That recipe is not enough for a station that is root: an exec as root takes the new
 permitted set from the bounding set, which still holds both, so a root station must switch to
 a non-root user before it execs anything untrusted (a switch to a non-root uid clears the
-permitted and effective sets). A keyed station that execs an untrusted program without
+permitted and effective sets, unless the process set `PR_SET_KEEPCAPS` first, which keeps the
+permitted set across the switch; the station's code must not set it). A keyed station that execs an untrusted program without
 dropping them hands that program the power to become any user. Put the key on
 as few stations as possible, and keep their commands fixed in the flow.
 

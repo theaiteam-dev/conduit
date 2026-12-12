@@ -40,6 +40,13 @@ describe('explain shows worker.switch_caps (issue #191)', () => {
     expect(renderFlow(makeFlow({ bare }), opts)).toContain('switch_caps=keep');
   });
 
+  it('rich: the stations table notes cell of the keyed row carries the key, and no other row does', () => {
+    const out = renderFlow(makeFlow({ switcher: deterministic({ switch_caps: 'keep' }), other: deterministic() }), { rich: true });
+    const rows = out.split('\n').filter((line) => line.startsWith('║'));
+    expect(rows.find((line) => /\bswitcher\b/.test(line))).toContain('switch_caps=keep');
+    expect(rows.find((line) => /\bother\b/.test(line))).not.toContain('switch_caps');
+  });
+
   it.each(MODES)('%s: a flow without the key does not mention it', (_mode, opts) => {
     expect(renderFlow(makeFlow({ a: deterministic() }), opts)).not.toContain('switch_caps');
   });

@@ -46,6 +46,12 @@ describe('checkSwitchCaps (issue #191)', () => {
     });
   });
 
+  it('says the ambient set is unreadable when the status has no CapAmb line', () => {
+    const result = checkSwitchCaps({ platform: 'linux', capabilities: held, childStatus: () => 'Name:\tcat\nUid:\t0\t0\t0\t0\n' });
+    expect(result).toMatchObject({ ok: false });
+    expect((result as { reason: string }).reason).toContain('unreadable');
+  });
+
   it('passes when the child holds both', () => {
     const result = checkSwitchCaps({ platform: 'linux', capabilities: held, childStatus: () => 'CapAmb:\t00000000000000c0\n' });
     expect(result.ok).toBe(true);

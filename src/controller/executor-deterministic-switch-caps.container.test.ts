@@ -160,7 +160,11 @@ function entryCard(): { lane: string; status: string; attempt: number; reasons: 
 }
 
 function loginUid(name: string): string {
-  return spawnSync('id', ['-u', name]).stdout.toString().trim();
+  const result = spawnSync('id', ['-u', name]);
+  if (result.error !== undefined || result.status !== 0) {
+    throw new Error(`id -u ${name} failed: ${result.error?.message ?? result.stderr.toString().trim()}`);
+  }
+  return result.stdout.toString().trim();
 }
 
 describeIt(`issue #191: worker.switch_caps in the engine image${unavailable !== undefined ? ` (${unavailable})` : ''}`, () => {
