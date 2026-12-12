@@ -5,10 +5,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { closeSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  ensureHarnessSessionDir, harnessSessionDir, harnessSessionsRoot, isValidSessionId, persistSession,
-  removeHarnessSessionDir, readStoredBaselineText, recoverInterruptedSwap, stageStoredSession, storedSessionPresent, swapInSession,
+  checkRunAsSessionStore, ensureHarnessSessionDir, harnessSessionDir, harnessSessionsRoot, isValidSessionId, persistSession,
+  removeHarnessSessionDir, readStoredBaselineText, recoverInterruptedSwap, stageStoredSession, storedSessionPresent, swapInSession, withParentOpen,
 } from './harness-session-store';
 
 let scratch: string;
@@ -359,5 +360,42 @@ describe('persistSession with a baseline (issue #180)', () => {
     rmSync(join(store, 'session', 'baseline.json'));
     writeFileSync(join(store, 'session', 'baseline.json'), 'x'.repeat(70 * 1024));
     expect(readStoredBaselineText(store)).toBeUndefined();
+  });
+});
+
+// fchmodKeepingSetgid calls libc, which only a Linux host provides: the engine-image job runs these.
+const describeLinux = process.platform === 'linux' ? describe : describe.skip;
+describeLinux('withParentOpen (issue #182)', () => {
+  it('reports the failure of the work when restoring the mode fails too', () => {
+    const dir = join(scratch, 'parent');
+    mkdirSync(dir, { mode: 0o700 });
+    const fd = openSync(dir, 'r');
+    expect(() =>
+      withParentOpen(fd, () => {
+        closeSync(fd); // the restoring fchmod now fails with EBADF
+        throw new Error('the work failed');
+      }),
+    ).toThrow('the work failed');
+  });
+
+  it('returns what the work returns and restores the mode', () => {
+    const dir = join(scratch, 'parent2');
+    mkdirSync(dir, { mode: 0o700 });
+    const fd = openSync(dir, 'r');
+    try {
+      expect(withParentOpen(fd, () => 7)).toBe(7);
+    } finally {
+      closeSync(fd);
+    }
+  });
+});
+
+describe('checkRunAsSessionStore (issue #182)', () => {
+  it('says when its scratch directory could not be removed, with the check\'s own result', () => {
+    const spec = { user: { name: 'nobody-here', uid: 4242, gid: 4242 } } as never;
+    const reason = checkRunAsSessionStore(join(scratch, 'sessions'), spec, () => {
+      throw new Error('EBUSY');
+    });
+    expect(reason).toContain('could not be removed: EBUSY');
   });
 });

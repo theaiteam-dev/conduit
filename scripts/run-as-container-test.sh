@@ -36,6 +36,7 @@ tests='src/worker/run-as.container.test.ts
 src/controller/executor-harness-run-as.container.test.ts
 src/controller/executor-harness-session-run-as.container.test.ts
 src/worker/run-as-session-helper.test.ts
+src/worker/harness-session-store.test.ts
 src/worker/harness-adapter-agent-sdk-session-run-as.test.ts
 src/worker/harness-adapter-claude.test.ts
 src/worker/harness-adapter-codex.test.ts

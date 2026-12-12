@@ -284,6 +284,38 @@ describeLinux(`the run_as session helper's copies${unavailable !== undefined ? `
     closeSync(openConfigDir(config));
   });
 
+  it('stage: a failed cleanup does not replace the copy failure that caused it', () => {
+    writeConfigSession();
+    persistSessionToSlot(dirFd(config), dirFd(slot), ID);
+    const fresh = join(root, 'config3');
+    mkdirSync(fresh, { mode: 0o700 });
+    let projectsOpens = 0;
+    const deps: AnchoredDeps = {
+      beforeOpen: (_parent, name) => {
+        if (name === 'subagents') throw new Error('copy failed');
+        if (name === 'projects' && ++projectsOpens === 2) throw new Error('cleanup failed');
+      },
+    };
+    expect(() => stageSession(dirFd(slot), dirFd(fresh), ID, deps)).toThrow('copy failed');
+    expect(projectsOpens).toBe(2);
+  });
+
+  it('keep: a project directory that cannot be searched closes its descriptor and throws', () => {
+    if (process.getuid?.() === 0) return; // root searches any directory
+    writeConfigSession();
+    const slugDir = join(config, 'projects', SLUG);
+    const count = () => readdirSync('/proc/self/fd').length;
+    chmodSync(slugDir, 0o400);
+    try {
+      const before = count();
+      expect(() => persistSessionToSlot(dirFd(config), dirFd(slot), ID)).toThrow();
+      // dirFd() above opened two descriptors that stay open until afterEach.
+      expect(count() - before).toBe(2);
+    } finally {
+      chmodSync(slugDir, 0o700);
+    }
+  });
+
   it('exits 3 for absent and 0 for done, through its command line', () => {
     const cwd = process.cwd();
     const errors: string[] = [];

@@ -267,7 +267,11 @@ export function stageSession(slotFd: number, configFd: number, sessionId: string
         copyTreeAt(projectsFd, dst, deps);
       } catch (err) {
         closeSync(dst);
-        removeAt(configFd, PROJECTS_DIR, deps);
+        try {
+          removeAt(configFd, PROJECTS_DIR, deps);
+        } catch {
+          /* the copy's failure is the one reported */
+        }
         throw err;
       }
       closeSync(dst);
@@ -298,7 +302,14 @@ export function persistSessionToSlot(configFd: number, slotFd: number, sessionId
     for (const name of readdirSync(at(projectsFd, '.'))) {
       const fd = openDirAt(projectsFd, name, deps);
       if (fd === undefined) continue;
-      if (lstatAt(fd, `${sessionId}.jsonl`)?.isFile() === true) slugs.push({ name, fd });
+      let holds: boolean;
+      try {
+        holds = lstatAt(fd, `${sessionId}.jsonl`)?.isFile() === true;
+      } catch (err) {
+        closeSync(fd);
+        throw err;
+      }
+      if (holds) slugs.push({ name, fd });
       else closeSync(fd);
     }
     if (slugs.length === 0) return false;

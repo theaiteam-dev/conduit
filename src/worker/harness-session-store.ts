@@ -425,13 +425,22 @@ function giveParentToGroup(fd: number, parent: string, spec: RunAsSpec): void {
 }
 
 /** Run `fn` with `run-as/` open to the login for adding or removing its own entry, and close it again. */
-function withParentOpen<T>(fd: number, fn: () => T): T {
+export function withParentOpen<T>(fd: number, fn: () => T): T {
   fchmodKeepingSetgid(fd, RUN_AS_PARENT_OPEN_MODE);
+  let result: T;
   try {
-    return fn();
-  } finally {
-    fchmodKeepingSetgid(fd, RUN_AS_PARENT_MODE);
+    result = fn();
+  } catch (err) {
+    // `fn`'s failure is the one reported; a failed restore must not replace it.
+    try {
+      fchmodKeepingSetgid(fd, RUN_AS_PARENT_MODE);
+    } catch {
+      /* the next call to ensureRunAsSessionSlot closes run-as/ again */
+    }
+    throw err;
   }
+  fchmodKeepingSetgid(fd, RUN_AS_PARENT_MODE);
+  return result;
 }
 
 /**
@@ -576,22 +585,27 @@ function removeRunAsSessionSlots(dir: string): void {
  * directory, have the helper write and read a file in it as the login, and
  * remove it all. Undefined when it works, else the sentence that says why not.
  */
-export function checkRunAsSessionStore(root: string, spec: RunAsSpec): string | undefined {
+export function checkRunAsSessionStore(
+  root: string,
+  spec: RunAsSpec,
+  remove: (dir: string) => void = removeHarnessSessionDir,
+): string | undefined {
   const dir = join(root, `.doctor-${process.pid}-${randomBytes(4).toString('hex')}`);
+  let reason: string | undefined;
   try {
     mkdirSync(root, { recursive: true, mode: 0o700 });
     mkdirSync(dir, { mode: 0o700 });
     ensureRunAsSessionSlot(dir, spec);
     const result = runHelper(dir, spec, ['probe', String(spec.user.uid)]);
-    if (result.status !== 0) return helperError('use the session directory', spec, result).message;
-    return undefined;
+    if (result.status !== 0) reason = helperError('use the session directory', spec, result).message;
   } catch (err) {
-    return (err as Error).message.replace(/^run_as: /, '');
-  } finally {
-    try {
-      removeHarnessSessionDir(dir);
-    } catch {
-      /* the check's own result is what is reported */
-    }
+    reason = (err as Error).message.replace(/^run_as: /, '');
   }
+  try {
+    remove(dir);
+  } catch (err) {
+    const left = `the check's scratch directory '${dir}' could not be removed: ${(err as Error).message}`;
+    reason = reason === undefined ? left : `${reason}; ${left}`;
+  }
+  return reason;
 }

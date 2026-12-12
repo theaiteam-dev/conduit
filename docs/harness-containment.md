@@ -1037,7 +1037,9 @@ It cannot rename or remove another user's entry (the sticky bit). An entry it ad
 uid name is refused when that login's next call prepares its directory, so the call holds
 with a sentence: a login can stop another login that shares a key from keeping a session
 under it, until the key is dropped. It cannot make the kernel follow a link or read
-anything: the kernel opens no path inside `run-as/` but the directory itself, and `session
+anything: the kernel opens no path inside `run-as/` but the directory itself (it looks at a
+`run-as/<uid>` entry with `lstat` through that descriptor, to refuse a link or another user's
+entry, and opens nothing it finds there), and `session
 drop` removes every entry that is not the kernel's as its owner.
 
 **Billing under `run_as`.** The baseline stays the kernel's, in `run-as-baseline.json`
