@@ -19,7 +19,15 @@ import type { FlowConfig, StationConfig } from '../types/kernel';
 import { openConduitDB, type ConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
 import { ensureCheckpointSchema } from '../checkpoint/checkpoint';
 import { runExecutor } from './executor';
-import { holdsSwitchCapabilities, readCapabilitySets, SWITCH_CAPS_MISSING } from '../worker/run-as';
+import {
+  CAP_SETGID,
+  CAP_SETUID,
+  holdsSwitchCapabilities,
+  readCapabilitySets,
+  setSwitchCapabilitiesForTesting,
+  SWITCH_CAPS_MISSING,
+  type AmbientCapabilityOps,
+} from '../worker/run-as';
 
 let dir: string;
 let db: ConduitDB | null;
@@ -33,6 +41,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setSwitchCapabilitiesForTesting();
   db?.close();
   db = null;
   process.chdir(cwd);
@@ -146,5 +155,71 @@ describeMissing('switch_caps: keep on a kernel without the capabilities (issue #
     expect(spawned).toBe(0);
     expect(db.getCard(DEFAULT_RUN_ID, 'entry')!.status).toBe('held');
     expect(terminalReasons()[0]).toContain("deterministic station 'sw' keeps the switch capabilities");
+  });
+});
+
+/** A Linux host whose kernel holds both capabilities, with ambient-set operations that raise only `raisable`. */
+function fakeHost(raisable: number[]) {
+  const log: string[] = [];
+  const ambient = new Set<number>();
+  const ops: AmbientCapabilityOps = {
+    isSet: (cap) => ambient.has(cap),
+    raise: (cap) => {
+      log.push(`raise ${cap}`);
+      if (!raisable.includes(cap)) return false;
+      ambient.add(cap);
+      return true;
+    },
+    lower: (cap) => {
+      log.push(`lower ${cap}`);
+      ambient.delete(cap);
+    },
+  };
+  setSwitchCapabilitiesForTesting({ platform: 'linux', capabilities: () => ({ permitted: 0xc0n, inheritable: 0xc0n }), ops });
+  return { log, ambient };
+}
+
+describe('switch_caps: keep on a kernel that holds the capabilities (issue #191)', () => {
+  it('runs the command inside the raise and advances the card', async () => {
+    const host = fakeHost([CAP_SETUID, CAP_SETGID]);
+    db = openDb();
+    await drive(buildFlow());
+    expect(db.getCard(DEFAULT_RUN_ID, 'entry')!.lane).toBe('done');
+    expect(existsSync(join(dir, 'ran'))).toBe(true);
+    expect(host.log).toEqual([`raise ${CAP_SETUID}`, `raise ${CAP_SETGID}`, `lower ${CAP_SETUID}`, `lower ${CAP_SETGID}`]);
+    expect(host.ambient.size).toBe(0);
+  });
+
+  it('holds the card, spending no attempt, when the raise fails at the spawn', async () => {
+    fakeHost([CAP_SETUID]);
+    db = openDb();
+    await drive(buildFlow());
+    const card = db.getCard(DEFAULT_RUN_ID, 'entry')!;
+    expect(card.status).toBe('held');
+    expect(card.attempt).toBe(0);
+    expect(existsSync(join(dir, 'ran'))).toBe(false);
+    expect(terminalReasons()).toEqual([
+      `deterministic station 'sw' keeps the switch capabilities (worker.switch_caps: keep), and ${SWITCH_CAPS_MISSING}`,
+    ]);
+  });
+
+  it('discards the unfired outbox intent of an effectful station when the raise fails', async () => {
+    fakeHost([]);
+    db = openDb();
+    await drive(buildFlow({ effectful: true }));
+    expect(db.getCard(DEFAULT_RUN_ID, 'entry')!.status).toBe('held');
+    expect(existsSync(join(dir, 'ran'))).toBe(false);
+    const { n } = db.getStateDb().prepare('SELECT COUNT(*) AS n FROM outbox').get() as { n: number };
+    expect(n).toBe(0);
+  });
+
+  it('does not touch the ambient set for a station without the key', async () => {
+    const host = fakeHost([CAP_SETUID, CAP_SETGID]);
+    db = openDb();
+    const flow = buildFlow();
+    delete (flow.stations['sw'] as { switch_caps?: string }).switch_caps;
+    await drive(flow);
+    expect(db.getCard(DEFAULT_RUN_ID, 'entry')!.lane).toBe('done');
+    expect(host.log).toEqual([]);
   });
 });

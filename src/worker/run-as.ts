@@ -248,8 +248,25 @@ const LIBC_NAMES = ['libc.so.6', `libc.musl-${process.arch === 'arm64' ? 'aarch6
 
 let libcOps: AmbientCapabilityOps | { error: string } | undefined;
 
+/** What the switch_caps path sees instead of the host, set only by tests (`setSwitchCapabilitiesForTesting`). */
+let testSwitchCaps:
+  | { platform: NodeJS.Platform; capabilities: () => { permitted: bigint; inheritable: bigint } | undefined; ops: AmbientCapabilityOps }
+  | undefined;
+
+/**
+ * Make `checkKeepSwitchCapabilities` and the default ambient-set operations
+ * report the given host, for executor tests on a host that cannot raise the
+ * capabilities; no argument restores the real host. The container suite
+ * (../controller/executor-deterministic-switch-caps.container.test.ts) runs
+ * the real one.
+ */
+export function setSwitchCapabilitiesForTesting(host?: typeof testSwitchCaps): void {
+  testSwitchCaps = host;
+}
+
 /** prctl through libc, opened once. An error when there is no libc to call it through. */
 function defaultAmbientOps(): AmbientCapabilityOps | { error: string } {
+  if (testSwitchCaps !== undefined) return testSwitchCaps.ops;
   if (libcOps !== undefined) return libcOps;
   if (process.platform !== 'linux') {
     libcOps = { error: `capabilities are Linux-only (platform ${process.platform})` };
@@ -397,9 +414,9 @@ export function checkKeepSwitchCapabilities(
     capabilities?: () => { permitted: bigint; inheritable: bigint } | undefined;
   } = {},
 ): { ok: true } | { ok: false; reason: string } {
-  const platform = deps.platform ?? process.platform;
+  const platform = deps.platform ?? testSwitchCaps?.platform ?? process.platform;
   if (platform !== 'linux') return { ok: false, reason: `worker.switch_caps needs Linux (platform ${platform})` };
-  const caps = (deps.capabilities ?? (() => readCapabilitySets()))();
+  const caps = (deps.capabilities ?? testSwitchCaps?.capabilities ?? (() => readCapabilitySets()))();
   if (caps === undefined || !holdsSwitchCapabilities(caps)) return { ok: false, reason: SWITCH_CAPS_MISSING };
   return { ok: true };
 }
