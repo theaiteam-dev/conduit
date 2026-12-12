@@ -207,7 +207,9 @@ describe('issue #181: run_as through the executor', () => {
 });
 
 describe('issue #182: a keyed session under run_as', () => {
-  it('holds before invoking, naming both settings, when a flow loaded without the registry reaches an engine default', async () => {
+  // The pair was refused before #182. It now goes through the same run_as preparation as any station, so an
+  // absent login holds on the run_as reason, before the session's lease is taken.
+  it('prepares run_as for a keyed station and holds on the run_as reason, not a refusal of the pair', async () => {
     db = openDb();
     const { adapter, calls } = fakeHarness({ name: 'agent-sdk', canRunAs: true, runAs: ABSENT_LOGIN });
     const registry = createHarnessRegistry([adapter]);
@@ -244,15 +246,15 @@ stations:
     next: done
 `,
     );
-    // Loaded without the registry, so the loader cannot see the engine default and the executor must refuse.
-    const loaded = loadFlow(join(dir, 'flow.yaml'));
+    const loaded = loadFlow(join(dir, 'flow.yaml'), { harnessRegistry: registry });
     if (!loaded.ok) throw new Error(`fixture flow invalid: ${JSON.stringify(loaded.errors)}`);
     await run(loaded.flow, registry);
 
     expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('hold');
     expect(calls).toHaveLength(0);
-    expect(terminalReasons(db).join('\n')).toContain(
-      `harness station 'coder' cannot run its child as '${ABSENT_LOGIN}': worker.session.key and run_as together are not supported yet`,
-    );
+    const reasons = terminalReasons(db).join('\n');
+    expect(reasons).toContain(`harness station 'coder' cannot run its child as '${ABSENT_LOGIN}': ${hostReason}`);
+    expect(reasons).not.toContain('not supported');
+    expect(reasons).not.toContain('could not take its session');
   });
 });

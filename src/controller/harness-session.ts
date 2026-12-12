@@ -9,7 +9,9 @@
  *      is a non-empty scalar;
  *   2. names the key's directory (harness-session-store.ts) and creates it;
  *   3. takes the key's lease in the state DB, waiting while another live
- *      process holds it, up to the station's own timeout plus a margin.
+ *      process holds it, up to the station's own timeout plus a margin;
+ *   4. under run_as (issue #182), makes the login's own directory for the key
+ *      (harness-session-store.ts `ensureRunAsSessionSlot`), as that login.
  *
  * Any step that fails returns a reason, and the executor holds the card: a
  * keyed station never runs without its session, and never guesses a key.
@@ -27,7 +29,10 @@ import type { FlowConfig, StationConfig } from '../types/kernel';
 import type { HarnessSessionBinding } from '../worker/harness-adapter';
 import { resolveInputPath } from '../flow/resolve-input';
 import { resolveRunKey } from '../ingress/run-key';
-import { ensureHarnessSessionDir, harnessSessionDir, harnessSessionsRoot, recoverInterruptedSwap } from '../worker/harness-session-store';
+import {
+  ensureHarnessSessionDir, ensureRunAsSessionSlot, harnessSessionDir, harnessSessionsRoot, recoverInterruptedSwap,
+} from '../worker/harness-session-store';
+import type { RunAsSpec } from '../worker/run-as';
 import type { LeaseLiveness } from '../run/run-lock';
 import {
   acquireHarnessSessionLease, harnessSessionKeyJson, readHarnessSession, recordHarnessSessionId,
@@ -65,6 +70,8 @@ export interface PrepareHarnessSessionArgs {
   nowMs?: () => number;
   pid?: number;
   liveness?: LeaseLiveness;
+  /** The login the call's child runs as (issue #182). Absent: the kernel keeps the files itself, as before. */
+  runAs?: RunAsSpec;
 }
 
 /** Read the key parts from the station's first declared input. */
@@ -133,6 +140,20 @@ export async function prepareHarnessSession(args: PrepareHarnessSessionArgs): Pr
     recoverInterruptedSwap(storeDir);
   } catch {
     /* a session that cannot be recovered is started fresh and journaled as session-lost */
+  }
+
+  // Issue #182: under run_as the files live in a directory the login owns. One that cannot be made is a
+  // deployment problem, like a store directory that cannot be made, so the card holds.
+  if (args.runAs !== undefined) {
+    try {
+      ensureRunAsSessionSlot(storeDir, args.runAs);
+    } catch (e) {
+      releaseHarnessSessionLease(db, ref, pid);
+      return {
+        ok: false,
+        reason: `cannot make its session directory for run_as user '${args.runAs.user.name}': ${(e as Error).message.replace(/^run_as: /, '')}`,
+      };
+    }
   }
 
   let released = false;
