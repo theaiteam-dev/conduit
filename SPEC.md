@@ -1066,7 +1066,9 @@ totals already billed, which the kernel stores with the session, per model, toke
 cost, floored at zero. A call that ends without reporting totals is billed nothing and leaves
 the stored totals unchanged, so the next resumed call bills what it spent. Without stored
 totals a resumed call is billed its own requests and journals `lifecycle
-session-baseline-missing`. When the child runs as another user (`run_as`, issue #182), the
+session-baseline-missing`. The CLI restores the totals from the transcript, which the child
+can rewrite; a resumed call whose reported totals are below the stored ones is billed its
+own requests and journals `lifecycle session-totals-backwards`. When the child runs as another user (`run_as`, issue #182), the
 session's files are kept in a directory that login owns and are copied in and out as that
 login, without following a link; the stored totals stay the kernel's. A session kept in one
 mode, or by one login, is not resumed in the other or by another: that call starts a fresh

@@ -956,6 +956,16 @@ assistant message's usage, once per request), which leaves out the side-task req
 `modelUsage` reports; its cost is the reported total scaled by its share of the reported
 tokens. The returned usage, the budget folds and the journaled usage event all get the
 billed figure. The baseline never enters the child's config dir.
+
+The CLI restores a session's totals on `--resume` from a cost entry it writes into the
+transcript, and the transcript is the child's: a child that rewrites or truncates it
+between calls lowers the totals the next resumed call reports. When a resumed call's
+reported cost, or any token class or cost of a model the baseline holds, is below the
+baseline, or a model of the baseline is missing, the baseline does not describe the
+session. The call is billed its own requests, as when the baseline is missing, and
+journals `lifecycle session-totals-backwards`; its result's totals become the next
+baseline. This holds with and without `run_as`. It does not catch a rewrite that leaves
+every total at or above the baseline, so totals the child raised are billed as reported.
 `conduit session drop <flow> <station> <key part>...` removes a key's id and files, and
 is refused while an invocation holds the key.
 
@@ -977,21 +987,27 @@ The login's directory is made by the same function that makes every other direct
 `run_as` child writes, as the login, before the call and while the key's lease is held. A
 directory that cannot be made (the kernel's user is not in the login's group, or the
 helper cannot run) holds the card with a sentence naming the login, and `conduit doctor`
-checks it beforehand.
+checks it beforehand. An entry already at `run-as/<uid>` that is a symlink, not a
+directory, or another user's is refused before anything runs as the login, so nothing
+acts on what a link points at, and the card holds with the same sentence.
 
 **How the files move.** The helper is `src/worker/run-as-session-helper.ts`, run by the
 kernel's `bun` through the same switch as the child, with its working directory set to
 `<hash>/run-as/`. The directory change is made before the switch, so the helper starts
 inside a directory the login can search but could not reach by name: every directory above
-it is the kernel's, mode 0700. Before the call it copies the stored session into the
+it is the kernel's, mode 0700. Before it opens anything the helper makes itself
+non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`), which closes its `/proc/<pid>/cwd` and
+`/proc/<pid>/fd/` to other processes of the login, and it refuses to run if that fails.
+`execve` makes a process dumpable again, so the time Bun takes to start and load the
+helper, before that call, stays open. Before the call it copies the stored session into the
 config dir; after the call, on every path, it copies the session the CLI reported into a
 new `session.new-*` and renames it into place. The kernel reads nothing from inside the
 login's directory, and nothing from the helper but its exit status: staged, kept, no
 session, or failed.
 
 **Links.** A child of the same login can write the config dir while the helper copies out
-of it (it sits in the OS temp dir), and can reach the login's directory through the
-helper's `/proc` entries while the helper runs. The helper therefore opens every entry with
+of it (it sits in the OS temp dir), and can reach the login's directory through a
+descriptor to `run-as/` (below). The helper therefore opens every entry with
 `O_NOFOLLOW` through its parent's descriptor (`/proc/self/fd/<parent>/<name>`), checks it
 on the descriptor it got, lists and enters directories only through descriptors, and
 creates every copy through the destination's descriptor with `O_EXCL`, as the owned-path
@@ -1002,24 +1018,41 @@ opens a path inside the login's directory.
 **Who can read a kept session.** The login, and therefore every child run as that login.
 That includes children of other stations, other flows and other keys that run as the same
 login: two stations that share a login and hold different keys can each read the other's
-kept session, by reaching it through a session helper's `/proc` entries while the helper
-runs, or by reading the call's config dir in the OS temp dir while the call runs. Give a
-station whose sessions must stay apart its own login. The kernel's user can see that the
-login's directory exists and remove it as the login, and cannot read inside it. A third
-user can read none of it: `harness-sessions/` and `<hash>/` are the kernel's, mode 0700.
-Between calls the login can search `run-as/` but cannot list it, add to it, or rename or
-remove its own directory there.
+kept session. A process of the login can open the call's config dir in the OS temp dir
+while the call runs. It can also open `/proc/<pid>/cwd` of a session helper in the moment
+between the helper's start and its `prctl` call, and so get a descriptor to `run-as/` that
+it can keep after the helper exits. With that descriptor it reaches `run-as/<uid>/` of its
+own login at any time, not only while a helper runs. Give a station whose sessions must
+stay apart its own login. The kernel's user can see that the login's directory exists and
+remove it as the login, and cannot read inside it. A third user can read none of it:
+`harness-sessions/` and `<hash>/` are the kernel's, mode 0700, and `run-as/<uid>/` is the
+login's, mode 0700; a second login sharing the key holds no group on another login's
+directory.
+
+**What a login can do to `run-as/`.** Through its path, nothing but search: it cannot list
+`run-as/`, add to it, or rename or remove its own directory there. Through a kept
+descriptor it can also add entries while the directory is open (01730) to its group: when
+its own login's directory is made, and while `session drop` removes that login's entries.
+It cannot rename or remove another user's entry (the sticky bit). An entry it adds under a
+uid name is refused when that login's next call prepares its directory, so the call holds
+with a sentence: a login can stop another login that shares a key from keeping a session
+under it, until the key is dropped. It cannot make the kernel follow a link or read
+anything: the kernel opens no path inside `run-as/` but the directory itself, and `session
+drop` removes every entry that is not the kernel's as its owner.
 
 **Billing under `run_as`.** The baseline stays the kernel's, in `run-as-baseline.json`
-beside the login's directory, so a child cannot change what its next resumed call is
-billed. It is written before the helper's copy and moved into place only after the copy
-is in place; a copy that fails leaves the old session and its baseline together. Every
-other billing rule above is unchanged.
+beside the login's directory, so a child cannot rewrite it. It is written before the
+helper's copy and moved into place only after the copy is in place; a copy that fails
+leaves the old session and its baseline together. The transcript is still the login's, and
+the CLI restores the totals it reports from it, so a child can lower them; that case bills
+the call's own requests, as described above. Every other billing rule above is unchanged.
 
 **Failures.** A stage that fails partway is removed by the helper (and again by the
 kernel, as the login, if the helper died first), and the call starts a fresh session with
 `lifecycle session-lost`. A keep that fails leaves the stored session and its baseline as
 they were and journals `lifecycle session-not-kept`. Neither changes the call's outcome.
+Neither copy has a size limit, in either direction, and the login's directory is on the
+state DB's filesystem; a bound is tracked with issue #188.
 
 **Turning `run_as` on or off, or changing the login.** A session is kept where the mode it
 ran in keeps it: by the kernel in `<hash>/session/` without `run_as`, and in
@@ -1029,8 +1062,11 @@ fresh session with `lifecycle session-lost`, and the new session's id replaces t
 one. Nothing is migrated, and nothing throws. The files of the earlier mode or login stay
 until the key is dropped.
 
-**Dropping.** `conduit session drop` removes each login's directory under `run-as/` as
-that login, then the rest of the key's directory. That needs `CAP_SETUID` and `CAP_SETGID`,
+**Dropping.** `conduit session drop` removes every entry under `run-as/` that is not the
+kernel's as the login that owns it, whatever its name or type (`rm -rf` as that login
+removes a link, not what it points at), then the rest of the key's directory. It reads
+`run-as/` again after each pass, and fails with a sentence if entries are still appearing
+after four. That needs `CAP_SETUID` and `CAP_SETGID`,
 as the kernel has; a `session drop` run without them fails, says nothing was dropped, and
 leaves the stored id and the files as they were.
 

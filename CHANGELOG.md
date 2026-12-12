@@ -43,6 +43,9 @@ historical context, not public releases or public repository history.
   removes them as the login
   ([#182](https://github.com/theaiteam-dev/conduit/issues/182)). `conduit
   doctor`'s run-as check also checks that a session can be kept for the login.
+  A resumed call whose reported session totals are below what was already
+  billed (the CLI restores them from the transcript, which the child can
+  rewrite) is billed its own requests and journals `session-totals-backwards`.
   See `docs/harness-containment.md`.
 - The harness `usage` event carries `contextTokens`, the last request's context
   size, on the `agent-sdk` adapter, and `journal inspect` prints it.
