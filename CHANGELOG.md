@@ -49,9 +49,27 @@ historical context, not public releases or public repository history.
   See `docs/harness-containment.md`.
 - The harness `usage` event carries `contextTokens`, the last request's context
   size, on the `agent-sdk` adapter, and `journal inspect` prints it.
+- A deterministic station can keep `CAP_SETUID` and `CAP_SETGID` with
+  `worker.switch_caps: keep`
+  ([#191](https://github.com/theaiteam-dev/conduit/issues/191)), so its own
+  command can switch users (`setpriv --reuid=<login> ...`). The kernel starts
+  that station's process, and no other child, with both in its ambient set.
+  Rejected at load on any other kind of station and off Linux. A kernel that
+  does not hold them holds the station's card with a sentence, and
+  `conduit doctor <flow>` reports it. `conduit explain` shows the key. The
+  station can become any user and must drop both before it starts anything
+  untrusted. See docs/harness-containment.md.
 
 ### Changed
 
+- **Behaviour change for deployments that grant the kernel `CAP_SETUID` and
+  `CAP_SETGID`.** Since #184 (`run_as`, issue #181) the kernel takes both out
+  of its ambient set at start, so no child inherits them. A deterministic
+  station that switched users itself with the inherited capabilities (for
+  example `setpriv --reuid=<login> ...`) now fails with `setresuid failed:
+  Operation not permitted`. Declare `worker.switch_caps: keep` on that station
+  ([#191](https://github.com/theaiteam-dev/conduit/issues/191)). Deployments
+  that do not grant the capabilities are not affected.
 - The state DB schema is version 13 (adds `harness_sessions`). An older DB is
   migrated on open; a binary older than this one refuses a version 13 DB.
 

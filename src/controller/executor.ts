@@ -56,9 +56,9 @@ import {
   type WriteConfinement,
 } from '../worker/landlock-confinement';
 import { resolveContainment } from '../worker/cgroup-containment';
-import { prepareRunAsCall, readRunAsOutput, type RunAsSpec } from '../worker/run-as';
+import { checkKeepSwitchCapabilities, prepareRunAsCall, readRunAsOutput, RUN_AS_FAILED_CODE, SWITCH_CAPS_KEEP, type RunAsSpec } from '../worker/run-as';
 import { attemptClaim, beginWork, renewLease, reconcile } from '../dispatch/claim';
-import { checkCommandAllowed, runDeterministic, deterministicCardEnv } from '../worker/deterministic';
+import { checkCommandAllowed, runDeterministic, deterministicCardEnv, type DeterministicResult } from '../worker/deterministic';
 import { runTransformStation, coerciveParse, computeFindingsHash } from '../worker/transform';
 import type {
   HarnessRegistry, MountedInput, HarnessResult, KnownUsage, UsageBreakdown, RateLimitSnapshot,
@@ -1296,7 +1296,10 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         !stationConfig.effectful &&
         stationConfig.gateCheck === undefined &&
         stationConfig.deliver === undefined &&
-        flow.defaults?.enforceOwnedPaths !== true;
+        flow.defaults?.enforceOwnedPaths !== true &&
+        // Issue #191: a pool worker starts without the switch capabilities and
+        // could not pass them on; a station that keeps them runs in-process.
+        stationConfig.switch_caps === undefined;
 
       if ((concurrency > 1 || poolMode) && spawn !== undefined && poolEligible) {
         // ── Pool path (plain pure deterministic stations, spawn+onMessage wired) ─
@@ -2574,6 +2577,38 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
     return false;
   }
 
+  // Issue #191: a station that keeps the switch capabilities needs a kernel
+  // that holds them. Checked before anything else, the outbox intent included,
+  // and a failure holds the card without spending an attempt: retrying cannot
+  // fix a deployment. The raise at the spawn can still fail; runStationCommand
+  // below holds on that too.
+  const keepSwitchCaps = stationConfig.switch_caps === SWITCH_CAPS_KEEP;
+  const switchCapsHold = (reason: string): string =>
+    `deterministic station '${stationId}' keeps the switch capabilities (worker.switch_caps: keep), and ${reason}`;
+  if (keepSwitchCaps) {
+    const ready = checkKeepSwitchCapabilities();
+    if (!ready.ok) {
+      escalateToHold(stateDb, db, cardId, stationId, card, switchCapsHold(ready.reason), err, runId);
+      return false;
+    }
+  }
+  const runStationCommand = async (): Promise<DeterministicResult | { held: string }> => {
+    try {
+      return await runDeterministic(
+        { command: stationConfig.command!, args: stationConfig.args ?? [] },
+        {
+          allowlist: commandAllowlist, cwd: projectRoot, timeoutMs, env: deterministicCardEnv(card.rework_count ?? 0, card.attempt ?? 0),
+          ...(keepSwitchCaps ? { keepSwitchCaps: true } : {}),
+        },
+      );
+    } catch (runErr) {
+      if (keepSwitchCaps && (runErr as { code?: string }).code === RUN_AS_FAILED_CODE) {
+        return { held: switchCapsHold((runErr as Error).message.replace(/^switch_caps: /, '')) };
+      }
+      throw runErr;
+    }
+  };
+
   // MARK_DONE integrity baseline (SPEC §5/§6): snapshot the project tree BEFORE
   // the command runs so we can later verify its writes stayed within the card's
   // owned_paths. Only taken when the flow opts in AND the card declares
@@ -2638,10 +2673,13 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
       intent: { kind: 'deterministic', station: stationId, command: stationConfig.command, args: stationConfig.args ?? [] },
     });
 
-    const result = await runDeterministic(
-      { command: stationConfig.command!, args: stationConfig.args ?? [] },
-      { allowlist: commandAllowlist, cwd: projectRoot, timeoutMs, env: deterministicCardEnv(card.rework_count ?? 0, card.attempt ?? 0) },
-    );
+    const result = await runStationCommand();
+    if ('held' in result) {
+      // Nothing was spawned: the intent written above never fired.
+      discardIntent(stateDb, idempotencyKey);
+      escalateToHold(stateDb, db, cardId, stationId, card, result.held, err, runId);
+      return false;
+    }
 
     if (result.ok) {
       // Side effect landed — commit the intent, then advance via the FSM.
@@ -2698,10 +2736,11 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
   }
 
   // ── Pure (effectful=false) deterministic station — original behaviour ──────
-  const result = await runDeterministic(
-    { command: stationConfig.command!, args: stationConfig.args ?? [] },
-    { allowlist: commandAllowlist, cwd: projectRoot, timeoutMs, env: deterministicCardEnv(card.rework_count ?? 0, card.attempt ?? 0) },
-  );
+  const result = await runStationCommand();
+  if ('held' in result) {
+    escalateToHold(stateDb, db, cardId, stationId, card, result.held, err, runId);
+    return false;
+  }
 
   if (result.ok) {
     // the deterministic-output work fix 1 — persist stdout to the single declared output when the

@@ -5,6 +5,10 @@
 # CAP_SETUID and CAP_SETGID as its only capabilities (permitted, inheritable,
 # ambient and bounding), and `conduit` a member of the second login's group.
 #
+# The same grant lets a deterministic station keep the capabilities with
+# worker.switch_caps: keep (issue #191); its container test also starts the
+# real CLI with and without them.
+#
 # A second login, conduit-other, is the login a keyed session's station is
 # switched to mid-test and the third user that must not read the first
 # login's session (issue #182); `conduit` is in its group too.
@@ -35,6 +39,7 @@ docker build -t "$image" "$root"
 tests='src/worker/run-as.container.test.ts
 src/controller/executor-harness-run-as.container.test.ts
 src/controller/executor-harness-session-run-as.container.test.ts
+src/controller/executor-deterministic-switch-caps.container.test.ts
 src/worker/run-as-session-helper.test.ts
 src/worker/harness-session-store.test.ts
 src/worker/harness-adapter-agent-sdk-session-run-as.test.ts

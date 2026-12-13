@@ -755,7 +755,8 @@ cases of the containment conformance suite, and by `src/worker/run-as.container.
   grant that file.
 - **Gate critics** still run as the kernel's user: the critic writes `verdict.json` at the
   project root, which the switch would refuse. Deterministic stations run as the kernel's
-  user, as before.
+  user, as before; one that must switch users itself declares `worker.switch_caps: keep`
+  ([below](#a-deterministic-station-that-switches-users-itself-switch_caps)).
 - **Token refresh.** A link to the operator's credentials would only work if the login could
   read the operator's file, so the kernel copies it instead: it reads `.credentials.json`
   (Claude) or `auth.json` (Codex) and writes a 0600 copy, owned by the login, into the
@@ -804,13 +805,85 @@ podman run --systemd=always --user root --entrypoint sh <image> -c '
 Add the login in the image rather than at start if the container's root filesystem is
 read-only. The kernel takes the two capabilities out of its ambient set at start and
 raises them only around a spawn that switches, so other children, deterministic stations
-and gate critics included, start with none. They stay in the kernel's permitted and
+and gate critics included, start with none. The one exception is a deterministic station that
+declares `worker.switch_caps: keep` (next section). They stay in the kernel's permitted and
 inheritable sets; a child without `run_as` that executed a file carrying inheritable file
 capabilities could still gain them. The engine image has no such file: `getcap -r /`, run
 after installing `libcap2-bin` (the image does not ship it), lists none. The bounding set above limits the worst case to those two.
 `scripts/run-as-container-test.sh` runs the run_as tests in the engine image this way, and
 CI runs it with `CONDUIT_REQUIRE_RUN_AS=1`, so a missing prerequisite fails the job instead
 of skipping.
+
+## A deterministic station that switches users itself (`switch_caps`)
+
+Since the kernel lowers `CAP_SETUID` and `CAP_SETGID` from its ambient set at start, a
+deterministic station inherits neither. A station whose own command switches users, for
+example `setpriv --reuid=<login> --regid=<login> --clear-groups --inh-caps=-all
+--ambient-caps=-all -- <untrusted child>`, then fails with `setresuid failed: Operation not
+permitted`, and under `no_new_privs` it has no way to get them back. Such a station declares
+it ([#191](https://github.com/theaiteam-dev/conduit/issues/191)):
+
+```yaml
+- id: sandbox
+  worker:
+    kind: deterministic
+    command: setpriv
+    args: [--reuid=conduit-agent, --regid=conduit-agent, --clear-groups,
+           --inh-caps=-all, --ambient-caps=-all, --no-new-privs, --, run-tool]
+    switch_caps: keep
+```
+
+`keep` is the only value. The loader rejects the key on any station that is not a
+deterministic station running its command (a harness child switches with `run_as`; a rank
+station's command never runs) and on a platform that is not Linux, naming the station.
+`conduit explain` shows `switch_caps=keep` on the station, so a reader of the flow sees which
+station holds the power.
+
+**How the grant reaches one child.** The spawn of a keyed station is made inside
+`withSwitchCapabilities`, the same helper the `run_as` switch uses: both capabilities are raised
+into the ambient set of the kernel thread that spawns, `Bun.spawn` creates the child, and both
+are lowered again before the call returns. The raise, the spawn and the lower are one
+synchronous call, so nothing else runs on that thread between the raise and the lower. Ambient
+capabilities belong to the thread that raised them, so a child started from any other thread
+never inherits them. A keyed station is never sent to the worker pool, whose processes start without them. The container suite starts a second deterministic station, a
+harness child through the harness spawn path, and a transform call while a keyed station runs,
+and each shows `CapAmb` zero.
+
+**What the station's process holds.** `CAP_SETUID` and `CAP_SETGID` in its ambient,
+permitted and effective sets. Its inheritable and bounding sets are the kernel's, and it keeps
+`no_new_privs` when the kernel has it. Beyond the kernel's own permitted and inheritable sets,
+it holds only the two capabilities above; its ambient set holds them although the kernel's does not.
+
+**What it is trusted with.** The station can become any user, root included; with the
+recommended `--bounding-set=-all,+setuid,+setgid`, a process that becomes root holds at most
+those two capabilities. It runs as the kernel's user until it switches, with everything that
+user can read and write. Its own code is responsible for dropping both capabilities before it
+starts anything untrusted. For a station that runs as a non-root user, `setpriv
+--inh-caps=-all --ambient-caps=-all` does that, and `--no-new-privs` stops the child gaining
+any back. That recipe is not enough for a station that is root: an exec as root takes the new
+permitted set from the bounding set, which still holds both, so a root station must switch to
+a non-root user before it execs anything untrusted (a switch to a non-root uid clears the
+permitted and effective sets, unless the process set `PR_SET_KEEPCAPS` first, which keeps the
+permitted set across the switch; the station's code must not set it). A keyed station that execs an untrusted program without
+dropping them hands that program the power to become any user. Put the key on
+as few stations as possible, and keep their commands fixed in the flow.
+
+**Ending what the station starts.** A deterministic station gets a cgroup when the host has one,
+and at a timeout the kernel ends everything in it with `cgroup.kill`, whatever user a process runs
+as. Without cgroup containment only the process-group kill is left: a descendant that switched to
+another user cannot be signalled by the kernel's user, the failed signal is ignored, and that
+process outlives the station and its timeout. The key is still accepted there, because the
+deployments it is for include hosts with no delegated cgroup. The station's own code must end
+what it starts as another user, or the deployment must provide cgroup containment. `conduit
+doctor <flow>` keeps `switch-caps` ok in that case and adds a notice saying so.
+
+**When the kernel does not hold them.** Before the first attempt, and before an effectful
+station writes its outbox intent, the executor checks that the kernel holds both in its
+permitted and inheritable sets. Otherwise the card holds with a sentence naming the station and
+what is missing, and no attempt is spent. A raise that still fails at the spawn holds the card
+the same way and discards the unfired intent. `conduit doctor <flow>` adds a `switch-caps`
+probe when a station declares the key: Linux, both capabilities held, and a child started with
+them raised holds both in its ambient set. Grant the capabilities as for `run_as` above.
 
 ## The child's configuration surface
 

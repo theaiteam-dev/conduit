@@ -51,7 +51,7 @@ import { findCycleNodes } from './dag-utils';
 import { validateTokenWeights } from '../control/token-weights';
 import { FEEDBACK_INPUT } from './render';
 import { harnessOutputInputOverlap } from './resolve-output';
-import { RUN_AS_NAME_RE } from '../worker/run-as';
+import { RUN_AS_NAME_RE, SWITCH_CAPS_KEEP } from '../worker/run-as';
 import { flowHarnesses } from './station-harnesses';
 import { resolveSkill, type ResolveSkillResult } from '../skills/resolve';
 import type { ParsedSkill } from '../skills/parse';
@@ -83,6 +83,8 @@ interface LoadFlowOptions {
   harnessRegistry?: HarnessRegistry;
   /** Explain only: check shipped adapter capabilities and defer unregistered agents' file lookups. */
   explainHarnessRegistry?: HarnessRegistry;
+  /** The platform worker.switch_caps is checked against (issue #191). Defaults to process.platform; injected by tests. */
+  platform?: NodeJS.Platform;
   _subflowChain?: string[];
 }
 
@@ -148,6 +150,11 @@ interface RawWorker {
    * station, whose adapter can switch users when a registry is given.
    */
   run_as?: unknown;
+  /**
+   * Issue #191: `keep` on a `kind: deterministic` station. Untrusted:
+   * validated in collectErrors (the value, the kind, the platform).
+   */
+  switch_caps?: unknown;
   /** Child flow.yaml path for a `kind: subflow` station (the original multi-flow engine work). */
   flow?: string;
   /**
@@ -468,6 +475,8 @@ function buildStationConfig(
   if (w?.session !== undefined) config.session = normalizeHarnessSession(w.session);
   // Issue #181: collectErrors has already rejected anything but a login name on a harness station.
   if (typeof w?.run_as === 'string') config.run_as = w.run_as;
+  // Issue #191: collectErrors has already rejected any value but `keep`, on any station but a deterministic one.
+  if (w?.switch_caps === SWITCH_CAPS_KEEP) config.switch_caps = SWITCH_CAPS_KEEP;
   // The original multi-flow engine work: lift the subflow child-flow reference, resolved to an absolute
   // path against the parent flow's directory (mirrors prompt_file resolution).
   if (w?.flow !== undefined) config.flow = isAbsolute(w.flow) ? w.flow : resolve(flowDir, w.flow);
@@ -1747,6 +1756,42 @@ function collectErrors(
         message:
           `Station '${station.id}' sets worker.run_as, and adapter '${resolved.adapter.name}' cannot run ` +
           `its child as another user`,
+      });
+    }
+  }
+
+  // ── Issue #191: worker.switch_caps ──
+  // The kernel lowers CAP_SETUID and CAP_SETGID for every child; `keep` names
+  // the one deterministic station started with them. On any other kind the
+  // key would be ignored (a harness child switches through run_as, a rank
+  // station's command never runs), and the capabilities are Linux's, so each
+  // of those is rejected by station name.
+  for (const station of stations) {
+    const keep = station.worker?.switch_caps;
+    if (keep === undefined) continue;
+    if (keep !== SWITCH_CAPS_KEEP) {
+      errors.push({
+        code: 'INVALID_SWITCH_CAPS',
+        message: `Station '${station.id}' has invalid worker.switch_caps '${String(keep)}': the only value is keep`,
+      });
+      continue;
+    }
+    const kind = resolveStationKind(station);
+    if (kind !== 'deterministic' || station.check?.kind === 'rank') {
+      errors.push({
+        code: 'SWITCH_CAPS_REQUIRES_DETERMINISTIC',
+        message:
+          `Station '${station.id}' sets worker.switch_caps but is a ${station.check?.kind === 'rank' ? 'rank' : String(kind ?? station.worker?.kind)} ` +
+          `station. Only a deterministic station that runs its command can keep the switch capabilities; ` +
+          `a harness child switches users with worker.run_as`,
+      });
+      continue;
+    }
+    const platform = options?.platform ?? process.platform;
+    if (platform !== 'linux') {
+      errors.push({
+        code: 'SWITCH_CAPS_REQUIRES_LINUX',
+        message: `Station '${station.id}' sets worker.switch_caps, which needs Linux capabilities (platform ${platform})`,
       });
     }
   }

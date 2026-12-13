@@ -1006,6 +1006,22 @@ adapter's spawn runs `setpriv` between the cgroup join and `llexec`, so the chil
 login's ids and groups, no capabilities and `no_new_privs`, and only `cgroup.kill` ends it.
 With neither setting, the call is made as before. Gate critics are not switched.
 
+**switch_caps (issue #191).** A kernel granted `CAP_SETUID` and `CAP_SETGID` for `run_as` takes
+both out of its ambient set at start, so no child inherits them. A `kind: deterministic` station
+may set `worker.switch_caps: keep` so that its own command can switch users. The loader rejects
+any other value (`INVALID_SWITCH_CAPS`), the key on any other kind of station or on a rank station
+(`SWITCH_CAPS_REQUIRES_DETERMINISTIC`), and the key on a platform that is not Linux
+(`SWITCH_CAPS_REQUIRES_LINUX`), each naming the station. Before the first attempt, and before an
+effectful station's outbox intent, the executor checks that the kernel holds both in its permitted
+and inheritable sets; otherwise the card holds with a sentence naming the station and what is
+missing, and no attempt is spent. The spawn raises both into the kernel thread's ambient set,
+creates the child and lowers them again in one synchronous call. Ambient capabilities belong to
+the thread that raised them, so that station's process, and no other child, starts with both in its ambient, permitted and effective sets; its inheritable and
+bounding sets and `no_new_privs` are the kernel's. A raise that fails at the spawn holds the card
+the same way and discards the unfired intent. Such a station is never sent to the worker pool. Its
+command can become any user and is responsible for dropping both before it runs anything
+untrusted. Without the key a deterministic station starts as before.
+
 The kernel decides once per process whether confinement is available: it locates the
 helper (`CONDUIT_LLEXEC`, a source-checkout build, or `llexec` on `PATH`), reads the ABI,
 and runs a real write test through it: a write inside the writable path must succeed, and
