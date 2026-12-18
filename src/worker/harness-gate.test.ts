@@ -567,3 +567,32 @@ describe('gateBuiltinToolNames: the built-in tools a station list lets the gate 
     expect(gateBuiltinToolNames(['mcp__srv__tool'])).toEqual([]);
   });
 });
+
+describe('StructuredOutput terminal gate', () => {
+  it('requires explicit opt-in, a main-thread payload, the schema, and an authorized destination', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gate-structured-'));
+    try {
+      const fields = [{ name: 'answer', type: 'string', required: true }];
+      const target = join(dir, 'answer.json');
+      const config = { projectRoot: dir, tools: ['Read', 'StructuredOutput'], structuredOutput: { fields, path: target } };
+      const terminal = { toolName: 'StructuredOutput', input: { answer: 'clean' } };
+      expect(createHarnessToolGate(config)(terminal)).toEqual({ decision: 'allow' });
+      expect(createHarnessToolGate({ ...config, tools: ['Read'] })(terminal)).toMatchObject({ code: 'tool_not_allowed' });
+      expect(createHarnessToolGate({ ...config, structuredOutput: undefined })(terminal)).toMatchObject({ code: 'tool_not_allowed' });
+      expect(createHarnessToolGate(config)({ ...terminal, agentId: 'child' })).toMatchObject({ code: 'tool_not_allowed' });
+      for (const input of [null, [], {}, { answer: 1 }, { answer: 'clean', extra: 'no' }]) {
+        expect(createHarnessToolGate(config)({ ...terminal, input })).toMatchObject({ code: 'malformed_input' });
+      }
+      expect(createHarnessToolGate({ ...config, ownedPaths: [] })(terminal)).toMatchObject({ code: 'path_escape' });
+      expect(createHarnessToolGate({ ...config, structuredOutput: { fields, path: join(dir, '../escape.json') } })(terminal)).toMatchObject({ code: 'path_escape' });
+      const elsewhere = mkdtempSync(join(tmpdir(), 'gate-structured-outside-'));
+      try {
+        symlinkSync(elsewhere, join(dir, 'link'));
+        expect(createHarnessToolGate({ ...config, structuredOutput: { fields, path: join(dir, 'link/answer.json') } })(terminal)).toMatchObject({ code: 'path_escape' });
+        symlinkSync(join(elsewhere, 'missing.json'), target);
+        expect(createHarnessToolGate(config)(terminal)).toMatchObject({ code: 'path_escape' });
+      } finally { rmSync(elsewhere, { recursive: true, force: true }); }
+      expect(gateBuiltinToolNames(config.tools)).toEqual(['Read']);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});

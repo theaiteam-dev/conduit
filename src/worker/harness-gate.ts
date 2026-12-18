@@ -16,6 +16,7 @@
 
 import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { validateStructuredOutput, type StructuredOutputSpec } from './structured-output';
 import { lexBashCommand } from './bash-lexer';
 import { checkCommandAllowed } from './deterministic';
 import { isContainedIn, resolveOwnedPath } from './integrity';
@@ -100,6 +101,8 @@ export interface HarnessGateConfig {
    * inside the project root instead. Present and empty: every write is denied.
    */
   ownedPaths?: readonly string[];
+  /** Opt-in terminal result schema and resolved first declared output. */
+  structuredOutput?: StructuredOutputSpec;
 }
 
 const WRITE_TOOLS: ReadonlySet<string> = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
@@ -165,7 +168,7 @@ function parseTools(tools: readonly string[]): ParsedTools {
  * the model only these, so it is never shown a built-in the gate would refuse.
  */
 export function gateBuiltinToolNames(tools: readonly string[]): string[] {
-  return [...parseTools(tools).names].filter((name) => !name.startsWith('mcp__'));
+  return [...parseTools(tools).names].filter((name) => !name.startsWith('mcp__') && name !== 'StructuredOutput');
 }
 
 /**
@@ -295,6 +298,14 @@ export function createHarnessToolGate(config: HarnessGateConfig): HarnessToolGat
       }
       if (toolName.startsWith('mcp__') || !names.has(toolName)) {
         return deny('tool_not_allowed', `tool ${nameForReason(toolName)} is not in the station allowlist`);
+      }
+      if (toolName === 'StructuredOutput') {
+        if (call.agentId !== undefined || config.structuredOutput === undefined) {
+          return deny('tool_not_allowed', 'StructuredOutput requires a configured main-thread result');
+        }
+        const error = validateStructuredOutput(call.input, config.structuredOutput.fields);
+        if (error !== undefined) return deny('malformed_input', error);
+        return checkWritePath('StructuredOutput', { file_path: config.structuredOutput.path }, config.projectRoot, writeBoundary);
       }
       if (toolName === 'Bash') return checkBash(call.input, bashExecutables);
       if (WRITE_TOOLS.has(toolName)) {

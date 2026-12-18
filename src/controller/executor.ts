@@ -99,7 +99,7 @@ import {
   reconcileOnResume,
 } from '../checkpoint/checkpoint';
 import type { FlowGraph } from '../checkpoint/checkpoint';
-import { checkIntegrity } from '../worker/integrity';
+import { checkIntegrity, isContainedIn } from '../worker/integrity';
 import type { IntegrityResult } from '../worker/integrity';
 import { checkConsumptionAndon, checkLiveness, planDrain, type ConsumptionAndon } from '../control/watchdog';
 import { TRANSFORM_ADAPTER_NAME } from '../worker/adapter-cache-weights';
@@ -4426,6 +4426,15 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       declaredOutputs = resolveDeclaredOutputs(stationConfig, projectRoot, card.owned_paths, {
         requireWithinProjectRoot: true,
       });
+      // A structured result replaces a directory entry by rename. Check the entry
+      // itself before any mutation, even when normal tool write checks are off.
+      // Following an existing leaf symlink here would authorize the wrong path.
+      if (stationConfig.tools?.includes('StructuredOutput')) {
+        const output = declaredOutputs[0];
+        if (!output || !card.owned_paths?.some((path) => isContainedIn(resolve(output.path), resolve(projectRoot, path)))) {
+          throw new Error('StructuredOutput requires a first output inside the card’s owned paths');
+        }
+      }
     } catch (resolveErr) {
       if (pendingIntentKey !== null) {
         discardIntent(stateDb, pendingIntentKey);
@@ -4619,6 +4628,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           prompt,
           inputs: mountedInputs,
           declaredOutputs: declaredOutputs.map((o) => ({ name: o.name, path: o.path })),
+          outputFields: stationConfig.output_schema?.fields,
           tools: stationConfig.tools ?? [],
           timeoutMs,
           model: effectiveModel,
@@ -4644,6 +4654,9 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
                 gate: createHarnessToolGate({
                   projectRoot,
                   tools: stationConfig.tools ?? [],
+                  structuredOutput: stationConfig.tools?.includes('StructuredOutput')
+                    ? { fields: stationConfig.output_schema?.fields ?? [], path: declaredOutputs[0]?.path ?? '' }
+                    : undefined,
                   ...(flow.defaults?.enforceOwnedPaths === true && (card.owned_paths ?? []).length > 0
                     ? { ownedPaths: card.owned_paths }
                     : {}),

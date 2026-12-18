@@ -107,8 +107,10 @@ import {
 } from './harness-session-billing';
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
 import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
-import { existsSync, rmSync, statSync } from 'node:fs';
+import { statSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { checkStructuredOutputHost, publishStructuredOutput } from './structured-output-file';
+import { structuredOutputSchema, validateStructuredOutput } from './structured-output';
 import { isDeepStrictEqual } from 'node:util';
 import { resolveExecutable } from './harness-contained-spawn';
 import {
@@ -233,12 +235,34 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
       const resolved = resolveExecutable(command, sourceEnv);
       if ('error' in resolved) fail(resolved.error);
       const executable = resolved.path;
-      if (!existsSync(config.projectRoot) || !statSync(config.projectRoot).isDirectory()) {
+      let rootStat;
+      try {
+        rootStat = statSync(config.projectRoot, { throwIfNoEntry: false, bigint: true });
+      } catch (error) {
+        fail(`project root '${config.projectRoot}' cannot be inspected, cannot confine the harness cwd: ${String(error)}`);
+      }
+      if (!rootStat?.isDirectory()) {
         fail(`project root '${config.projectRoot}' does not exist, cannot confine the harness cwd`);
       }
       const queryFn: AgentSdkQueryFn = config.query ?? (await import('@anthropic-ai/claude-agent-sdk')).query;
       const containment = config.containment ?? (await resolveContainment());
       const model = call.model ?? config.model;
+      const structured = call.tools.includes('StructuredOutput');
+      const outputFormat = structured
+        ? { type: 'json_schema' as const, schema: structuredOutputSchema(call.outputFields ?? []) }
+        : undefined;
+      const structuredDestination = call.declaredOutputs?.[0];
+      if (structured && (structuredDestination === undefined || call.gate === undefined)) {
+        fail('StructuredOutput requires a declared output and a tool gate');
+      }
+      if (structured) {
+        try {
+          checkStructuredOutputHost(config.projectRoot, rootStat);
+        } catch (error) {
+          fail(`StructuredOutput requires descriptor-relative access to the project root: ${String(error)}`);
+        }
+      }
+      const approvedStructured: unknown[] = [];
       // Station wins over the adapter's configured default, as for the model.
       const agent = call.agent ?? config.agent;
 
@@ -494,6 +518,9 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           // `allowedTools` decides. Returning 'allow' here would grant what no rule granted.
           if (decision.decision === 'allow') {
             if (toolCallId !== undefined) approvedInputs.set(toolCallId, input.tool_input);
+            if (structured && input.tool_name === 'StructuredOutput' && input.agent_id === undefined) {
+              approvedStructured.push(structuredClone(input.tool_input));
+            }
             return { continue: true };
           }
           if (decision.decision === 'hold') {
@@ -529,6 +556,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         };
 
         const options: Options = {
+          ...(outputFormat !== undefined ? { outputFormat } : {}),
           cwd: config.projectRoot,
           env,
           pathToClaudeCodeExecutable: executable,
@@ -808,6 +836,31 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         }
         const usage = buildKnownUsage(result, rateLimit);
         if (usage === undefined) fail('response payload had a missing or malformed usage object');
+        if (structured) {
+          if (result.subtype !== 'success') fail('StructuredOutput requires a successful terminal result', 'harness-invalid-structured-output', { usage });
+          const value = (result as unknown as Record<string, unknown>).structured_output;
+          const error = validateStructuredOutput(value, call.outputFields ?? []);
+          if (error !== undefined || !approvedStructured.some((input) => isDeepStrictEqual(input, value))) {
+            fail(error ?? 'StructuredOutput result was not approved by the tool gate', 'harness-invalid-structured-output', { usage });
+          }
+          // Recheck the same gate immediately before the host writes: paths may have changed while
+          // the CLI ran. Publish a complete file by rename, replacing rather than following a leaf
+          // symlink or hard link. Temporary file opens are exclusive and do not follow leaf symlinks.
+          const decision = callGateFailClosed(call.gate!, { toolName: 'StructuredOutput', input: value });
+          if (decision.decision !== 'allow') {
+            fail(`StructuredOutput destination denied: ${decision.reason}`, 'harness-invalid-structured-output', { usage });
+          }
+          const destination = structuredDestination!;
+          try {
+            publishStructuredOutput(config.projectRoot, rootStat, destination.path, value, () => {
+              const check = callGateFailClosed(call.gate!, { toolName: 'StructuredOutput', input: value });
+              if (check.decision !== 'allow') throw new Error(`destination denied: ${check.reason}`);
+            }, runAs);
+          } catch (error) {
+            fail(`could not write StructuredOutput: ${String(error)}`, 'harness-invalid-structured-output', { usage });
+          }
+          return { outputs: [destination], usage };
+        }
         return { outputs: [], usage };
       } finally {
         // Issue #180: keep the session the CLI reported, on every path, before its config dir goes. A copy that

@@ -59,6 +59,8 @@ export interface HarnessInvocation {
    * not.
    */
   declaredOutputs?: ProducedOutput[];
+  /** Declared fields for opt-in Agent SDK StructuredOutput. */
+  outputFields?: import('../types/kernel').StationOutputField[];
   /** Tools allowlist honoured by adapters that can restrict tools. */
   tools: string[];
   /** Wall-clock timeout bound in milliseconds. */
