@@ -1,0 +1,44 @@
+import { expect, it } from 'bun:test';
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { checkStructuredOutputHost, publishStructuredOutput } from './structured-output-file';
+
+it('refuses an outside parent even when the caller allows publication', () => {
+  const base = mkdtempSync(join(tmpdir(), 'structured-boundary-'));
+  try {
+    const root = join(base, 'root');
+    mkdirSync(root);
+    const original = statSync(root, { bigint: true });
+    const outside = join(base, 'sibling', 'result.json');
+    expect(() => publishStructuredOutput(root, original, outside, {}, () => {})).toThrow('outside the project root');
+    expect(readdirSync(base)).toEqual(['root']);
+    expect(readdirSync(root)).toEqual([]);
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+it('refuses a substituted project root before creating a nested directory', () => {
+  const base = mkdtempSync(join(tmpdir(), 'structured-identity-'));
+  try {
+    const root = join(base, 'root');
+    const moved = join(base, 'original');
+    mkdirSync(root);
+    const original = statSync(root, { bigint: true });
+    renameSync(root, moved);
+    mkdirSync(root);
+    const destination = join(root, 'nested', 'result.json');
+    expect(() => publishStructuredOutput(root, original, destination, {}, () => {})).toThrow('directory changed');
+    expect(readdirSync(root)).toEqual([]);
+    expect(readdirSync(moved)).toEqual([]);
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+it('checks descriptor traversal before publication and refuses missing or misdirected paths', () => {
+  const root = mkdtempSync(join(tmpdir(), 'structured-preflight-'));
+  try {
+    const original = statSync(root, { bigint: true });
+    expect(() => checkStructuredOutputHost(root, original, () => join(root, 'missing'))).toThrow();
+    expect(() => checkStructuredOutputHost(root, original, () => tmpdir())).toThrow('directory changed');
+    expect(readdirSync(root)).toEqual([]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

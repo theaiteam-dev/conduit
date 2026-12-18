@@ -1111,6 +1111,18 @@ describe('agent-sdk adapter: registration', () => {
   });
 });
 
+it('classifies a project root stat failure before querying the SDK', async () => {
+  const { symlinkSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'sdk-root-'));
+  try {
+    const projectRoot = join(dir, 'loop');
+    symlinkSync(projectRoot, projectRoot);
+    const sdk = scripted(async function* () { yield RESULT_OK; });
+    await expect(makeAdapter(sdk.query, { projectRoot }).invoke(invocation())).rejects.toThrow('agent-sdk: project root');
+    expect(sdk.seen).toHaveLength(0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 describe('opt-in StructuredOutput', () => {
   const fields = [{ name: 'answer', type: 'string', required: true }];
   const answer = { answer: 'clean' };

@@ -15,6 +15,18 @@ function verifyDirectory(fd: number, expected: BigIntStats): void {
   }
 }
 
+// Stat a child through the descriptor. Some hosts can stat /dev/fd/N itself
+// but cannot traverse it as a directory. Probe before spending a model call.
+export function checkStructuredOutputHost(root: string, expected: BigIntStats, descriptorPath = under): void {
+  const fd = openSync(realpathSync(root), directoryFlags);
+  try {
+    verifyDirectory(fd, expected);
+    verifyDirectory(fd, statSync(`${descriptorPath(fd)}/.`, { bigint: true }));
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Walk from the original project root, one directory descriptor at a time.
  * A replaced ancestor must never redirect creation, rename or cleanup. The

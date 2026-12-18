@@ -109,7 +109,7 @@ import { killContained, trackProcessGroup, untrackProcessGroup } from './process
 import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
 import { statSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { publishStructuredOutput } from './structured-output-file';
+import { checkStructuredOutputHost, publishStructuredOutput } from './structured-output-file';
 import { structuredOutputSchema, validateStructuredOutput } from './structured-output';
 import { isDeepStrictEqual } from 'node:util';
 import { resolveExecutable } from './harness-contained-spawn';
@@ -235,7 +235,12 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
       const resolved = resolveExecutable(command, sourceEnv);
       if ('error' in resolved) fail(resolved.error);
       const executable = resolved.path;
-      const rootStat = statSync(config.projectRoot, { throwIfNoEntry: false, bigint: true });
+      let rootStat;
+      try {
+        rootStat = statSync(config.projectRoot, { throwIfNoEntry: false, bigint: true });
+      } catch (error) {
+        fail(`project root '${config.projectRoot}' cannot be inspected, cannot confine the harness cwd: ${String(error)}`);
+      }
       if (!rootStat?.isDirectory()) {
         fail(`project root '${config.projectRoot}' does not exist, cannot confine the harness cwd`);
       }
@@ -249,6 +254,13 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
       const structuredDestination = call.declaredOutputs?.[0];
       if (structured && (structuredDestination === undefined || call.gate === undefined)) {
         fail('StructuredOutput requires a declared output and a tool gate');
+      }
+      if (structured) {
+        try {
+          checkStructuredOutputHost(config.projectRoot, rootStat);
+        } catch (error) {
+          fail(`StructuredOutput requires descriptor-relative access to the project root: ${String(error)}`);
+        }
       }
       const approvedStructured: unknown[] = [];
       // Station wins over the adapter's configured default, as for the model.

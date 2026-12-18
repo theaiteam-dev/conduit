@@ -36,11 +36,12 @@ call is written. The adapter validates again, rechecks the gate before publishin
 and atomically replaces the declared result with a complete JSON file.
 The engine opens each output directory beneath the project root without following
 symlinks. Creation, rename and cleanup use the same open directory descriptor.
-The host must support descriptor-relative paths (on Linux, `/proc/self/fd`).
+Before starting the SDK, the adapter checks that a directory descriptor can be
+traversed through `/proc/self/fd` on Linux or `/dev/fd` on other hosts. Systems
+that expose descriptors without directory traversal fail before a model call.
 If the destination changes or the descriptor path is unavailable, publication fails.
 
-Missing,
-invalid, unapproved, or failed results fail the invocation and retain known usage
+Missing, invalid, unapproved, or failed results fail the invocation and retain known usage
 for accounting. Normal executor artifact/schema/integrity checks still run.
 
 This requires an engine containing this feature; listing a tool alone does not add
