@@ -33,7 +33,13 @@ and process containment, named-agent checks, and write confinement still apply.
 
 Only a successful terminal result whose payload matches an approved terminal tool
 call is written. The adapter validates again, rechecks the gate before publishing,
-and atomically replaces the declared result with a complete JSON file. Missing,
+and atomically replaces the declared result with a complete JSON file.
+The engine opens each output directory beneath the project root without following
+symlinks. Creation, rename and cleanup use the same open directory descriptor.
+The host must support descriptor-relative paths (on Linux, `/proc/self/fd`).
+If the destination changes or the descriptor path is unavailable, publication fails.
+
+Missing,
 invalid, unapproved, or failed results fail the invocation and retain known usage
 for accounting. Normal executor artifact/schema/integrity checks still run.
 

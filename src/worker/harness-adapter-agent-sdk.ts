@@ -107,9 +107,9 @@ import {
 } from './harness-session-billing';
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
 import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
-import { existsSync, statSync, realpathSync, mkdirSync, openSync, writeFileSync, closeSync, renameSync, rmSync, constants } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { statSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { publishStructuredOutput } from './structured-output-file';
 import { structuredOutputSchema, validateStructuredOutput } from './structured-output';
 import { isDeepStrictEqual } from 'node:util';
 import { resolveExecutable } from './harness-contained-spawn';
@@ -235,7 +235,8 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
       const resolved = resolveExecutable(command, sourceEnv);
       if ('error' in resolved) fail(resolved.error);
       const executable = resolved.path;
-      if (!existsSync(config.projectRoot) || !statSync(config.projectRoot).isDirectory()) {
+      const rootStat = statSync(config.projectRoot, { throwIfNoEntry: false, bigint: true });
+      if (!rootStat?.isDirectory()) {
         fail(`project root '${config.projectRoot}' does not exist, cannot confine the harness cwd`);
       }
       const queryFn: AgentSdkQueryFn = config.query ?? (await import('@anthropic-ai/claude-agent-sdk')).query;
@@ -838,29 +839,13 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
             fail(`StructuredOutput destination denied: ${decision.reason}`, 'harness-invalid-structured-output', { usage });
           }
           const destination = structuredDestination!;
-          let temporary: string | undefined;
           try {
-            const canonicalRoot = realpathSync(config.projectRoot);
-            mkdirSync(dirname(destination.path), { recursive: true });
-            // mkdir can encounter a parent replaced since the gate check. Validate its real
-            // location before writing even a temporary payload, and use that canonical parent.
-            const parent = realpathSync(dirname(destination.path));
-            const fromRoot = relative(canonicalRoot, parent);
-            if (isAbsolute(fromRoot) || fromRoot === '..' || fromRoot.startsWith('../')) {
-              throw new Error('destination parent is outside the project root');
-            }
-            const writeDecision = callGateFailClosed(call.gate!, { toolName: 'StructuredOutput', input: value });
-            if (writeDecision.decision !== 'allow') throw new Error(`destination denied: ${writeDecision.reason}`);
-            temporary = join(parent, `.structured-output-${randomUUID()}.tmp`);
-            const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-            try { writeFileSync(fd, JSON.stringify(value) + '\n'); } finally { closeSync(fd); }
-            const finalDecision = callGateFailClosed(call.gate!, { toolName: 'StructuredOutput', input: value });
-            if (finalDecision.decision !== 'allow') throw new Error(`destination denied: ${finalDecision.reason}`);
-            renameSync(temporary, join(parent, basename(destination.path)));
+            publishStructuredOutput(config.projectRoot, rootStat, destination.path, value, () => {
+              const check = callGateFailClosed(call.gate!, { toolName: 'StructuredOutput', input: value });
+              if (check.decision !== 'allow') throw new Error(`destination denied: ${check.reason}`);
+            });
           } catch (error) {
             fail(`could not write StructuredOutput: ${String(error)}`, 'harness-invalid-structured-output', { usage });
-          } finally {
-            if (temporary !== undefined) rmSync(temporary, { force: true });
           }
           return { outputs: [destination], usage };
         }
