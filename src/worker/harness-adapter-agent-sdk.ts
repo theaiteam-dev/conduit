@@ -107,8 +107,8 @@ import {
 } from './harness-session-billing';
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
 import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
-import { existsSync, statSync, mkdirSync, openSync, writeFileSync, closeSync, renameSync, rmSync, constants } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, statSync, realpathSync, mkdirSync, openSync, writeFileSync, closeSync, renameSync, rmSync, constants } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { structuredOutputSchema, validateStructuredOutput } from './structured-output';
 import { isDeepStrictEqual } from 'node:util';
@@ -832,24 +832,35 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           }
           // Recheck the same gate immediately before the host writes: paths may have changed while
           // the CLI ran. Publish a complete file by rename, replacing rather than following a leaf
-          // symlink or hard link. Temporary files are exclusive and never follow a symlink.
+          // symlink or hard link. Temporary file opens are exclusive and do not follow leaf symlinks.
+          const canonicalRoot = realpathSync(config.projectRoot);
           const decision = callGateFailClosed(call.gate!, { toolName: 'StructuredOutput', input: value });
           if (decision.decision !== 'allow') {
             fail(`StructuredOutput destination denied: ${decision.reason}`, 'harness-invalid-structured-output', { usage });
           }
           const destination = structuredDestination!;
-          const temporary = join(dirname(destination.path), `.structured-output-${randomUUID()}.tmp`);
+          let temporary: string | undefined;
           try {
             mkdirSync(dirname(destination.path), { recursive: true });
+            // mkdir can encounter a parent replaced since the gate check. Validate its real
+            // location before writing even a temporary payload, and use that canonical parent.
+            const parent = realpathSync(dirname(destination.path));
+            const fromRoot = relative(canonicalRoot, parent);
+            if (isAbsolute(fromRoot) || fromRoot === '..' || fromRoot.startsWith('../')) {
+              throw new Error('destination parent is outside the project root');
+            }
+            const writeDecision = callGateFailClosed(call.gate!, { toolName: 'StructuredOutput', input: value });
+            if (writeDecision.decision !== 'allow') throw new Error(`destination denied: ${writeDecision.reason}`);
+            temporary = join(parent, `.structured-output-${randomUUID()}.tmp`);
             const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
             try { writeFileSync(fd, JSON.stringify(value) + '\n'); } finally { closeSync(fd); }
             const finalDecision = callGateFailClosed(call.gate!, { toolName: 'StructuredOutput', input: value });
             if (finalDecision.decision !== 'allow') throw new Error(`destination denied: ${finalDecision.reason}`);
-            renameSync(temporary, destination.path);
+            renameSync(temporary, join(parent, basename(destination.path)));
           } catch (error) {
             fail(`could not write StructuredOutput: ${String(error)}`, 'harness-invalid-structured-output', { usage });
           } finally {
-            rmSync(temporary, { force: true });
+            if (temporary !== undefined) rmSync(temporary, { force: true });
           }
           return { outputs: [destination], usage };
         }
