@@ -833,7 +833,6 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           // Recheck the same gate immediately before the host writes: paths may have changed while
           // the CLI ran. Publish a complete file by rename, replacing rather than following a leaf
           // symlink or hard link. Temporary file opens are exclusive and do not follow leaf symlinks.
-          const canonicalRoot = realpathSync(config.projectRoot);
           const decision = callGateFailClosed(call.gate!, { toolName: 'StructuredOutput', input: value });
           if (decision.decision !== 'allow') {
             fail(`StructuredOutput destination denied: ${decision.reason}`, 'harness-invalid-structured-output', { usage });
@@ -841,6 +840,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           const destination = structuredDestination!;
           let temporary: string | undefined;
           try {
+            const canonicalRoot = realpathSync(config.projectRoot);
             mkdirSync(dirname(destination.path), { recursive: true });
             // mkdir can encounter a parent replaced since the gate check. Validate its real
             // location before writing even a temporary payload, and use that canonical parent.

@@ -1137,13 +1137,19 @@ describe('opt-in StructuredOutput', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  for (const mode of ['missing', 'malformed', 'unapproved', 'denied', 'mismatch', 'error'] as const) {
+  for (const mode of ['missing', 'malformed', 'unapproved', 'subagent-only', 'missing-root', 'denied', 'mismatch', 'error'] as const) {
     it(`rejects ${mode} terminal output without writing and preserves usage`, async () => {
       const dir = mkdtempSync(join(tmpdir(), 'sdk-structured-'));
       try {
         const destination = { name: 'result.json', path: join(dir, 'result.json') };
         const sdk = scripted(async function* (ctx) {
-          if (mode !== 'unapproved') await ctx.hook({ tool_name: 'StructuredOutput', tool_input: answer });
+          if (mode === 'subagent-only') {
+            // The permissive gate isolates the adapter's main-thread approval check.
+            expect(await ctx.hook({ tool_name: 'StructuredOutput', tool_input: answer, agent_id: 'sub-7' })).toEqual({ continue: true });
+          } else if (mode !== 'unapproved') {
+            await ctx.hook({ tool_name: 'StructuredOutput', tool_input: answer });
+          }
+          if (mode === 'missing-root') rmSync(dir, { recursive: true });
           yield { ...RESULT_OK, ...(mode === 'error' ? { subtype: 'error_during_execution', is_error: true } : {}), ...(mode === 'missing' ? {} : { structured_output: mode === 'malformed' ? { answer: 1 } : mode === 'mismatch' ? { answer: 'other' } : answer }) };
         });
         let caught: unknown;
@@ -1151,6 +1157,10 @@ describe('opt-in StructuredOutput', () => {
           await makeAdapter(sdk.query, { projectRoot: dir }).invoke(invocation({ tools: ['StructuredOutput'], outputFields: fields, declaredOutputs: [destination], gate: mode === 'denied' ? () => ({ decision: 'deny', code: 'tool_not_allowed', reason: 'denied' }) : allowAll }));
         } catch (error) { caught = error; }
         expect(caught).toBeInstanceOf(Error);
+        if (mode === 'missing-root' || mode === 'subagent-only') {
+          expect(caught).toMatchObject({ code: 'harness-invalid-structured-output' });
+        }
+        if (mode === 'subagent-only') expect((caught as Error).message).toContain('not approved by the tool gate');
         const billed = usageFromThrow(caught);
         expect(billed !== undefined && 'tokens' in billed ? billed.tokens : undefined).toBe(100);
         expect(existsSync(destination.path)).toBe(false);
