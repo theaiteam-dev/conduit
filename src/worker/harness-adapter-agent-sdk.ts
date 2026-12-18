@@ -855,7 +855,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
             publishStructuredOutput(config.projectRoot, rootStat, destination.path, value, () => {
               const check = callGateFailClosed(call.gate!, { toolName: 'StructuredOutput', input: value });
               if (check.decision !== 'allow') throw new Error(`destination denied: ${check.reason}`);
-            });
+            }, runAs);
           } catch (error) {
             fail(`could not write StructuredOutput: ${String(error)}`, 'harness-invalid-structured-output', { usage });
           }

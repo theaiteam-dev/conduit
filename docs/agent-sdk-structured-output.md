@@ -23,7 +23,9 @@ fields. Supported field types are `string`, `number`, `boolean`, and `object`;
 unknown fields are rejected. Object fields must be non-null objects, not arrays.
 Nested object contents have no further constraints. Optional fields may be omitted.
 
-The first resolved declared output receives the JSON result. This includes
+The first resolved declared output receives the JSON result. The card must own
+the output entry itself, even if ordinary tool writes use the project boundary.
+An existing symlink to an owned file cannot authorize an unowned output name. This includes
 `output_scope: owned_dir`; no output filename is built into the adapter. Additional
 outputs remain the agent's responsibility and still undergo normal collection.
 A `Write` grant is unnecessary for the result itself. The normal tool gate checks
@@ -40,6 +42,15 @@ Before starting the SDK, the adapter checks that a directory descriptor can be
 traversed through `/proc/self/fd` on Linux or `/dev/fd` on other hosts. Systems
 that expose descriptors without directory traversal fail before a model call.
 If the destination changes or the descriptor path is unavailable, publication fails.
+
+With `run_as`, a helper publishes the approved bytes as the station login using
+the same directory checks. It writes a private temporary file and sets mode
+`0640` for the login and its primary group just before rename. The engine must
+belong to that group. It reads the result back without following symlinks and
+compares it with the approved bytes. A later station using the same login can
+read the result without a new grant on the producer's directory. Other logins
+receive no additional access. Without `run_as`, results remain engine-owned
+and private (`0600`).
 
 Missing, invalid, unapproved, or failed results fail the invocation and retain known usage
 for accounting. Normal executor artifact/schema/integrity checks still run.

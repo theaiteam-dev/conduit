@@ -1,7 +1,8 @@
 import { expect, it } from 'bun:test';
-import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setRunAsHelperForTesting, type RunAsSpec } from './run-as';
 import { checkStructuredOutputHost, publishStructuredOutput } from './structured-output-file';
 
 it('refuses an outside parent even when the caller allows publication', () => {
@@ -41,4 +42,27 @@ it('checks descriptor traversal before publication and refuses missing or misdir
     expect(() => checkStructuredOutputHost(root, original, () => tmpdir())).toThrow('directory changed');
     expect(readdirSync(root)).toEqual([]);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+it('rejects a failed login helper or changed output without retrying as the engine', () => {
+  const root = mkdtempSync(join(tmpdir(), 'structured-helper-'));
+  const original = statSync(root, { bigint: true });
+  const path = join(root, 'result.json');
+  const spec: RunAsSpec = { user: { name: 'login', uid: 1001, gid: 1001, home: tmpdir() }, setpriv: '/bin/false' };
+  const publish = () => publishStructuredOutput(root, original, path, { answer: 'approved' }, () => {}, spec);
+  try {
+    setRunAsHelperForTesting(() => ({ status: 1, stderr: 'permission denied' }));
+    expect(publish).toThrow('run_as publication failed');
+    expect(readdirSync(root)).toEqual([]);
+    setRunAsHelperForTesting((_spec, argv, input) => {
+      expect(input?.toString()).toBe('{"answer":"approved"}\n');
+      expect(argv.join(' ')).not.toContain('approved');
+      writeFileSync(path, '{"answer":"changed"}\n');
+      return { status: 0, stderr: '' };
+    });
+    expect(publish).toThrow('differs from the approved result');
+  } finally {
+    setRunAsHelperForTesting();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -287,3 +287,32 @@ it('writes StructuredOutput into a card-owned output directory without collectin
   expect(await Bun.file(join(owned, 'result.json')).json()).toEqual({ summary: 'owned' });
   expect(await Bun.file(join(dir, 'result.json')).json()).toEqual({ summary: 'stale root' });
 });
+
+for (const entry of ['file', 'link', 'no-owned-paths'] as const) {
+  it(`holds before querying when the structured output entry is unowned (${entry})`, async () => {
+    const { symlinkSync, lstatSync } = await import('node:fs');
+    const destination = join(dir, 'result.json');
+    const owned = join(dir, 'owned.json');
+    writeFileSync(owned, 'owned');
+    if (entry === 'link') symlinkSync(owned, destination);
+    else writeFileSync(destination, 'original');
+    let queried = false;
+    const query: AgentSdkQueryFn = () => {
+      queried = true;
+      throw new Error('must hold before invoking');
+    };
+    const registry = registryFor(query);
+    const flow = writeFlow(registry, { structured: true });
+    db = openConduitDB({ stateDbPath: ':memory:', journalDbPath: ':memory:' });
+    ensureCheckpointSchema(db.getStateDb());
+    db.insertCard({
+      run_id: DEFAULT_RUN_ID, id: 'entry', parent_id: null, lane: 'coder', status: 'ready',
+      attempt: 0, wave: 0, owned_paths: entry === 'no-owned-paths' ? [] : ['owned.json'], rework_count: 0,
+    });
+    await run(flow, registry);
+    expect(queried).toBe(false);
+    expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('hold');
+    expect(lstatSync(destination).isSymbolicLink()).toBe(entry === 'link');
+    expect(await Bun.file(destination).text()).toBe(entry === 'link' ? 'owned' : 'original');
+  });
+}

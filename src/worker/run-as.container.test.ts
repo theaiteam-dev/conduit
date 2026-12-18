@@ -21,6 +21,7 @@ import { createRunScopedClaudeConfigDir, removeRunScopedClaudeConfigDir } from '
 import { createRunScopedCodexHome, removeRunScopedCodexHome } from './codex-home-isolation';
 import { runHarnessProcess } from './harness-runner';
 import { grantOwnedPathsToRunAsUser, lowerSwitchCapabilities, prepareRunAsCall, readRunAsOutput, type RunAsSpec } from './run-as';
+import { publishStructuredOutput } from './structured-output-file';
 import { checkRunAs } from './run-as-probe';
 
 const user = process.env[RUN_AS_TEST_USER_ENV];
@@ -59,6 +60,37 @@ describeRunAs(`run_as in the engine image${unavailable !== undefined ? ` (${unav
   afterEach(() => {
     rmSync(projectRoot, { recursive: true, force: true });
   });
+
+  for (const loginOwned of [false, true]) {
+    it(`hands a structured result from a ${loginOwned ? 'login' : 'kernel'}-owned directory to a disjoint consumer`, async () => {
+      const producer = join(projectRoot, 'producer');
+      const consumer = join(projectRoot, 'consumer');
+      mkdirSync(producer);
+      mkdirSync(consumer);
+      const spec = await specFor(projectRoot, [producer]);
+      const parent = loginOwned ? join(producer, 'sub') : producer;
+      if (loginOwned) {
+        expect((await sh(projectRoot, 'mkdir producer/sub && chmod 0755 producer/sub', spec)).exitCode).toBe(0);
+        expect(statSync(parent).uid).toBe(spec.user.uid);
+        expect(statSync(parent).mode & 0o777).toBe(0o755);
+      }
+      const path = join(parent, 'result.json');
+      const root = statSync(projectRoot, { bigint: true });
+      try {
+        publishStructuredOutput(projectRoot, root, path, { answer: 'clean' }, () => {}, spec);
+        expect(readRunAsOutput([producer], path).toString()).toBe('{"answer":"clean"}\n');
+        const next = await specFor(projectRoot, [consumer]);
+        const read = await sh(projectRoot, loginOwned ? 'cat producer/sub/result.json' : 'cat producer/result.json', next);
+        expect(read.exitCode).toBe(0);
+        expect(read.stdout.trim()).toBe('{"answer":"clean"}');
+        expect(statSync(path).mode & 0o777).toBe(0o640);
+        expect(statSync(path).uid).toBe(spec.user.uid);
+        if (loginOwned) expect(statSync(parent).mode & 0o777).toBe(0o755);
+      } finally {
+        if (loginOwned) await sh(projectRoot, 'rm -rf producer/sub', spec);
+      }
+    });
+  }
 
   it("control: without run_as a child reads the kernel user's environ and 0600 file; with it, neither", async () => {
     const spec = await specFor(projectRoot);
