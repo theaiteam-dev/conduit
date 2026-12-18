@@ -20,6 +20,26 @@ test('journal text stays on one screen line', () => {
   expect(lineWidth(status)).toBe(180);
 });
 
+test('a header wider than the screen cuts the left block and keeps the elapsed clock', () => {
+  const view = deriveView(foldEvents(emptyFold(), scenarioEvents), {
+    runId: SCENARIO_RUN,
+    mode: 'live',
+    context: scenarioContext,
+    snapshot: scenarioSnapshot,
+    nowSec: SCENARIO_NOW,
+  });
+  expect(view.elapsedSec).not.toBeNull();
+  // Long meter texts push the left block past the screen width.
+  view.watchdog = { fraction: null, text: 'x'.repeat(200) };
+  const width = 160;
+  const header = layoutScreen({ view, selected: 0, width, height: 30 })[1]!;
+  const text = header.map((segment) => segment.text).join('');
+  expect(lineWidth(header)).toBe(width);
+  expect(text).toMatch(/T\+\S+ │$/);
+  expect(text).toContain('WATCHDOG x');
+  expect(text).not.toContain('x'.repeat(200));
+});
+
 function row(visits: { rework: boolean }[], state: RowView['state'] = 'working'): RowView {
   return {
     state,
