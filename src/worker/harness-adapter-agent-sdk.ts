@@ -107,8 +107,10 @@ import {
 } from './harness-session-billing';
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
 import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
-import { existsSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, statSync, mkdirSync, openSync, writeFileSync, closeSync, renameSync, rmSync, constants } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { structuredOutputSchema, validateStructuredOutput } from './structured-output';
 import { isDeepStrictEqual } from 'node:util';
 import { resolveExecutable } from './harness-contained-spawn';
 import {
@@ -239,6 +241,15 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
       const queryFn: AgentSdkQueryFn = config.query ?? (await import('@anthropic-ai/claude-agent-sdk')).query;
       const containment = config.containment ?? (await resolveContainment());
       const model = call.model ?? config.model;
+      const structured = call.tools.includes('StructuredOutput');
+      const outputFormat = structured
+        ? { type: 'json_schema' as const, schema: structuredOutputSchema(call.outputFields ?? []) }
+        : undefined;
+      const structuredDestination = call.declaredOutputs?.[0];
+      if (structured && (structuredDestination === undefined || call.gate === undefined)) {
+        fail('StructuredOutput requires a declared output and a tool gate');
+      }
+      const approvedStructured: unknown[] = [];
       // Station wins over the adapter's configured default, as for the model.
       const agent = call.agent ?? config.agent;
 
@@ -494,6 +505,9 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           // `allowedTools` decides. Returning 'allow' here would grant what no rule granted.
           if (decision.decision === 'allow') {
             if (toolCallId !== undefined) approvedInputs.set(toolCallId, input.tool_input);
+            if (structured && input.tool_name === 'StructuredOutput' && input.agent_id === undefined) {
+              approvedStructured.push(structuredClone(input.tool_input));
+            }
             return { continue: true };
           }
           if (decision.decision === 'hold') {
@@ -529,6 +543,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         };
 
         const options: Options = {
+          ...(outputFormat !== undefined ? { outputFormat } : {}),
           cwd: config.projectRoot,
           env,
           pathToClaudeCodeExecutable: executable,
@@ -808,6 +823,36 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         }
         const usage = buildKnownUsage(result, rateLimit);
         if (usage === undefined) fail('response payload had a missing or malformed usage object');
+        if (structured) {
+          if (result.subtype !== 'success') fail('StructuredOutput requires a successful terminal result', 'harness-invalid-structured-output', { usage });
+          const value = (result as unknown as Record<string, unknown>).structured_output;
+          const error = validateStructuredOutput(value, call.outputFields ?? []);
+          if (error !== undefined || !approvedStructured.some((input) => isDeepStrictEqual(input, value))) {
+            fail(error ?? 'StructuredOutput result was not approved by the tool gate', 'harness-invalid-structured-output', { usage });
+          }
+          // Recheck the same gate immediately before the host writes: paths may have changed while
+          // the CLI ran. Publish a complete file by rename, replacing rather than following a leaf
+          // symlink or hard link. Temporary files are exclusive and never follow a symlink.
+          const decision = callGateFailClosed(call.gate!, { toolName: 'StructuredOutput', input: value });
+          if (decision.decision !== 'allow') {
+            fail(`StructuredOutput destination denied: ${decision.reason}`, 'harness-invalid-structured-output', { usage });
+          }
+          const destination = structuredDestination!;
+          const temporary = join(dirname(destination.path), `.structured-output-${randomUUID()}.tmp`);
+          try {
+            mkdirSync(dirname(destination.path), { recursive: true });
+            const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+            try { writeFileSync(fd, JSON.stringify(value) + '\n'); } finally { closeSync(fd); }
+            const finalDecision = callGateFailClosed(call.gate!, { toolName: 'StructuredOutput', input: value });
+            if (finalDecision.decision !== 'allow') throw new Error(`destination denied: ${finalDecision.reason}`);
+            renameSync(temporary, destination.path);
+          } catch (error) {
+            fail(`could not write StructuredOutput: ${String(error)}`, 'harness-invalid-structured-output', { usage });
+          } finally {
+            rmSync(temporary, { force: true });
+          }
+          return { outputs: [destination], usage };
+        }
         return { outputs: [], usage };
       } finally {
         // Issue #180: keep the session the CLI reported, on every path, before its config dir goes. A copy that

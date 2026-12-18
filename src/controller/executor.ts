@@ -4619,6 +4619,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           prompt,
           inputs: mountedInputs,
           declaredOutputs: declaredOutputs.map((o) => ({ name: o.name, path: o.path })),
+          outputFields: stationConfig.output_schema?.fields,
           tools: stationConfig.tools ?? [],
           timeoutMs,
           model: effectiveModel,
@@ -4644,6 +4645,9 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
                 gate: createHarnessToolGate({
                   projectRoot,
                   tools: stationConfig.tools ?? [],
+                  structuredOutput: stationConfig.tools?.includes('StructuredOutput')
+                    ? { fields: stationConfig.output_schema?.fields ?? [], path: declaredOutputs[0]?.path ?? '' }
+                    : undefined,
                   ...(flow.defaults?.enforceOwnedPaths === true && (card.owned_paths ?? []).length > 0
                     ? { ownedPaths: card.owned_paths }
                     : {}),

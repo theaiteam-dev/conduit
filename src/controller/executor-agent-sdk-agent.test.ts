@@ -100,7 +100,7 @@ function registryFor(query: AgentSdkQueryFn): HarnessRegistry {
   ]);
 }
 
-function writeFlow(registry: HarnessRegistry, opts: { makerAgent?: string; criticAgent?: string } = {}): FlowConfig {
+function writeFlow(registry: HarnessRegistry, opts: { makerAgent?: string; criticAgent?: string; structured?: boolean } = {}): FlowConfig {
   mkdirSync(join(dir, 'prompts'), { recursive: true });
   writeFileSync(join(dir, 'prompts', 'coder.md'), 'BUILD {{task.json}}');
   writeFileSync(join(dir, 'prompts', 'verify.md'), 'VERIFY {{result.json}}');
@@ -133,7 +133,7 @@ stations:
       harness: agent-sdk${makerAgent}
       prompt_file: prompts/coder.md
       prompt_version: "1"
-      tools: [Read, Write]
+      tools: ${opts.structured ? "[Read, StructuredOutput]" : "[Read, Write]"}
       output_schema:
         fields:
           - { name: summary, type: string, required: true }
@@ -240,4 +240,50 @@ describe('issue #109: a named agent on an agent-sdk gate critic', () => {
     expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('hold');
     expect(seen.filter((s) => s.role === 'critic')).toHaveLength(1);
   });
+});
+
+
+it('collects opt-in Agent SDK structured output through the executor schema and declared artifact path', async () => {
+  let gateCalls = 0;
+  const query: AgentSdkQueryFn = ({ options }) => ({
+    async *[Symbol.asyncIterator]() {
+      expect(options.outputFormat).toMatchObject({ type: 'json_schema' });
+      const hook = options.hooks!.PreToolUse![0]!.hooks[0]!;
+      const response = await hook({ hook_event_name: 'PreToolUse', tool_name: 'StructuredOutput', tool_input: { summary: 'structured' }, tool_use_id: 'terminal', session_id: 's', transcript_path: '', cwd: dir } as never, 'terminal', { signal: new AbortController().signal });
+      expect(response).toEqual({ continue: true });
+      gateCalls++;
+      yield { ...RESULT_OK, structured_output: { summary: 'structured' } } as never;
+    },
+  });
+  const registry = registryFor(query);
+  const flow = writeFlow(registry, { structured: true });
+  db = openDb();
+  await run(flow, registry);
+  expect(gateCalls).toBe(1);
+  expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('done');
+  expect(await Bun.file(join(dir, 'result.json')).json()).toEqual({ summary: 'structured' });
+});
+
+
+it('writes StructuredOutput into a card-owned output directory without collecting a stale root file', async () => {
+  const owned = join(dir, 'card');
+  mkdirSync(owned);
+  const query: AgentSdkQueryFn = ({ options }) => ({
+    async *[Symbol.asyncIterator]() {
+      const hook = options.hooks!.PreToolUse![0]!.hooks[0]!;
+      expect(await hook({ hook_event_name: 'PreToolUse', tool_name: 'StructuredOutput', tool_input: { summary: 'owned' }, tool_use_id: 'terminal', session_id: 's', transcript_path: '', cwd: dir } as never, 'terminal', { signal: new AbortController().signal })).toEqual({ continue: true });
+      yield { ...RESULT_OK, structured_output: { summary: 'owned' } } as never;
+    },
+  });
+  const registry = registryFor(query);
+  const flow = writeFlow(registry, { structured: true });
+  flow.stations.coder!.output_scope = 'owned_dir';
+  db = openConduitDB({ stateDbPath: ':memory:', journalDbPath: ':memory:' });
+  ensureCheckpointSchema(db.getStateDb());
+  db.insertCard({ run_id: DEFAULT_RUN_ID, id: 'entry', parent_id: null, lane: 'coder', status: 'ready', attempt: 0, wave: 0, owned_paths: ['card'], rework_count: 0 });
+  writeFileSync(join(dir, 'result.json'), JSON.stringify({ summary: 'stale root' }));
+  await run(flow, registry);
+  expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('done');
+  expect(await Bun.file(join(owned, 'result.json')).json()).toEqual({ summary: 'owned' });
+  expect(await Bun.file(join(dir, 'result.json')).json()).toEqual({ summary: 'stale root' });
 });
