@@ -1,5 +1,5 @@
 import { expect, it } from 'bun:test';
-import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setRunAsHelperForTesting, type RunAsSpec } from './run-as';
@@ -66,3 +66,28 @@ it('rejects a failed login helper or changed output without retrying as the engi
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+for (const existing of [false, true]) {
+  it(`removes the private temporary file on post-write denial (${existing ? 'existing' : 'new'} destination)`, () => {
+    const root = mkdtempSync(join(tmpdir(), 'structured-denied-'));
+    try {
+      const destination = join(root, 'result.json');
+      if (existing) writeFileSync(destination, 'original');
+      const original = statSync(root, { bigint: true });
+      let checks = 0;
+      const gate = () => {
+        if (++checks === 1) return;
+        const temps = readdirSync(root).filter((name) => name.endsWith('.tmp'));
+        expect(temps).toHaveLength(1);
+        const temp = join(root, temps[0]!);
+        expect(statSync(temp).mode & 0o777).toBe(0o600);
+        expect(readFileSync(temp, 'utf8')).toBe('{"answer":"clean"}\n');
+        throw new Error('publication revoked');
+      };
+      expect(() => publishStructuredOutput(root, original, destination, { answer: 'clean' }, gate)).toThrow('publication revoked');
+      expect(checks).toBe(2);
+      expect(readdirSync(root)).toEqual(existing ? ['result.json'] : []);
+      if (existing) expect(readFileSync(destination, 'utf8')).toBe('original');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
