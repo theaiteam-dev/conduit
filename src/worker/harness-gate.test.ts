@@ -173,10 +173,10 @@ describe('createHarnessToolGate Bash', () => {
     expect(bash(gate, 'ls')).toMatchObject({ decision: 'deny', code: 'not_allowlisted' });
   });
 
-  it('an argument-narrowing rule is not recognised and does not widen to the executable', () => {
-    const { gate } = gateFor({ tools: ['Bash(git status:*)'] });
-    expect(bash(gate, 'git status')).toMatchObject({ decision: 'deny', code: 'not_allowlisted' });
-    expect(bash(gate, 'git push')).toMatchObject({ decision: 'deny', code: 'not_allowlisted' });
+  it('a non-Git argument-narrowing rule is not recognised and does not widen to the executable', () => {
+    const { gate } = gateFor({ tools: ['Bash(npm test:*)'] });
+    expect(bash(gate, 'npm test')).toMatchObject({ decision: 'deny', code: 'not_allowlisted' });
+    expect(bash(gate, 'npm publish')).toMatchObject({ decision: 'deny', code: 'not_allowlisted' });
   });
 
   it('is denied tool_not_allowed when Bash is not listed at all', () => {
