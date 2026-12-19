@@ -4542,6 +4542,9 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     // Date.now(), the same clock that times the call (invokeStartedAt), so
     // tool-call durations keep millisecond precision.
     const harnessEventSink = createHarnessEventJournalSink(db, { runId, cardId, station: stationId });
+    // Project-scoped output files may survive a failed attempt. Check their contents
+    // against every binding from this dispatch, even if a later retry succeeds.
+    const serviceGuards: Array<(value: unknown) => boolean> = [];
 
     while (callsMade < maxExecutionAttempts) {
       // WI-567: attemptIndex is the PRE-increment call count (mirrors
@@ -4639,6 +4642,10 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           // Issue #180: read per invoke, so a retry resumes what the previous attempt stored.
           ...(keyedSession !== undefined ? { session: keyedSession.binding() } : {}),
           ...(runAs !== undefined ? { runAs } : {}),
+          ...(stationConfig.service !== undefined ? {
+            service: stationConfig.service,
+            onServiceGuard: contains => { serviceGuards.push(contains); },
+          } : {}),
           // Issue #122, ADR-0013: an overlapped call runs write-confined to the
           // card's owned paths (plus the adapter's temp and config dirs).
           ...(overlap !== undefined
@@ -4951,6 +4958,10 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
         let buffer = runAsOutputs.get(p);
         if (buffer === undefined) {
           buffer = readRunAsOutput(runAsOwnedPaths, p);
+          if (serviceGuards.length) {
+            const text = buffer.toString('utf8');
+            if (serviceGuards.some(contains => contains(text))) throw new Error('private service binding');
+          }
           runAsOutputs.set(p, buffer);
         }
         return buffer;
@@ -4985,6 +4996,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       if (outputFile !== undefined) {
         try {
           payload = coerciveParse(readOutput(outputFile.path).toString('utf-8'));
+          if (serviceGuards.some(contains => contains(payload))) payload = null;
         } catch {
           payload = null;
         }

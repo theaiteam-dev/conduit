@@ -9,7 +9,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { RUN_AS_TEST_USER_ENV, runAsRequired } from '../worker/containment-fixture-files';
 import { join } from 'node:path';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { openConduitDB, type ConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
 import { ensureCheckpointSchema, readCheckpoint } from '../checkpoint/checkpoint';
@@ -18,6 +18,9 @@ import type { FlowConfig } from '../types/kernel';
 import { runExecutor } from './executor';
 import type { RunEngineArgs } from '../cli/main';
 import type { ModelAdapter } from '../worker/adapter';
+import { createAgentSdkHarnessAdapter } from '../worker/harness-adapter-agent-sdk';
+import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { ChildProcess } from 'node:child_process';
 import { createHarnessRegistry, type HarnessAdapter, type HarnessInvocation, type HarnessRegistry } from '../worker/harness-adapter';
 
 const throwingModel: ModelAdapter = {
@@ -44,7 +47,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function writeFlow(registry: HarnessRegistry, runAs?: string, effectful = false): FlowConfig {
+function writeFlow(registry: HarnessRegistry, runAs?: string, effectful = false, service = false): FlowConfig {
   mkdirSync(join(dir, 'prompts'), { recursive: true });
   writeFileSync(join(dir, 'prompts', 'coder.md'), 'TASK: {{task.json}}');
   writeFileSync(join(dir, 'task.json'), '{"task":"build"}');
@@ -63,7 +66,7 @@ stations:
   - id: coder${effectful ? '\n    effectful: true' : ''}
     worker:
       kind: harness
-      harness: fake-harness
+      harness: ${service ? 'agent-sdk\n      service: fixture' : 'fake-harness'}
       model: sonnet
       prompt_file: prompts/coder.md
       prompt_version: "1"
@@ -155,6 +158,49 @@ describeRunAs(`issue #181: run_as output collection through the executor${unavai
     // Valid for the output schema: a followed link would be parsed, hashed and delivered.
     writeFileSync(join(dir, 'kernel-state.json'), JSON.stringify({ summary: 'kernel-secret' }), { mode: 0o600 });
     await run(writeFlow(registry, user), registry);
+    expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('scrap');
+    expect(terminalReasons(db).join('\n')).toContain('harness-output-missing');
+  });
+});
+
+describeRunAs('issue #211: invocation services through the executor', () => {
+  it('runs both processes as the login, scraps echoed credentials and kills setsid descendants on every attempt', async () => {
+    if (unavailable !== undefined) throw new Error(unavailable);
+    db = openDb();
+    chmodSync(dir, 0o755);
+    writeFileSync(join(dir, 'result.json'), '');
+    const provider = join(dir, 'provider');
+    writeFileSync(provider, `#!/bin/sh
+set -eu
+test "$(id -un)" = "${user}"
+setsid sleep 60 </dev/null >/dev/null 2>&1 &
+printf '{"SERVICE_PID":"%s","SERVICE_PASSWORD":"%s"}\\n' "$!" "$(cat /proc/sys/kernel/random/uuid)"
+cat >/dev/null
+`, { mode: 0o755 });
+    const attempts: string[] = [];
+    const adapter = createAgentSdkHarnessAdapter({
+      projectRoot: dir, command: '/bin/sh', envAllowlist: ['ANTHROPIC_API_KEY'], sourceEnv: { ANTHROPIC_API_KEY: 'test' },
+      services: { fixture: { command: provider, run_as: user!, env: ['SERVICE_PID', 'SERVICE_PASSWORD'] } },
+      query: ({ options }) => (async function* () {
+        const child = options.spawnClaudeCodeProcess!({
+          command: '/bin/sh', cwd: dir, env: options.env!, signal: options.abortController!.signal,
+          args: ['-ec', `test "$(id -un)" = "${user}"
+if [ ! -s result.json ]; then printf '{"summary":"%s"}' "$SERVICE_PASSWORD" > result.json; fi
+echo "$SERVICE_PID"`],
+        }) as unknown as ChildProcess;
+        let pid = '';
+        for await (const data of child.stdout!) pid += data;
+        attempts.push(pid.trim());
+        yield { type: 'result', subtype: 'success', total_cost_usd: 0, usage: { input_tokens: 1, output_tokens: 1 } } as SDKMessage;
+      })(),
+    });
+    const registry = createHarnessRegistry([adapter]);
+    await run(writeFlow(registry, user, false, true), registry);
+    expect(attempts).toHaveLength(2);
+    for (const pid of attempts) {
+      expect(pid).toMatch(/^\d+$/);
+      expect(existsSync(`/proc/${pid}`)).toBe(false);
+    }
     expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('scrap');
     expect(terminalReasons(db).join('\n')).toContain('harness-output-missing');
   });

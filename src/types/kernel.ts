@@ -242,6 +242,8 @@ export interface StationConfig {
    * (`CONDUIT_HARNESS_USER`), else the kernel's own user.
    */
   run_as?: string;
+  /** Named run_as service from trusted adapter configuration. */
+  service?: string;
   /**
    * Issue #191: a `kind: deterministic` station that keeps CAP_SETUID and
    * CAP_SETGID, from `worker.switch_caps: keep`. The kernel starts this

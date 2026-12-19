@@ -120,6 +120,10 @@ export interface HarnessInvocation {
    * cannot.
    */
   runAs?: RunAsSpec;
+  /** Operator-defined service name, never its values. */
+  service?: string;
+  /** Keep echoed bindings out of declared files collected after this or a later retry. */
+  onServiceGuard?: (contains: (value: unknown) => boolean) => void;
   /**
    * A keyed session to continue (issue #180). Set by the executor only for a
    * station that declares `worker.session`, which the loader allows only on
@@ -341,6 +345,8 @@ export interface HarnessAdapter {
    * `CONDUIT_HARNESS_USER`. A station's own `worker.run_as` wins, as for model.
    */
   readonly runAs?: string;
+  /** Login pinned by the operator for a configured service. */
+  serviceLogin?(name: string): string | undefined;
   /**
    * Per-list expressibility negotiation (the original per-list tool-expression work): can this adapter enforce
    * THIS specific allowlist? Adapters whose containment surface is a
@@ -471,6 +477,8 @@ export interface HarnessAdapterDefinition {
   readonly canRunAs?: boolean;
   /** Engine-default run_as login (issue #181) — see HarnessAdapter.runAs. */
   readonly runAs?: string;
+  /** Login pinned by the operator for a configured service. */
+  serviceLogin?(name: string): string | undefined;
   /** Per-list expressibility passthrough (the original per-list tool-expression work) — see HarnessAdapter.canExpressTools. */
   canExpressTools?(tools: readonly string[]): boolean;
   readonly envAllowlist: readonly string[];
@@ -494,6 +502,7 @@ export interface HarnessDefinitionRegistry {
 }
 
 interface ShippedAdapterFactoryConfig {
+  services?: HarnessAdapterConfigDef['services'];
   projectRoot: string;
   envAllowlist: string[];
   command?: string;
@@ -512,10 +521,11 @@ interface ShippedAdapterFactoryConfig {
  * word, so the registry rejects the combination instead (issues #28, #29).
  */
 const ADAPTER_SPECIFIC_OPTIONS: ReadonlyArray<{
-  field: 'agent' | 'pluginDirs' | 'isolateConfig';
+  field: 'services' | 'agent' | 'pluginDirs' | 'isolateConfig';
   suffix: string;
   adapters: readonly string[];
 }> = [
+  { field: 'services', suffix: 'SERVICES', adapters: ['agent-sdk'] },
   { field: 'agent', suffix: 'AGENT', adapters: ['claude-headless', 'agent-sdk'] },
   { field: 'pluginDirs', suffix: 'PLUGIN_DIRS', adapters: ['claude-headless', 'agent-sdk'] },
   { field: 'isolateConfig', suffix: 'ISOLATE_CONFIG', adapters: ['claude-headless', 'agent-sdk'] },
@@ -593,6 +603,7 @@ export function buildHarnessDefinitionRegistry(
         ...(configDef.agent !== undefined ? { agent: configDef.agent } : {}),
         ...(configDef.pluginDirs !== undefined ? { pluginDirs: [...configDef.pluginDirs] } : {}),
         ...(configDef.isolateConfig !== undefined ? { isolateConfig: configDef.isolateConfig } : {}),
+        ...(configDef.services !== undefined ? { services: configDef.services } : {}),
         ...(configDef.runAs !== undefined ? { runAs: configDef.runAs } : {}),
         run: deps.run,
         probe: deps.probe,
@@ -616,6 +627,7 @@ export function buildHarnessDefinitionRegistry(
       ...(identityAdapter.canGatePerCall !== undefined ? { canGatePerCall: identityAdapter.canGatePerCall } : {}),
       ...(identityAdapter.canConfineWrites !== undefined ? { canConfineWrites: identityAdapter.canConfineWrites } : {}),
       ...(identityAdapter.canRunAs !== undefined ? { canRunAs: identityAdapter.canRunAs } : {}),
+      ...(identityAdapter.serviceLogin && { serviceLogin: identityAdapter.serviceLogin }),
       ...(identityAdapter.runAs !== undefined ? { runAs: identityAdapter.runAs } : {}),
       envAllowlist: [...configDef.envAllowlist],
       command: configDef.command,
@@ -701,6 +713,7 @@ export function bindHarnessDefinitionsForIntrospection(
         ...(def.canGatePerCall !== undefined ? { canGatePerCall: def.canGatePerCall } : {}),
         ...(def.canConfineWrites !== undefined ? { canConfineWrites: def.canConfineWrites } : {}),
         ...(def.canRunAs !== undefined ? { canRunAs: def.canRunAs } : {}),
+        ...(def.serviceLogin && { serviceLogin: def.serviceLogin }),
         ...(def.runAs !== undefined ? { runAs: def.runAs } : {}),
         // Load-time validation judges per-list expressibility (the original per-list tool-expression work), so
         // the introspection binding must carry it — omitting it here would

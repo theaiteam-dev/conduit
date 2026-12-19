@@ -53,6 +53,7 @@ warnings `doctor` gives you when something's off.
 | `CONDUIT_HARNESS_<NAME>_AGENT` | No, `claude-headless` and `agent-sdk` only | The adapter's default named agent (`<plugin>:<agent>`), passed as `--agent`. A station's own `agent:` wins. The value is trimmed; setting it to an empty or whitespace-only string is a boot error naming the variable, not a silently empty default. See [Named agents and plugin dirs](#named-agents-and-plugin-dirs). |
 | `CONDUIT_HARNESS_<NAME>_PLUGIN_DIRS` | No, `claude-headless` and `agent-sdk` only | Comma-separated **absolute** plugin directories, one `--plugin-dir` each. Absent or empty: no flag. A relative entry is a boot error; a missing or non-directory entry fails when the adapter is built. |
 | `CONDUIT_HARNESS_USER` | No | Engine default: every harness child runs as this login instead of the kernel's user. A station's own `worker.run_as` wins. Linux only, and the deployment must grant the kernel two capabilities; see [Running the child as another user](harness-containment.md#running-the-child-as-another-user-run_as). Absent or blank: children run as the kernel's user, as before. A value that is not a login name is a boot error. |
+| `CONDUIT_HARNESS_AGENT_SDK_SERVICES` | No, `agent-sdk` only | JSON map of [invocation services](#invocation-services-for-agent-sdk) available to stations under `run_as`. |
 | `CONDUIT_HARNESS_<NAME>_ISOLATE_CONFIG` | No, `claude-headless` and `agent-sdk` only | `1`/`true` gives the child a run-scoped config dir instead of the operator's `~/.claude`; `0`/`false` or absent keeps today's behaviour. Any other value is a boot error. See [Isolating the child's Claude config](#isolating-the-childs-claude-config-_isolate_config). |
 
 Setting `_AGENT`, `_PLUGIN_DIRS` or `_ISOLATE_CONFIG` for an adapter that does
@@ -790,3 +791,71 @@ CONDUIT_E2E_OPENCODE=1 bun test src/integration/harness-e2e-opencode.test.ts
   each with its own `--project-root`.
 - [`installation.md`](./installation.md) — the base `CONDUIT_API_KEY` /
   `CONDUIT_BASE_URL` / state-volume setup this guide layers on top of.
+
+## Invocation services for agent-sdk
+
+A harness station can request one named service under [run_as](harness-containment.md#running-the-child-as-another-user-run_as).
+Install a trusted executable outside the checkout, in a location the agent cannot
+modify. Register it on the engine and any worker that runs the flow.
+
+```sh
+export CONDUIT_HARNESS_AGENT_SDK_SERVICES='{
+  "test-db": {
+    "command": "/opt/conduit/services/test-db",
+    "run_as": "conduit-agent",
+    "env": ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE"]
+  }
+}'
+```
+
+Add the service name to the existing station.
+
+```yaml
+worker:
+  kind: harness
+  harness: agent-sdk
+  run_as: conduit-agent
+  service: test-db
+  # existing prompt, tools and output schema
+```
+
+The effective login (including an engine default) must match the registration.
+Service names start with a lowercase letter and contain up to 64 lowercase
+letters, digits, underscores or hyphens. Use uppercase environment names, separate
+from the adapter allowlist. Conduit rejects reserved runtime, loader and config
+names. The command is an absolute executable path with no arguments. Neither
+flow YAML nor station inputs supply commands, environment values or cleanup code.
+A station using a service cannot persist a keyed session.
+
+### Provider contract
+
+1. Conduit starts the executable once per invocation, including retries, under
+   the same login in its own cgroup. Its cwd is `/`. It gets `PATH=/usr/bin:/bin`
+   and fresh `HOME` and `TMPDIR` pointing to the same private directory. Keep the
+   cluster, temporary clone and other state under that directory. On a
+   write-confined invocation, only this directory is writable by the provider.
+2. Allocate a fresh loopback listener and random credential. Wait until the
+   service is usable. Write one UTF-8 JSON object followed by a newline to
+   stdout and flush. The object must have exactly the registered keys and
+   nonempty string values without NULs, up to 64 KiB for the line. Keep all
+   child logs off that pipe. Conduit discards stderr and subsequent stdout.
+   Startup consumes the invocation timeout.
+3. Stay in the foreground and read stdin until EOF. On EOF, stop the server and
+   exit. Unexpected provider exit aborts the call. On success, error, timeout,
+   hold or scrap, Conduit closes stdin, allows one second for shutdown, kills
+   the remaining process group and cgroup, and removes the directory as the
+   login. This also covers partial startup. No downstream station is needed.
+
+Bindings go directly to that CLI process environment. Conduit leaves the listener
+environment, SDK options and prompt unchanged. It suppresses events containing
+literal binding strings, hides CLI failure text and rejects matching structured
+or declared outputs. Common values such as `localhost` can therefore also
+suppress otherwise harmless text. Use distinctive values where possible.
+
+The CLI, tools and processes running as the same login must be trusted with
+these credentials. Avoid commands that print the environment or embed a password
+in an argument. A tool can expose values to the model, encode them or write them
+to disk before an output check. For mutually untrusted runs use separate OS
+identities or containers. As with other run_as calls, a hard-killed kernel cannot
+run cleanup hooks. Use a disposable container or an external supervisor for
+crash recovery.

@@ -1006,6 +1006,13 @@ adapter's spawn runs `setpriv` between the cgroup join and `llexec`, so the chil
 login's ids and groups, no capabilities and `no_new_privs`, and only `cgroup.kill` ends it.
 With neither setting, the call is made as before. Gate critics are not switched.
 
+**Invocation service (issue #211).** An `agent-sdk` harness station may select one
+`worker.service` by name from `CONDUIT_HARNESS_AGENT_SDK_SERVICES`. The effective
+`run_as` must match its operator-configured login. A keyed session is incompatible
+(`INVALID_HARNESS_SERVICE`). Each invocation starts a fresh provider and tears it
+down before returning, including on timeout, hold and failure. Only the CLI
+child gets the returned bindings. See the [provider contract](docs/harness-adapter-registration.md#provider-contract).
+
 **switch_caps (issue #191).** A kernel granted `CAP_SETUID` and `CAP_SETGID` for `run_as` takes
 both out of its ambient set at start, so no child inherits them. A `kind: deterministic` station
 may set `worker.switch_caps: keep` so that its own command can switch users. The loader rejects

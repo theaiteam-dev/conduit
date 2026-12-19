@@ -93,6 +93,8 @@ import {
   type GateDecision,
   type GateDenyCode,
 } from './harness-gate';
+import { startHarnessService, type ServiceBinding } from './harness-service';
+import type { HarnessService } from './harness-config';
 import { buildHarnessChildEnv } from './harness-runner';
 import { applyRunAsEnv, removeRunAsOwnedTree } from './run-as';
 import { resolveClaudePluginAgent } from './claude-plugin-agents';
@@ -124,6 +126,7 @@ export type AgentSdkQuery = AsyncIterable<SDKMessage> & { close?(): void };
 export type AgentSdkQueryFn = (params: { prompt: string; options: Options }) => AgentSdkQuery;
 
 export interface AgentSdkHarnessAdapterConfig {
+  services?: Record<string, HarnessService>;
   /** Absolute project root: the CLI's cwd. */
   projectRoot: string;
   /** Env var names visible to the child (NFR-Security-2), sourced from engine config. */
@@ -231,7 +234,54 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
       return probe();
     },
 
+    serviceLogin: name => config.services && Object.hasOwn(config.services, name) ? config.services[name]!.run_as : undefined,
+
     async invoke(call: HarnessInvocation): Promise<HarnessResult> {
+      if (call.service === undefined) return invokeSdk(call);
+      const def = config.services && Object.hasOwn(config.services, call.service) ? config.services[call.service] : undefined;
+      if (!def || !call.runAs || call.runAs.user.name !== def.run_as || call.session) {
+        fail('service requires its configured run_as login and a fresh session');
+      }
+      const started = performance.now();
+      const containment = config.containment ?? await resolveContainment();
+      const service = await startHarnessService(def, call.runAs, containment, call.timeoutMs, call.confinement?.helper);
+      let result: HarnessResult | undefined;
+      let failure: { code?: string; usage?: unknown; resetAtMs?: number; rateLimit?: unknown } | undefined;
+      let cleanupFailed = false;
+      try {
+        call.onServiceGuard?.(service.contains);
+        const timeoutMs = call.timeoutMs - (performance.now() - started);
+        if (timeoutMs <= 0) fail('service startup exceeded invocation timeout', 'harness-timeout');
+        result = await invokeSdk({ ...call, timeoutMs }, service);
+        if (service.signal.aborted) fail('service stopped during invocation', 'harness-nonzero-exit', { usage: result.usage });
+        if (service.contains(result.usage)) fail('private service binding in usage');
+      } catch (error) {
+        failure = (error ?? {}) as NonNullable<typeof failure>;
+      } finally {
+        try {
+          await service.stop();
+        } catch {
+          cleanupFailed = true;
+        }
+      }
+      if (failure || cleanupFailed || !result) {
+        // Preserve holds, rate limits and billed usage even when cleanup also fails.
+        // Never propagate provider/CLI text, stderr or SDK error objects across this boundary.
+        const usage = failure?.usage ?? result?.usage;
+        const reason = cleanupFailed
+          ? (failure ? 'service invocation and cleanup failed' : 'service cleanup failed')
+          : 'service invocation failed';
+        fail(reason, failure?.code ?? 'harness-nonzero-exit', {
+          ...(usage && !service.contains(usage) ? { usage } : {}),
+          ...(failure?.resetAtMs !== undefined ? { resetAtMs: failure.resetAtMs } : {}),
+          ...(failure?.rateLimit && !service.contains(failure.rateLimit) ? { rateLimit: failure.rateLimit } : {}),
+        });
+      }
+      return result;
+    },
+  };
+
+  async function invokeSdk(call: HarnessInvocation, service?: ServiceBinding): Promise<HarnessResult> {
       const resolved = resolveExecutable(command, sourceEnv);
       if ('error' in resolved) fail(resolved.error);
       const executable = resolved.path;
@@ -314,7 +364,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         onEvent !== undefined
           ? createHarnessEventEmitter((e) => {
               eventsSent = e.seq + 1;
-              onEvent(e);
+              if (!service?.contains(e)) onEvent(e);
             })
           : undefined;
 
@@ -377,9 +427,18 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           for (const child of st.children) killContained(child.pid, child.cgroup);
         };
 
+        const serviceLost = () => {
+          killAll();
+          abortController.abort();
+        };
+        if (service?.signal.aborted) fail('service exited before invocation');
+        service?.signal.addEventListener('abort', serviceLost, { once: true });
+
         const spawnClaudeCodeProcess = (opts: SpawnOptions): SpawnedProcess => {
           const childEnv: Record<string, string> = {};
           for (const [name, value] of Object.entries(opts.env)) if (value !== undefined) childEnv[name] = value;
+          // Inject only here. Even the SDK's query options never hold the bindings.
+          if (service) Object.assign(childEnv, service.env);
           const contained = prepareContainedCommand(
             containment,
             [opts.command, ...opts.args],
@@ -698,6 +757,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         } catch (err) {
           iteratorError = err;
         } finally {
+          service?.signal.removeEventListener('abort', serviceLost);
           st.finished = true;
           clearTimeout(timer);
           if (st.holdTimer !== undefined) clearTimeout(st.holdTimer);
@@ -839,6 +899,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         if (structured) {
           if (result.subtype !== 'success') fail('StructuredOutput requires a successful terminal result', 'harness-invalid-structured-output', { usage });
           const value = (result as unknown as Record<string, unknown>).structured_output;
+          if (service?.contains(value)) fail('private service binding in output', 'harness-invalid-structured-output', { usage });
           const error = validateStructuredOutput(value, call.outputFields ?? []);
           if (error !== undefined || !approvedStructured.some((input) => isDeepStrictEqual(input, value))) {
             fail(error ?? 'StructuredOutput result was not approved by the tool gate', 'harness-invalid-structured-output', { usage });
@@ -913,7 +974,6 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         if (configDir !== undefined) removeRunScopedClaudeConfigDir(configDir, runAs);
         if (callTmp !== undefined) removeCallTempDir(callTmp);
       }
-    },
-  };
+  }
   return adapter;
 }

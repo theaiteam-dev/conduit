@@ -1,0 +1,121 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { prepareContainedCommand, removeCgroup, type Containment } from './cgroup-containment';
+import type { HarnessService } from './harness-config';
+import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
+import { createRunAsTempDir, removeRunAsOwnedTree, type RunAsSpec } from './run-as';
+import { CALL_TMP_PREFIX } from './stale-temp-dirs';
+
+export interface ServiceBinding {
+  env: Record<string, string>;
+  contains(value: unknown): boolean;
+  signal: AbortSignal;
+  stop(): Promise<void>;
+}
+
+// The provider stays in the foreground. Only the first line is a protocol
+// message. Drain later output without ever routing it to a diagnostic sink.
+function ready(child: ChildProcessWithoutNullStreams, keys: string[], timeoutMs: number): Promise<Record<string, string>> {
+  return new Promise((resolve, reject) => {
+    let line = Buffer.alloc(0);
+    const timer = setTimeout(() => {
+      finish();
+      reject(Object.assign(new Error('service startup timeout'), { code: 'harness-timeout' }));
+    }, timeoutMs);
+    function finish() {
+      clearTimeout(timer);
+      child.stdout.off('data', read);
+      child.stdout.resume();
+      child.stdout.off('end', fail);
+      child.off('exit', fail);
+    }
+    function fail() {
+      finish();
+      reject(new Error('service readiness failed'));
+    }
+    function read(chunk: Buffer) {
+      const end = chunk.indexOf(10);
+      line = Buffer.concat([line, end < 0 ? chunk : chunk.subarray(0, end)]);
+      if (line.length > 65536) return fail();
+      if (end < 0) return;
+      try {
+        const env = JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(line));
+        if (!env || typeof env !== 'object' || Array.isArray(env) || Object.keys(env).length !== keys.length ||
+            keys.some(k => !Object.hasOwn(env, k) || typeof env[k] !== 'string' || !env[k] || env[k].includes('\0'))) return fail();
+        finish();
+        resolve(env);
+      } catch {
+        fail();
+      }
+    }
+    child.stdout.on('data', read);
+    child.stdout.once('end', fail);
+    child.once('exit', fail);
+    child.once('error', fail);
+    child.stdout.on('error', fail);
+  });
+}
+
+export async function startHarnessService(
+  def: HarnessService, runAs: RunAsSpec, containment: Containment, timeoutMs: number, confinementHelper?: string,
+): Promise<ServiceBinding> {
+  const dir = createRunAsTempDir(runAs, CALL_TMP_PREFIX);
+  const env = { PATH: '/usr/bin:/bin', HOME: dir, TMPDIR: dir };
+  let child: ChildProcessWithoutNullStreams | undefined;
+  let cgroup: string | undefined;
+  const ended = new AbortController();
+  async function waitForExit(ms: number) {
+    if (ended.signal.aborted) return;
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, ms);
+      ended.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+  }
+  async function stop() {
+    try {
+      if (child?.pid !== undefined) {
+        const pid = child.pid;
+        try {
+          // Give the helper a bounded opportunity to shut down cleanly on EOF.
+          child.stdin.end();
+          await waitForExit(1000);
+        } finally {
+          killContained(pid, cgroup);
+          await waitForExit(1000);
+          untrackProcessGroup(pid);
+          if (!ended.signal.aborted) throw new Error('service did not stop');
+        }
+      }
+    } finally {
+      if (cgroup !== undefined) await removeCgroup(cgroup);
+      removeRunAsOwnedTree(runAs, dir);
+    }
+  }
+  try {
+    // The kernel cannot chdir into a login-owned 0700 directory before setpriv.
+    const confinement = confinementHelper ? { helper: confinementHelper, writable: [dir] } : undefined;
+    const cmd = prepareContainedCommand(containment, [def.command], { cwd: '/', env }, confinement, runAs);
+    cgroup = cmd.cgroup;
+    child = cmd.spawn(() => spawn(cmd.argv[0]!, cmd.argv.slice(1), { cwd: '/', env, detached: true }));
+    child.stdin.on('error', () => {}); // EPIPE if the helper exited first
+    child.stderr.on('error', () => {});
+    child.stderr.resume();
+    child.once('exit', () => ended.abort());
+    child.once('error', () => ended.abort());
+    if (child.pid !== undefined) trackProcessGroup(child.pid, cgroup);
+    const values = await ready(child, def.env, timeoutMs);
+    const literals = Object.values(values);
+    function contains(value: unknown): boolean {
+      if (typeof value === 'string') return literals.some(secret => value.includes(secret));
+      return !!value && typeof value === 'object' && Object.entries(value).some(([k, v]) => contains(k) || contains(v));
+    }
+    return { env: values, contains, signal: ended.signal, stop };
+  } catch (error) {
+    try {
+      await stop();
+    } catch {
+      throw new Error('agent-sdk: service startup cleanup failed');
+    }
+    if ((error as NodeJS.ErrnoException).code === 'harness-timeout') throw error;
+    throw new Error('agent-sdk: service failed to start');
+  }
+}
