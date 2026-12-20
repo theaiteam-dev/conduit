@@ -29,6 +29,14 @@ describe('station Git subcommand allowlist', () => {
     expect(verify(command)).toMatchObject(denied);
   });
 
+  it('matches hyphens and digits in literal subcommands without granting prefixes', () => {
+    const run = station(['Bash(git fsck-objects:*)', 'Bash(git review-2:*)']);
+    expect(run('git fsck-objects --strict')).toEqual({ decision: 'allow' });
+    expect(run('git review-2')).toEqual({ decision: 'allow' });
+    expect(run('git fsck')).toMatchObject(denied);
+    expect(run('git review-20')).toMatchObject(denied);
+  });
+
   it('allows inspection in both stations, including pipelines and literal arguments', () => {
     for (const run of [code, verify]) {
       expect(run('git status --short')).toEqual({ decision: 'allow' });
