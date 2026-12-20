@@ -103,9 +103,15 @@ export async function startHarnessService(
     child.once('error', () => ended.abort());
     if (child.pid !== undefined) trackProcessGroup(child.pid, cgroup);
     const values = await ready(child, def.env, timeoutMs);
-    const literals = Object.values(values);
+    // Match whole bindings and common serializations within one string. This
+    // cannot catch arbitrary transformations or values split across events.
+    const literals = [...new Set(Object.values(values).flatMap(value => [
+      value, JSON.stringify(value).slice(1, -1), Buffer.from(value).toString('base64'),
+      encodeURIComponent(value.toWellFormed()),
+    ]))];
+    const shortest = Math.min(...literals.map(s => s.length));
     function contains(value: unknown): boolean {
-      if (typeof value === 'string') return literals.some(secret => value.includes(secret));
+      if (typeof value === 'string') return value.length >= shortest && literals.some(secret => value.includes(secret));
       return !!value && typeof value === 'object' && Object.entries(value).some(([k, v]) => contains(k) || contains(v));
     }
     return { env: values, contains, signal: ended.signal, stop };

@@ -825,7 +825,9 @@ letters, digits, underscores or hyphens. Use uppercase environment names, separa
 from the adapter allowlist. Conduit rejects reserved runtime, loader and config
 names. The command is an absolute executable path with no arguments. Neither
 flow YAML nor station inputs supply commands, environment values or cleanup code.
-A station using a service cannot persist a keyed session.
+A station using a service cannot use a keyed session. Conduit also disables SDK
+session persistence for these calls and removes the login's per-call config
+directory on exit. Tool output can still reach the model before event filtering.
 
 ### Provider contract
 
@@ -847,10 +849,16 @@ A station using a service cannot persist a keyed session.
    login. This also covers partial startup. No downstream station is needed.
 
 Bindings go directly to that CLI process environment. Conduit leaves the listener
-environment, SDK options and prompt unchanged. It suppresses events containing
-literal binding strings, hides CLI failure text and rejects matching structured
-or declared outputs. Common values such as `localhost` can therefore also
-suppress otherwise harmless text. Use distinctive values where possible.
+environment, SDK query environment and prompt free of bindings. It suppresses
+matching events, hides CLI failure text and rejects matching structured or
+declared outputs. A match in a collected output file or its parsed payload
+holds the card and records `service-binding-leaked` without the value. Inspect
+the isolated workspace before resuming, as the file can still exist on disk.
+Checks look for a complete binding within one string,
+including its JSON-escaped, standard base64 and `encodeURIComponent` forms.
+They cannot catch arbitrary encodings or values split across fields or events.
+Common values such as `localhost` can also suppress otherwise harmless text.
+Use distinctive values where possible.
 
 The CLI, tools and processes running as the same login must be trusted with
 these credentials. Avoid commands that print the environment or embed a password

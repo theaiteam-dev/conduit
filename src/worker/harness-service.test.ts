@@ -77,7 +77,7 @@ process.stdin.on("end", () => process.exit(0)); process.stdin.resume();
     for (const dir of dirs) expect(existsSync(dir)).toBe(false);
   });
 
-  function adapter(script: (o: Options, secret: string) => Promise<void>) {
+  function adapter(script: (o: Options, secret: string) => Promise<void | object[]>) {
     return createAgentSdkHarnessAdapter({
       projectRoot: root, command: '/bin/sh', envAllowlist: ['ANTHROPIC_API_KEY'],
       sourceEnv: { ANTHROPIC_API_KEY: 'operator' }, services: { pg: { ...service, command: provider } },
@@ -94,11 +94,71 @@ process.stdin.on("end", () => process.exit(0)); process.stdin.resume();
         const pair = data.trim().split(' ');
         seen.push(pair);
         expect(pair[1]).toHaveLength(36);
-        await script(options, pair[1]!);
-        yield success as SDKMessage;
+        const messages = await script(options, pair[1]!);
+        for (const message of messages ?? [success]) yield message as SDKMessage;
       })(),
     });
   }
+  it('disables SDK transcript persistence and refuses keyed sessions before starting a provider', async () => {
+    let persistSession: boolean | undefined;
+    const a = adapter(async options => { persistSession = options.persistSession; });
+    await expect(a.invoke({ ...call, session: { storeDir: root, onSessionId() {} } })).rejects.toThrow('fresh session');
+    expect(dirs).toHaveLength(0);
+    await a.invoke(call);
+    expect(persistSession).toBe(false);
+  });
+  it('detects escaped, base64 and URL-encoded binding values in keys and values', async () => {
+    const secret = 'secret"/test+value'.padEnd(36, '!');
+    writeFileSync(provider, `#!/bin/sh
+echo '{"PGPORT":"12345","PGPASSWORD":${JSON.stringify(secret)}}'
+cat >/dev/null
+`);
+    const a = adapter(async () => {});
+    let guard!: (value: unknown) => boolean;
+    await a.invoke({ ...call, onServiceGuard: contains => { guard = contains; } });
+    for (const form of [secret, JSON.stringify(secret).slice(1, -1), Buffer.from(secret).toString('base64'), encodeURIComponent(secret)]) {
+      expect(guard({ nested: ['prefix:' + form] })).toBe(true);
+      expect(guard({ [form]: 'value' })).toBe(true);
+    }
+    expect(guard({ nested: ['ok'] })).toBe(false);
+  });
+  it('rejects an otherwise successful result when usage names a private binding', async () => {
+    const a = adapter(async (_, secret) => [{ ...success, modelUsage: { [secret]: { inputTokens: 1 } } }]);
+    const error = await a.invoke(call).catch(e => e);
+    expect(error.code).toBe('harness-nonzero-exit');
+    expect(error.usage).toBeUndefined();
+    expect(JSON.stringify(error) + String(error)).not.toContain(seen[0]![1]!);
+  });
+  it('preserves the rate-limit code but drops contaminated usage, rate-limit data and events', async () => {
+    const events: unknown[] = [];
+    const a = adapter(async (_, secret) => [
+      { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: secret, utilization: 1, resetsAt: 1790748000 } },
+      { ...success, is_error: true },
+    ]);
+    const error = await a.invoke({ ...call, onEvent: e => events.push(e) }).catch(e => e);
+    expect(error.code).toBe('harness-rate-limited');
+    expect(error.resetAtMs).toBe(1790748000000);
+    expect(error.usage).toBeUndefined();
+    expect(error.rateLimit).toBeUndefined();
+    expect(JSON.stringify([events, error]) + String(error)).not.toContain(seen[0]![1]!);
+  });
+  it('rejects a gate-approved StructuredOutput containing a binding before publishing', async () => {
+    const destination = { name: 'output.json', path: join(root, 'output.json') };
+    const a = adapter(async (options, secret) => {
+      const hook = options.hooks!.PreToolUse![0]!.hooks[0]!;
+      const answer = { answer: secret };
+      await hook({ hook_event_name: 'PreToolUse', tool_name: 'StructuredOutput', tool_input: answer } as never, 'id', {} as never);
+      return [{ ...success, structured_output: answer }];
+    });
+    const error = await a.invoke({
+      ...call, tools: ['StructuredOutput'], declaredOutputs: [destination],
+      outputFields: [{ name: 'answer', type: 'string', required: true }], gate: () => ({ decision: 'allow' }),
+    }).catch(e => e);
+    expect(error.code).toBe('harness-invalid-structured-output');
+    expect(error.usage.tokens).toBe(2);
+    expect(JSON.stringify(error) + String(error)).not.toContain(seen[0]![1]!);
+    expect(existsSync(destination.path)).toBe(false);
+  });
   it('isolates overlapping listeners and removes both before returning', async () => {
     let release!: () => void;
     const barrier = new Promise<void>(resolve => { release = resolve; });

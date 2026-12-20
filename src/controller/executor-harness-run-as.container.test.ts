@@ -164,7 +164,7 @@ describeRunAs(`issue #181: run_as output collection through the executor${unavai
 });
 
 describeRunAs('issue #211: invocation services through the executor', () => {
-  it('runs both processes as the login, scraps echoed credentials and kills setsid descendants on every attempt', async () => {
+  it.each(['retry buffer', 'decoded payload'])('holds on a binding in the %s and kills setsid descendants', async (source) => {
     if (unavailable !== undefined) throw new Error(unavailable);
     db = openDb();
     chmodSync(dir, 0o755);
@@ -174,9 +174,14 @@ describeRunAs('issue #211: invocation services through the executor', () => {
 set -eu
 test "$(id -un)" = "${user}"
 setsid sleep 60 </dev/null >/dev/null 2>&1 &
-printf '{"SERVICE_PID":"%s","SERVICE_PASSWORD":"%s"}\\n' "$!" "$(cat /proc/sys/kernel/random/uuid)"
+printf '{"SERVICE_PID":"pid-%s","SERVICE_PASSWORD":"secret-%s"}\\n' "$!" "$!"
 cat >/dev/null
 `, { mode: 0o755 });
+    // The first attempt leaves an unparseable project-scoped file behind and fails.
+    // In the other case the value only becomes visible after JSON decoding.
+    const write = source === 'retry buffer'
+      ? 'if [ ! -s result.json ]; then printf "%s" "$SERVICE_PASSWORD" > result.json; fi'
+      : `printf '{"summary":"%s"}' '\\u0073'"\${SERVICE_PASSWORD#s}" > result.json`;
     const attempts: string[] = [];
     const adapter = createAgentSdkHarnessAdapter({
       projectRoot: dir, command: '/bin/sh', envAllowlist: ['ANTHROPIC_API_KEY'], sourceEnv: { ANTHROPIC_API_KEY: 'test' },
@@ -185,23 +190,31 @@ cat >/dev/null
         const child = options.spawnClaudeCodeProcess!({
           command: '/bin/sh', cwd: dir, env: options.env!, signal: options.abortController!.signal,
           args: ['-ec', `test "$(id -un)" = "${user}"
-if [ ! -s result.json ]; then printf '{"summary":"%s"}' "$SERVICE_PASSWORD" > result.json; fi
-echo "$SERVICE_PID"`],
+${write}
+echo "\${SERVICE_PID#pid-}"`],
         }) as unknown as ChildProcess;
         let pid = '';
         for await (const data of child.stdout!) pid += data;
         attempts.push(pid.trim());
+        if (source === 'retry buffer' && attempts.length === 1) throw new Error('retry after writing output');
         yield { type: 'result', subtype: 'success', total_cost_usd: 0, usage: { input_tokens: 1, output_tokens: 1 } } as SDKMessage;
       })(),
     });
     const registry = createHarnessRegistry([adapter]);
     await run(writeFlow(registry, user, false, true), registry);
-    expect(attempts).toHaveLength(2);
+    expect(attempts).toHaveLength(source === 'retry buffer' ? 2 : 1);
+    expect(new Set(attempts).size).toBe(attempts.length);
     for (const pid of attempts) {
       expect(pid).toMatch(/^\d+$/);
       expect(existsSync(`/proc/${pid}`)).toBe(false);
     }
-    expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('scrap');
-    expect(terminalReasons(db).join('\n')).toContain('harness-output-missing');
+    expect(db.getCard(DEFAULT_RUN_ID, 'entry')).toMatchObject({ lane: 'hold', status: 'held' });
+    expect(terminalReasons(db).join('\n')).toContain('service-binding-leaked');
+    const spans = db.getJournalSpansForRun(DEFAULT_RUN_ID, 'entry').filter(sp => sp.name === 'coder.harness');
+    expect(spans).toHaveLength(attempts.length);
+    expect(spans.at(-1)?.attributes.outcome).toBe('service-binding-leaked');
+    expect(readCheckpoint(db.getStateDb(), { flow: '1', card: 'entry', station: 'coder', attempt: 0 })).toBeNull();
+    const recorded = JSON.stringify([db.getCardLog('entry'), spans, db.getHarnessEventsForRun(DEFAULT_RUN_ID, 'entry')]);
+    for (const pid of attempts) expect(recorded).not.toContain(`secret-${pid}`);
   });
 });

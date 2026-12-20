@@ -1011,7 +1011,9 @@ With neither setting, the call is made as before. Gate critics are not switched.
 `run_as` must match its operator-configured login. A keyed session is incompatible
 (`INVALID_HARNESS_SERVICE`). Each invocation starts a fresh provider and tears it
 down before returning, including on timeout, hold and failure. Only the CLI
-child gets the returned bindings. See the [provider contract](docs/harness-adapter-registration.md#provider-contract).
+child gets the returned bindings. A detected binding in a collected output
+holds the card with journal outcome `service-binding-leaked`. The journal
+omits the value. See the [provider contract](docs/harness-adapter-registration.md#provider-contract).
 
 **switch_caps (issue #191).** A kernel granted `CAP_SETUID` and `CAP_SETGID` for `run_as` takes
 both out of its ambient set at start, so no child inherits them. A `kind: deterministic` station

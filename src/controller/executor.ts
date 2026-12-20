@@ -4952,6 +4952,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // write the owned path), so the output is read without following links
       // (readRunAsOutput) and a link is as good as missing.
       // Read once per attempt: the presence check, the parse and the hash share the buffer.
+      let bindingLeaked = false;
       const runAsOutputs = new Map<string, Buffer>();
       const readOutput = (p: string): Buffer => {
         if (runAs === undefined) return readFileSync(p);
@@ -4960,7 +4961,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           buffer = readRunAsOutput(runAsOwnedPaths, p);
           if (serviceGuards.length) {
             const text = buffer.toString('utf8');
-            if (serviceGuards.some(contains => contains(text))) throw new Error('private service binding');
+            if (serviceGuards.some(contains => contains(text))) bindingLeaked = true;
           }
           runAsOutputs.set(p, buffer);
         }
@@ -4978,6 +4979,31 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
         }
       };
       const missingOutputs = declaredOutputs.filter((o) => !isFile(o.path)).map((o) => o.name);
+      // ── Coercive-parse + schema-validate ────────────────────────────────────
+      // Reuses the exact transform recovery logic (coerciveParse) and the same
+      // buildOutputSchema validator a transform station validates against.
+      let payload: unknown = null;
+      if (!bindingLeaked && missingOutputs.length === 0 && outputFile !== undefined) {
+        try {
+          payload = coerciveParse(readOutput(outputFile.path).toString('utf-8'));
+          // Escaped JSON can reveal a binding only after decoding.
+          bindingLeaked = serviceGuards.some(contains => contains(payload));
+        } catch {
+          payload = null;
+        }
+      }
+      // A leaked binding takes precedence over absent or invalid output. Keep
+      // the billed span and hold for inspection without copying any file data.
+      if (bindingLeaked) {
+        const outcome = 'service-binding-leaked';
+        db.appendJournalSpan({
+          runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.harness`, ...provenance, invocationId,
+          adapter: harnessAdapter.name, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
+          attributes: { outcome, ready_waiting: readyWaiting, ...overlapAttrs },
+        });
+        escalateToHold(stateDb, db, cardId, stationId, card, outcome, err, runId, true);
+        return false;
+      }
       if (missingOutputs.length > 0) {
         callsMade++;
         scrapReason = `harness-output-missing: ${missingOutputs.join(', ')}`;
@@ -4989,18 +5015,6 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
         continue;
       }
 
-      // ── Coercive-parse + schema-validate ────────────────────────────────────
-      // Reuses the exact transform recovery logic (coerciveParse) and the same
-      // buildOutputSchema validator a transform station validates against.
-      let payload: unknown = null;
-      if (outputFile !== undefined) {
-        try {
-          payload = coerciveParse(readOutput(outputFile.path).toString('utf-8'));
-          if (serviceGuards.some(contains => contains(payload))) payload = null;
-        } catch {
-          payload = null;
-        }
-      }
       if (payload === null) {
         callsMade++;
         scrapReason = `harness-output-unparseable: station '${stationId}' output '${outputFile?.name ?? '(none declared)'}' is not valid JSON`;

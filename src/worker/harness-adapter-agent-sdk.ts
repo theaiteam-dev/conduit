@@ -431,8 +431,6 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           killAll();
           abortController.abort();
         };
-        if (service?.signal.aborted) fail('service exited before invocation');
-        service?.signal.addEventListener('abort', serviceLost, { once: true });
 
         const spawnClaudeCodeProcess = (opts: SpawnOptions): SpawnedProcess => {
           const childEnv: Record<string, string> = {};
@@ -615,6 +613,8 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         };
 
         const options: Options = {
+          // A tool can echo its environment into the transcript before event filtering.
+          ...(service ? { persistSession: false } : {}),
           ...(outputFormat !== undefined ? { outputFormat } : {}),
           cwd: config.projectRoot,
           env,
@@ -681,6 +681,8 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         let stream: AgentSdkQuery | undefined;
         let exitCode: number | undefined;
         try {
+          if (service?.signal.aborted) fail('service exited before invocation');
+          service?.signal.addEventListener('abort', serviceLost, { once: true });
           stream = queryFn({ prompt: call.prompt, options });
           let index = 0;
           let sawInit = false;
