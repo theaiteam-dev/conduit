@@ -51,6 +51,7 @@ import { findCycleNodes } from './dag-utils';
 import { validateTokenWeights } from '../control/token-weights';
 import { FEEDBACK_INPUT } from './render';
 import { harnessOutputInputOverlap } from './resolve-output';
+import { SERVICE_NAME } from '../worker/harness-config';
 import { RUN_AS_NAME_RE, SWITCH_CAPS_KEEP } from '../worker/run-as';
 import { flowHarnesses } from './station-harnesses';
 import { resolveSkill, type ResolveSkillResult } from '../skills/resolve';
@@ -150,6 +151,7 @@ interface RawWorker {
    * station, whose adapter can switch users when a registry is given.
    */
   run_as?: unknown;
+  service?: unknown;
   /**
    * Issue #191: `keep` on a `kind: deterministic` station. Untrusted:
    * validated in collectErrors (the value, the kind, the platform).
@@ -474,6 +476,7 @@ function buildStationConfig(
   // Issue #180: validateHarnessSession has already rejected every malformed shape.
   if (w?.session !== undefined) config.session = normalizeHarnessSession(w.session);
   // Issue #181: collectErrors has already rejected anything but a login name on a harness station.
+  if (typeof w?.service === 'string') config.service = w.service;
   if (typeof w?.run_as === 'string') config.run_as = w.run_as;
   // Issue #191: collectErrors has already rejected any value but `keep`, on any station but a deterministic one.
   if (w?.switch_caps === SWITCH_CAPS_KEEP) config.switch_caps = SWITCH_CAPS_KEEP;
@@ -1719,6 +1722,23 @@ function collectErrors(
           });
         }
       }
+    }
+  }
+
+  for (const station of stations) {
+    const worker = station.worker;
+    if (worker?.service === undefined) continue;
+    const registry = harnessRegistry ?? options?.explainHarnessRegistry;
+    const resolved = registry?.resolve('agent-sdk');
+    const adapter = resolved?.ok ? resolved.adapter : undefined;
+    if (resolveStationKind(station) !== 'harness' || worker.harness !== 'agent-sdk' ||
+        typeof worker.service !== 'string' || !SERVICE_NAME.test(worker.service) || worker.session !== undefined ||
+        (registry && (!adapter?.serviceLogin?.(worker.service) ||
+          adapter.serviceLogin(worker.service) !== (worker.run_as ?? adapter.runAs)))) {
+      errors.push({
+        code: 'INVALID_HARNESS_SERVICE',
+        message: `Station '${station.id}' requires a named worker.service configured for the effective agent-sdk run_as login and no keyed session`,
+      });
     }
   }
 

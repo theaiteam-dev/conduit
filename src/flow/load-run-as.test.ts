@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { loadFlow, type LoadFlowResult } from './load';
-import { createHarnessRegistry, makeFakeHarnessAdapter, type HarnessRegistry } from '../worker/harness-adapter';
+import { bindHarnessDefinitionsForIntrospection, buildHarnessDefinitionRegistry, createHarnessRegistry, makeFakeHarnessAdapter, type HarnessRegistry } from '../worker/harness-adapter';
 
 function load(yaml: string, registry?: HarnessRegistry): LoadFlowResult {
   const dir = mkdtempSync(join(tmpdir(), 'conduit-run-as-load-'));
@@ -102,5 +102,45 @@ stations:
       code: 'HARNESS_ADAPTER_CANNOT_RUN_AS',
       message: "Station 'coder' sets worker.run_as, and adapter 'claude-headless' cannot run its child as another user",
     });
+  });
+});
+
+describe('worker.service (issue #211)', () => {
+  const configured = bindHarnessDefinitionsForIntrospection(buildHarnessDefinitionRegistry([{
+    name: 'agent-sdk', envAllowlist: [], runAs: 'agent',
+    services: { pg: { command: '/opt/provider', run_as: 'agent', env: ['PGPORT'] } },
+  }]));
+  function flow(line: string) {
+    return load(harnessFlow(line).replace('claude-headless', 'agent-sdk'), configured);
+  }
+  it('uses the registered service and engine default login', () => {
+    const result = flow('service: pg');
+    if (!result.ok) throw new Error(JSON.stringify(result.errors));
+    expect(result.flow.stations.coder!.service).toBe('pg');
+  });
+  it('rejects a service on a different harness adapter', () => {
+    const result = load(harnessFlow('service: pg'), registry(true));
+    expect(errors(result).map(e => e.code)).toContain('INVALID_HARNESS_SERVICE');
+  });
+
+  it('rejects a service on a deterministic station', () => {
+    const result = load(`
+flow: service-fixture
+flow_version: 1
+terminal_lanes: [done, scrap, hold]
+security:
+  bash:
+    allow: [echo]
+stations:
+  - id: a
+    worker: { kind: deterministic, command: echo, service: pg }
+    next: done
+`, configured);
+    expect(errors(result).map(e => e.code)).toContain('INVALID_HARNESS_SERVICE');
+  });
+
+  it.each(['service: missing', 'service: {command: /bin/sh}', 'service: pg\n      run_as: other',
+    'service: pg\n      session: {key: [subject]}'])('rejects %s', line => {
+    expect(errors(flow(line)).map(e => e.code)).toContain('INVALID_HARNESS_SERVICE');
   });
 });
