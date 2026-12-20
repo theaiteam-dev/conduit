@@ -67,7 +67,7 @@ exec "$@"
 `, { mode: 0o700 });
     provider = join(root, 'provider');
     writeFileSync(provider, `#!${process.execPath}
-if (process.env.ANTHROPIC_API_KEY || process.env.HOME !== process.env.TMPDIR) process.exit(2);
+if (process.env.ANTHROPIC_API_KEY || !process.env.TMPDIR || process.env.HOME !== process.env.TMPDIR) process.exit(2);
 const server = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
 console.log(JSON.stringify({PGPORT:String(server.port), PGPASSWORD:crypto.randomUUID()}));
 process.stdin.on("end", () => process.exit(0)); process.stdin.resume();
@@ -303,6 +303,21 @@ setInterval(() => {}, 1000);
     await adapter(async () => {}).invoke(call);
     expect(dirs.length).toBeGreaterThan(0);
     await closed();
+  });
+  it('preserves the startup timeout when the removal helper also fails', async () => {
+    failServiceRemoval = true;
+    writeFileSync(provider, '#!/bin/sh\ncat >/dev/null\n');
+    await expect(adapter(async () => {}).invoke({ ...call, timeoutMs: 100 })).rejects.toMatchObject({
+      code: 'harness-timeout',
+      message: 'agent-sdk: service startup timed out and cleanup failed',
+    });
+    expect(seen).toHaveLength(0);
+  });
+  it('reports both startup and cleanup failures without exposing private details', async () => {
+    failServiceRemoval = true;
+    writeFileSync(provider, '#!/bin/sh\necho private\ncat >/dev/null\n');
+    await expect(start()).rejects.toMatchObject({ message: 'agent-sdk: service startup and cleanup failed' });
+    expect(seen).toHaveLength(0);
   });
   it('bounds readiness and never runs the SDK on startup timeout', async () => {
     writeFileSync(provider, '#!/bin/sh\ncat >/dev/null\n');

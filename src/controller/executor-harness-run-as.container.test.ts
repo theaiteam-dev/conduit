@@ -234,8 +234,11 @@ echo "\${SERVICE_PID#pid-}"`],
     const recorded = JSON.stringify([db.getCardLog('entry'), spans, db.getHarnessEventsForRun(DEFAULT_RUN_ID, 'entry')]);
     for (const pid of attempts) {
       const secret = `secret-/${pid}`;
-      for (const form of [secret, encodeURIComponent(secret), Buffer.from(secret).toString('base64')]) {
+      // JSON.stringify does not escape the leading 's' as the fixture does.
+      const escapedSecret = '\\u0073' + secret.slice(1);
+      for (const form of [secret, escapedSecret, encodeURIComponent(secret), Buffer.from(secret).toString('base64')]) {
         expect(recorded).not.toContain(form);
+        expect(recorded).not.toContain(JSON.stringify(form).slice(1, -1));
       }
     }
   });

@@ -153,12 +153,20 @@ export async function startHarnessService(
     }
     return { env: values, contains, signal: lost.signal, stop };
   } catch (error) {
+    const timedOut = (error as NodeJS.ErrnoException)?.code === 'harness-timeout';
     try {
       await stop();
     } catch {
-      throw new Error('agent-sdk: service startup cleanup failed');
+      // Preserve the caller's timeout classification without exposing raw
+      // provider or run_as helper errors through a nested cause.
+      if (timedOut) {
+        throw Object.assign(new Error('agent-sdk: service startup timed out and cleanup failed'), {
+          code: 'harness-timeout',
+        });
+      }
+      throw new Error('agent-sdk: service startup and cleanup failed');
     }
-    if ((error as NodeJS.ErrnoException).code === 'harness-timeout') throw error;
+    if (timedOut) throw error;
     throw new Error('agent-sdk: service failed to start');
   }
 }
