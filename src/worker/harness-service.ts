@@ -124,7 +124,12 @@ export async function startHarnessService(
   }
   try {
     // The kernel cannot chdir into a login-owned 0700 directory before setpriv.
-    const confinement = confinementHelper ? { helper: confinementHelper, writable: [dir] } : undefined;
+    // Serial calls use the trusted provider's login permissions. Overlap
+    // supplies a Landlock helper, with only the provider directory writable.
+    const confinement = confinementHelper !== undefined ? { helper: confinementHelper, writable: [dir] } : undefined;
+    // The executor already granted this RunAsSpec via prepareRunAsCall.
+    // Passing it here selects switchingSpawn (withSwitchCapabilities) for
+    // cmd.spawn and requires a cgroup. No additional project grant is needed.
     const cmd = prepareContainedCommand(containment, [def.command], { cwd: '/', env }, confinement, runAs);
     cgroup = cmd.cgroup;
     child = cmd.spawn(() => spawn(cmd.argv[0]!, cmd.argv.slice(1), { cwd: '/', env, detached: true }));

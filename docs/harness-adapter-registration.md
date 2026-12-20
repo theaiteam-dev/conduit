@@ -836,6 +836,9 @@ directory on exit. Tool output can still reach the model before event filtering.
    and fresh `HOME` and `TMPDIR` pointing to the same private directory. Keep the
    cluster, temporary clone and other state under that directory. On a
    write-confined invocation, only this directory is writable by the provider.
+   Serial calls have no Landlock write restriction. The provider can write
+   anywhere its login can, so register only trusted executables and use a
+   dedicated login with minimal filesystem access.
 2. Allocate a fresh loopback listener and random credential. Wait until the
    service is usable. Write one UTF-8 JSON object followed by a newline to
    stdout and flush. The object must have exactly the registered keys and

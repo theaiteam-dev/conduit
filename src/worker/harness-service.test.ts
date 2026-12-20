@@ -40,7 +40,9 @@ const seen: string[][] = [];
 
 // A real server, CLI subprocess and group kill. Stand in for cgroupfs and setpriv only.
 describe.skipIf(process.platform !== 'linux')('agent-sdk service lifecycle', () => {
+  let onServiceRemoved: (() => void) | undefined;
   beforeEach(() => {
+    onServiceRemoved = undefined;
     root = mkdtempSync(join(tmpdir(), 'conduit-service-test-'));
     dirs = [];
     failServiceRemoval = false;
@@ -48,6 +50,7 @@ describe.skipIf(process.platform !== 'linux')('agent-sdk service lifecycle', () 
     setRunAsHelperForTesting((_spec, argv, input) => {
       if (argv[0] === '/bin/mkdir') dirs.push(argv.at(-1)!);
       const r = Bun.spawnSync([...argv], { stdin: input ?? 'ignore', stdout: 'pipe', stderr: 'pipe' });
+      if (argv[0] === '/bin/rm' && argv.at(-1) === dirs[0] && r.exitCode === 0) onServiceRemoved?.();
       // Simulate an error from the removal helper after it deleted the service directory.
       if (failServiceRemoval && argv[0] === '/bin/rm' && argv.at(-1) === dirs[0]) {
         return { status: 1, stdout: '', stderr: 'private helper detail' };
@@ -102,6 +105,21 @@ process.stdin.on("end", () => process.exit(0)); process.stdin.resume();
       })(),
     });
   }
+  it('passes only the private service directory to the provider confinement helper', async () => {
+    const helper = join(root, 'llexec');
+    const marker = join(root, 'confined');
+    writeFileSync(helper, `#!/bin/sh
+set -eu
+if [ "$1" = "\${HOME:-}" ] && [ "$2" = "--" ] && [ "$3" = "${provider}" ]; then
+  touch "${marker}"
+fi
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+`, { mode: 0o700 });
+    await adapter(async () => {}).invoke({ ...call, confinement: { helper, writable: [root] } });
+    expect(existsSync(marker)).toBe(true);
+  });
   it('disables SDK transcript persistence and refuses keyed sessions before starting a provider', async () => {
     let persistSession: boolean | undefined;
     const a = adapter(async options => { persistSession = options.persistSession; });
@@ -272,6 +290,7 @@ setInterval(() => {}, 1000);
     const pid = Number(binding.env.PGPASSWORD);
     const kill = spyOn(groups, 'killContained').mockImplementation(() => {});
     const untrack = spyOn(groups, 'untrackProcessGroup');
+    const removed = new Promise<void>(resolve => { onServiceRemoved = resolve; });
     try {
       await expect(binding.stop()).rejects.toThrow('service did not stop');
       expect(untrack).not.toHaveBeenCalledWith(pid);
@@ -279,11 +298,11 @@ setInterval(() => {}, 1000);
     } finally {
       kill.mockRestore();
       process.kill(pid, 'SIGKILL');
-      for (let i = 0; i < 100 && existsSync(dirs[0]!); i++) await Bun.sleep(10);
       untrack.mockRestore();
     }
+    await removed;
     expect(existsSync(dirs[0]!)).toBe(false);
-  });
+  }, 15_000);
   it('does not signal a recycled process group after graceful exit', async () => {
     const binding = await start();
     const kill = spyOn(groups, 'killContained');
