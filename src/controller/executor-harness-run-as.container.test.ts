@@ -171,6 +171,8 @@ describeRunAs('issue #211: invocation services through the executor', () => {
   const cases: [string, string[], string][] = [
     ['clean secondary', ['primary.json', 'result.json'], 'printf "plain text" > result.json'],
     ['retry buffer', ['result.json'], retry],
+    ['base64 payload', ['result.json'], 'printf "%s" "$SERVICE_PASSWORD" | base64 > result.json'],
+    ['percent-encoded payload', ['result.json'], 'printf "%s" "$SERVICE_PASSWORD" | sed "s|/|%2F|g" > result.json'],
     ['decoded payload', ['result.json'], escaped],
     ['decoded primary with missing sibling', ['result.json', 'missing.json'], escaped],
     ['decoded secondary with valid primary', ['primary.json', 'result.json'], escaped],
@@ -188,7 +190,7 @@ describeRunAs('issue #211: invocation services through the executor', () => {
 set -eu
 test "$(id -un)" = "${user}"
 setsid sleep 60 </dev/null >/dev/null 2>&1 &
-printf '{"SERVICE_PID":"pid-%s","SERVICE_PASSWORD":"secret-%s"}\\n' "$!" "$!"
+printf '{"SERVICE_PID":"pid-%s","SERVICE_PASSWORD":"secret-/%s"}\\n' "$!" "$!"
 cat >/dev/null
 `, { mode: 0o755 });
     const attempts: string[] = [];
@@ -230,6 +232,11 @@ echo "\${SERVICE_PID#pid-}"`],
     expect(spans.at(-1)?.attributes.outcome).toBe('service-binding-leaked');
     expect(checkpoint).toBeNull();
     const recorded = JSON.stringify([db.getCardLog('entry'), spans, db.getHarnessEventsForRun(DEFAULT_RUN_ID, 'entry')]);
-    for (const pid of attempts) expect(recorded).not.toContain(`secret-${pid}`);
+    for (const pid of attempts) {
+      const secret = `secret-/${pid}`;
+      for (const form of [secret, encodeURIComponent(secret), Buffer.from(secret).toString('base64')]) {
+        expect(recorded).not.toContain(form);
+      }
+    }
   });
 });

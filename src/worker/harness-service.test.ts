@@ -249,11 +249,11 @@ setTimeout(() => process.exit(1), 250);
       rmSync(dirs[0]!, { recursive: true, force: true });
     }
   });
-  it.each(['populated 1', 'unknown'])('retains the directory if cgroup removal times out with %s state', async state => {
+  it.each(['populated 1', 'unknown', 'missing'])('retains the directory if cgroup removal times out with %s state', async state => {
     const binding = await start();
     const remove = spyOn(cgroups, 'removeCgroup').mockImplementation(async dir => {
       mkdirSync(dir);
-      writeFileSync(join(dir, 'cgroup.events'), state + '\n');
+      if (state !== 'missing') writeFileSync(join(dir, 'cgroup.events'), state + '\n');
     });
     try {
       await expect(binding.stop()).rejects.toThrow('service cgroup');
@@ -284,6 +284,16 @@ setInterval(() => {}, 1000);
     }
     expect(existsSync(dirs[0]!)).toBe(false);
   });
+  it('does not signal a recycled process group after graceful exit', async () => {
+    const binding = await start();
+    const kill = spyOn(groups, 'killContained');
+    try {
+      await binding.stop();
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      kill.mockRestore();
+    }
+  });
   it('kills a provider that ignores EOF and removes its private directory', async () => {
     writeFileSync(provider, `#!${process.execPath}
 const server = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
@@ -297,6 +307,20 @@ setInterval(() => {}, 1000);
   it('bounds readiness and never runs the SDK on startup timeout', async () => {
     writeFileSync(provider, '#!/bin/sh\ncat >/dev/null\n');
     await expect(adapter(async () => {}).invoke({ ...call, timeoutMs: 100 })).rejects.toMatchObject({ code: 'harness-timeout' });
+    expect(seen).toHaveLength(0);
+  });
+  it.each([
+    ['NUL', 'before\0after'],
+    ['oversized line', 'a'.repeat(65537)],
+    ['empty string', ''],
+    ['non-string', 42],
+  ] as const)('rejects readiness with %s before invoking the SDK', async (_label, value) => {
+    const line = JSON.stringify({ PGPORT: '12345', PGPASSWORD: value });
+    writeFileSync(provider, `#!/bin/sh
+printf '%s\\n' '${line}'
+cat >/dev/null
+`);
+    await expect(adapter(async () => {}).invoke(call)).rejects.toThrow('service failed to start');
     expect(seen).toHaveLength(0);
   });
   it('fails closed on missing login, malformed readiness or unexpected environment keys', async () => {

@@ -96,7 +96,6 @@ export async function startHarnessService(
           exited.signal.addEventListener('abort', () => { void cleanup().catch(() => {}); }, { once: true });
           throw new Error('service did not stop');
         }
-        untrackProcessGroup(child.pid);
         if (cgroup !== undefined && !cgroupEmpty(cgroup)) throw new Error('service cgroup could still be populated');
       }
       removeRunAsOwnedTree(runAs, dir);
@@ -111,8 +110,12 @@ export async function startHarnessService(
           child.stdin.end();
           await waitForExit(1000);
         } finally {
-          killContained(pid, cgroup);
-          await waitForExit(1000);
+          // After exit the pid may be reused. removeCgroup still drains
+          // descendants in the invocation's mandatory run_as cgroup.
+          if (!exited.signal.aborted) {
+            killContained(pid, cgroup);
+            await waitForExit(1000);
+          }
         }
       }
     } finally {
@@ -128,9 +131,14 @@ export async function startHarnessService(
     child.stdin.on('error', () => {}); // EPIPE if the helper exited first
     child.stderr.on('error', () => {});
     child.stderr.resume();
-    child.once('exit', () => { exited.abort(); lost.abort(); });
+    const pid = child.pid;
+    child.once('exit', () => {
+      if (pid !== undefined) untrackProcessGroup(pid);
+      exited.abort();
+      lost.abort();
+    });
     child.once('error', () => lost.abort());
-    if (child.pid !== undefined) trackProcessGroup(child.pid, cgroup);
+    if (pid !== undefined) trackProcessGroup(pid, cgroup);
     const values = await ready(child, def.env, timeoutMs);
     // Match whole bindings and common serializations within one string. This
     // cannot catch arbitrary transformations or values split across events.

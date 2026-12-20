@@ -844,14 +844,18 @@ directory on exit. Tool output can still reach the model before event filtering.
    Startup consumes the invocation timeout.
 3. Stay in the foreground and read stdin until EOF. On EOF, stop the server and
    exit. Unexpected provider exit aborts the call. On success, error, timeout,
-   hold or scrap, Conduit closes stdin, allows one second for shutdown, kills
-   the remaining process group and cgroup, then removes the directory as the
+   hold or scrap, Conduit closes stdin, allows one second for shutdown,
+   signals the process group only if the provider is still running, drains
+   the cgroup, then removes the directory as the
    login after confirming provider exit and an empty or removed cgroup. A
    failed spawn with no process also cleans up. No downstream station is needed.
 
 If shutdown cannot be confirmed, Conduit reports cleanup failure and keeps
-the private directory. A provider that has yet to exit stays tracked, with
-one more cleanup attempt on late exit. If cleanup still fails, use the
+the private directory. The service starts with an empty private HOME. Conduit
+does not link CLI credentials into it. Keep provider secrets off disk. Deleting
+a live provider's files can interrupt shutdown and cannot revoke open files.
+A live provider stays tracked, with one more cleanup attempt on late exit.
+If cleanup still fails, use the
 supervisor to stop the worker and its descendants, confirm the invocation
 cgroup is empty, then remove its leftover `conduit-call-tmp-*` directory as
 the configured login or recycle the disposable container.
