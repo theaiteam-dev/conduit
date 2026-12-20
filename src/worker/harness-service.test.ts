@@ -1,9 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { ChildProcess } from 'node:child_process';
 import type { Options, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import * as cgroups from './cgroup-containment';
+import * as groups from './process-group';
+import { startHarnessService } from './harness-service';
 import { createAgentSdkHarnessAdapter } from './harness-adapter-agent-sdk';
 import { setRunAsHelperForTesting, setSwitchCapabilitiesForTesting } from './run-as';
 import { parseHarnessConfig } from './harness-config';
@@ -229,6 +232,57 @@ setTimeout(() => process.exit(1), 250);
     });
     await expect(a.invoke(call)).rejects.toMatchObject({ code: 'harness-nonzero-exit' });
     expect(seen).toHaveLength(1);
+  });
+  const start = () => startHarnessService({ ...service, command: provider }, runAs, { mechanism: 'cgroup', parent: root }, 5000);
+  it('removes the service directory after exit even if removing an empty cgroup rejects', async () => {
+    const binding = await start();
+    const remove = spyOn(cgroups, 'removeCgroup').mockImplementation(async dir => {
+      mkdirSync(dir);
+      writeFileSync(join(dir, 'cgroup.events'), 'populated 0\n');
+      throw new Error('removal failed');
+    });
+    try {
+      await expect(binding.stop()).rejects.toThrow('removal failed');
+      expect(existsSync(dirs[0]!)).toBe(false);
+    } finally {
+      remove.mockRestore();
+      rmSync(dirs[0]!, { recursive: true, force: true });
+    }
+  });
+  it.each(['populated 1', 'unknown'])('retains the directory if cgroup removal times out with %s state', async state => {
+    const binding = await start();
+    const remove = spyOn(cgroups, 'removeCgroup').mockImplementation(async dir => {
+      mkdirSync(dir);
+      writeFileSync(join(dir, 'cgroup.events'), state + '\n');
+    });
+    try {
+      await expect(binding.stop()).rejects.toThrow('service cgroup');
+      expect(existsSync(dirs[0]!)).toBe(true);
+    } finally {
+      remove.mockRestore();
+      rmSync(dirs[0]!, { recursive: true, force: true });
+    }
+  });
+  it('keeps a live provider tracked and defers directory removal until a late exit', async () => {
+    writeFileSync(provider, `#!${process.execPath}
+console.log(JSON.stringify({PGPORT:'12345', PGPASSWORD:String(process.pid)}));
+setInterval(() => {}, 1000);
+`);
+    const binding = await start();
+    const pid = Number(binding.env.PGPASSWORD);
+    const kill = spyOn(groups, 'killContained').mockImplementation(() => {});
+    const untrack = spyOn(groups, 'untrackProcessGroup');
+    try {
+      await expect(binding.stop()).rejects.toThrow('service did not stop');
+      expect(untrack).not.toHaveBeenCalledWith(pid);
+      expect(existsSync(dirs[0]!)).toBe(true);
+    } finally {
+      kill.mockRestore();
+      process.kill(pid, 'SIGKILL');
+      for (let i = 0; i < 100 && existsSync(dirs[0]!); i++) await Bun.sleep(10);
+      untrack.mockRestore();
+    }
+    expect(existsSync(dirs[0]!)).toBe(false);
   });
   it('kills a provider that ignores EOF and removes its private directory', async () => {
     writeFileSync(provider, `#!${process.execPath}

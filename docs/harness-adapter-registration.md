@@ -845,8 +845,16 @@ directory on exit. Tool output can still reach the model before event filtering.
 3. Stay in the foreground and read stdin until EOF. On EOF, stop the server and
    exit. Unexpected provider exit aborts the call. On success, error, timeout,
    hold or scrap, Conduit closes stdin, allows one second for shutdown, kills
-   the remaining process group and cgroup, and removes the directory as the
-   login. This also covers partial startup. No downstream station is needed.
+   the remaining process group and cgroup, then removes the directory as the
+   login after confirming provider exit and an empty or removed cgroup. A
+   failed spawn with no process also cleans up. No downstream station is needed.
+
+If shutdown cannot be confirmed, Conduit reports cleanup failure and keeps
+the private directory. A provider that has yet to exit stays tracked, with
+one more cleanup attempt on late exit. If cleanup still fails, use the
+supervisor to stop the worker and its descendants, confirm the invocation
+cgroup is empty, then remove its leftover `conduit-call-tmp-*` directory as
+the configured login or recycle the disposable container.
 
 Bindings go directly to that CLI process environment. Conduit leaves the listener
 environment, SDK query environment and prompt free of bindings. It suppresses

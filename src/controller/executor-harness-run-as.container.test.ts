@@ -47,7 +47,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function writeFlow(registry: HarnessRegistry, runAs?: string, effectful = false, service = false): FlowConfig {
+function writeFlow(registry: HarnessRegistry, runAs?: string, effectful = false, serviceOutputs?: string[]): FlowConfig {
   mkdirSync(join(dir, 'prompts'), { recursive: true });
   writeFileSync(join(dir, 'prompts', 'coder.md'), 'TASK: {{task.json}}');
   writeFileSync(join(dir, 'task.json'), '{"task":"build"}');
@@ -66,7 +66,7 @@ stations:
   - id: coder${effectful ? '\n    effectful: true' : ''}
     worker:
       kind: harness
-      harness: ${service ? 'agent-sdk\n      service: fixture' : 'fake-harness'}
+      harness: ${serviceOutputs ? 'agent-sdk\n      service: fixture' : 'fake-harness'}
       model: sonnet
       prompt_file: prompts/coder.md
       prompt_version: "1"
@@ -75,7 +75,7 @@ stations:
         fields:
           - { name: summary, type: string, required: true }
     inputs: [task.json]
-    outputs: [result.json]
+    outputs: ${JSON.stringify(serviceOutputs ?? ['result.json'])}
     next: done
 `,
   );
@@ -84,12 +84,12 @@ stations:
   return loaded.flow;
 }
 
-function openDb(): ConduitDB {
+function openDb(outputs = ['result.json']): ConduitDB {
   const opened = openConduitDB({ stateDbPath: ':memory:', journalDbPath: ':memory:' });
   ensureCheckpointSchema(opened.getStateDb());
   opened.insertCard({
     run_id: DEFAULT_RUN_ID, id: 'entry', parent_id: null, lane: 'coder', status: 'ready',
-    attempt: 0, wave: 0, owned_paths: ['task.json', 'result.json'], rework_count: 0,
+    attempt: 0, wave: 0, owned_paths: ['task.json', ...outputs], rework_count: 0,
   });
   return opened;
 }
@@ -164,10 +164,24 @@ describeRunAs(`issue #181: run_as output collection through the executor${unavai
 });
 
 describeRunAs('issue #211: invocation services through the executor', () => {
-  it.each(['retry buffer', 'decoded payload'])('holds on a binding in the %s and kills setsid descendants', async (source) => {
+  // The first attempt leaves an unparseable project-scoped file behind and fails.
+  const retry = 'if [ ! -s result.json ]; then printf "%s" "$SERVICE_PASSWORD" > result.json; fi';
+  // The binding only becomes visible after JSON decoding.
+  const escaped = `printf '{"summary":"%s"}' '\\u0073'"\${SERVICE_PASSWORD#s}" > result.json`;
+  const cases: [string, string[], string][] = [
+    ['clean secondary', ['primary.json', 'result.json'], 'printf "plain text" > result.json'],
+    ['retry buffer', ['result.json'], retry],
+    ['decoded payload', ['result.json'], escaped],
+    ['decoded primary with missing sibling', ['result.json', 'missing.json'], escaped],
+    ['decoded secondary with valid primary', ['primary.json', 'result.json'], escaped],
+    ['decoded secondary with missing primary', ['missing.json', 'result.json'], escaped],
+    ['raw secondary with missing primary', ['missing.json', 'result.json'], 'printf "%s" "$SERVICE_PASSWORD" > result.json'],
+  ];
+  it.each(cases)('checks service bindings in the %s and kills setsid descendants', async (source, outputs, write) => {
     if (unavailable !== undefined) throw new Error(unavailable);
-    db = openDb();
+    db = openDb(outputs);
     chmodSync(dir, 0o755);
+    if (outputs.includes('primary.json')) writeFileSync(join(dir, 'primary.json'), '{"summary":"ok"}');
     writeFileSync(join(dir, 'result.json'), '');
     const provider = join(dir, 'provider');
     writeFileSync(provider, `#!/bin/sh
@@ -177,11 +191,6 @@ setsid sleep 60 </dev/null >/dev/null 2>&1 &
 printf '{"SERVICE_PID":"pid-%s","SERVICE_PASSWORD":"secret-%s"}\\n' "$!" "$!"
 cat >/dev/null
 `, { mode: 0o755 });
-    // The first attempt leaves an unparseable project-scoped file behind and fails.
-    // In the other case the value only becomes visible after JSON decoding.
-    const write = source === 'retry buffer'
-      ? 'if [ ! -s result.json ]; then printf "%s" "$SERVICE_PASSWORD" > result.json; fi'
-      : `printf '{"summary":"%s"}' '\\u0073'"\${SERVICE_PASSWORD#s}" > result.json`;
     const attempts: string[] = [];
     const adapter = createAgentSdkHarnessAdapter({
       projectRoot: dir, command: '/bin/sh', envAllowlist: ['ANTHROPIC_API_KEY'], sourceEnv: { ANTHROPIC_API_KEY: 'test' },
@@ -201,19 +210,25 @@ echo "\${SERVICE_PID#pid-}"`],
       })(),
     });
     const registry = createHarnessRegistry([adapter]);
-    await run(writeFlow(registry, user, false, true), registry);
+    await run(writeFlow(registry, user, false, outputs), registry);
     expect(attempts).toHaveLength(source === 'retry buffer' ? 2 : 1);
     expect(new Set(attempts).size).toBe(attempts.length);
     for (const pid of attempts) {
       expect(pid).toMatch(/^\d+$/);
       expect(existsSync(`/proc/${pid}`)).toBe(false);
     }
+    const checkpoint = readCheckpoint(db.getStateDb(), { flow: '1', card: 'entry', station: 'coder', attempt: 0 });
+    if (source === 'clean secondary') {
+      expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('done');
+      expect(checkpoint?.output.payload).toEqual({ summary: 'ok' });
+      return;
+    }
     expect(db.getCard(DEFAULT_RUN_ID, 'entry')).toMatchObject({ lane: 'hold', status: 'held' });
     expect(terminalReasons(db).join('\n')).toContain('service-binding-leaked');
     const spans = db.getJournalSpansForRun(DEFAULT_RUN_ID, 'entry').filter(sp => sp.name === 'coder.harness');
     expect(spans).toHaveLength(attempts.length);
     expect(spans.at(-1)?.attributes.outcome).toBe('service-binding-leaked');
-    expect(readCheckpoint(db.getStateDb(), { flow: '1', card: 'entry', station: 'coder', attempt: 0 })).toBeNull();
+    expect(checkpoint).toBeNull();
     const recorded = JSON.stringify([db.getCardLog('entry'), spans, db.getHarnessEventsForRun(DEFAULT_RUN_ID, 'entry')]);
     for (const pid of attempts) expect(recorded).not.toContain(`secret-${pid}`);
   });

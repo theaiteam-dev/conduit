@@ -1,4 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { prepareContainedCommand, removeCgroup, type Containment } from './cgroup-containment';
 import type { HarnessService } from './harness-config';
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
@@ -55,6 +57,17 @@ function ready(child: ChildProcessWithoutNullStreams, keys: string[], timeoutMs:
   });
 }
 
+// removeCgroup is best-effort: it resolves even if its retry budget expired.
+// A missing events file alone does not prove the cgroup itself is gone.
+function cgroupEmpty(dir: string): boolean {
+  try {
+    return !statSync(dir, { throwIfNoEntry: false }) ||
+      /^populated 0$/m.test(readFileSync(join(dir, 'cgroup.events'), 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
 export async function startHarnessService(
   def: HarnessService, runAs: RunAsSpec, containment: Containment, timeoutMs: number, confinementHelper?: string,
 ): Promise<ServiceBinding> {
@@ -62,13 +75,32 @@ export async function startHarnessService(
   const env = { PATH: '/usr/bin:/bin', HOME: dir, TMPDIR: dir };
   let child: ChildProcessWithoutNullStreams | undefined;
   let cgroup: string | undefined;
-  const ended = new AbortController();
+  const lost = new AbortController();
+  // A ChildProcess error cancels the invocation but does not prove exit.
+  const exited = new AbortController();
   async function waitForExit(ms: number) {
-    if (ended.signal.aborted) return;
+    if (exited.signal.aborted) return;
     await new Promise<void>(resolve => {
       const timer = setTimeout(resolve, ms);
-      ended.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+      exited.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
     });
+  }
+  async function cleanup() {
+    try {
+      if (cgroup !== undefined) await removeCgroup(cgroup);
+    } finally {
+      if (child?.pid !== undefined) {
+        if (!exited.signal.aborted) {
+          // Leave the group tracked. Report failure now, then try once more
+          // if the provider eventually exits. The operator handles leftovers.
+          exited.signal.addEventListener('abort', () => { void cleanup().catch(() => {}); }, { once: true });
+          throw new Error('service did not stop');
+        }
+        untrackProcessGroup(child.pid);
+        if (cgroup !== undefined && !cgroupEmpty(cgroup)) throw new Error('service cgroup could still be populated');
+      }
+      removeRunAsOwnedTree(runAs, dir);
+    }
   }
   async function stop() {
     try {
@@ -81,13 +113,10 @@ export async function startHarnessService(
         } finally {
           killContained(pid, cgroup);
           await waitForExit(1000);
-          untrackProcessGroup(pid);
-          if (!ended.signal.aborted) throw new Error('service did not stop');
         }
       }
     } finally {
-      if (cgroup !== undefined) await removeCgroup(cgroup);
-      removeRunAsOwnedTree(runAs, dir);
+      await cleanup();
     }
   }
   try {
@@ -99,8 +128,8 @@ export async function startHarnessService(
     child.stdin.on('error', () => {}); // EPIPE if the helper exited first
     child.stderr.on('error', () => {});
     child.stderr.resume();
-    child.once('exit', () => ended.abort());
-    child.once('error', () => ended.abort());
+    child.once('exit', () => { exited.abort(); lost.abort(); });
+    child.once('error', () => lost.abort());
     if (child.pid !== undefined) trackProcessGroup(child.pid, cgroup);
     const values = await ready(child, def.env, timeoutMs);
     // Match whole bindings and common serializations within one string. This
@@ -114,7 +143,7 @@ export async function startHarnessService(
       if (typeof value === 'string') return value.length >= shortest && literals.some(secret => value.includes(secret));
       return !!value && typeof value === 'object' && Object.entries(value).some(([k, v]) => contains(k) || contains(v));
     }
-    return { env: values, contains, signal: ended.signal, stop };
+    return { env: values, contains, signal: lost.signal, stop };
   } catch (error) {
     try {
       await stop();

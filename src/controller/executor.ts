@@ -4952,17 +4952,12 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // write the owned path), so the output is read without following links
       // (readRunAsOutput) and a link is as good as missing.
       // Read once per attempt: the presence check, the parse and the hash share the buffer.
-      let bindingLeaked = false;
       const runAsOutputs = new Map<string, Buffer>();
       const readOutput = (p: string): Buffer => {
         if (runAs === undefined) return readFileSync(p);
         let buffer = runAsOutputs.get(p);
         if (buffer === undefined) {
           buffer = readRunAsOutput(runAsOwnedPaths, p);
-          if (serviceGuards.length) {
-            const text = buffer.toString('utf8');
-            if (serviceGuards.some(contains => contains(text))) bindingLeaked = true;
-          }
           runAsOutputs.set(p, buffer);
         }
         return buffer;
@@ -4983,19 +4978,38 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // Reuses the exact transform recovery logic (coerciveParse) and the same
       // buildOutputSchema validator a transform station validates against.
       let payload: unknown = null;
-      if (!bindingLeaked && missingOutputs.length === 0 && outputFile !== undefined) {
+      let bindingFailure: 'service-binding-leaked' | 'service-binding-scan-failed' | undefined;
+      if (serviceGuards.length) {
+        // Every service uses run_as. Scan every buffer we collected, even if a
+        // sibling was missing. Only the primary output feeds schema validation.
+        try {
+          for (const [path, buffer] of runAsOutputs) {
+            const text = buffer.toString('utf8');
+            const primary = path === outputFile?.path;
+            // JSON escapes can hide a binding from a raw scan. Secondary files
+            // without escapes need no parsing (and may be arbitrary binary data).
+            const decoded = primary || text.includes('\\') ? coerciveParse(text) : null;
+            if (serviceGuards.some(contains => contains(text) || contains(decoded))) {
+              bindingFailure = 'service-binding-leaked';
+              break;
+            }
+            if (primary) payload = decoded;
+          }
+        } catch {
+          // A scanner failure must not permit unchecked output to advance.
+          bindingFailure = 'service-binding-scan-failed';
+        }
+      } else if (missingOutputs.length === 0 && outputFile !== undefined) {
         try {
           payload = coerciveParse(readOutput(outputFile.path).toString('utf-8'));
-          // Escaped JSON can reveal a binding only after decoding.
-          bindingLeaked = serviceGuards.some(contains => contains(payload));
         } catch {
           payload = null;
         }
       }
       // A leaked binding takes precedence over absent or invalid output. Keep
       // the billed span and hold for inspection without copying any file data.
-      if (bindingLeaked) {
-        const outcome = 'service-binding-leaked';
+      if (bindingFailure) {
+        const outcome = bindingFailure;
         db.appendJournalSpan({
           runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.harness`, ...provenance, invocationId,
           adapter: harnessAdapter.name, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
