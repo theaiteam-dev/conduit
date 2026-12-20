@@ -35,13 +35,13 @@ has exclusive access to publishing credentials.
 The [per-call gate](harness-containment.md) checks each Bash pipeline segment
 after shell quote removal, including calls from subagents. A rule matches a
 literal subcommand composed of lowercase ASCII letters, digits and hyphens,
-starting with a letter. Arguments after the subcommand are unrestricted within
-the gate's shell grammar. For example, `git diff -- push` passes, while
+starting with a letter. For `diff`, `show` and `log`, scoped rules reject `--output`
+and its abbreviations before the `--` path separator. For example, `git diff -- push` passes, while
 `git status | git p'us'h` fails with `not_allowlisted`.
 
-Before the subcommand, the gate accepts only `-C <nonempty-directory>`,
-`--no-pager` and `-P`, including repeated options. It consumes each directory
-as one word, so `git -C status push` is denied. Missing subcommands, unknown
+Before the subcommand the gate accepts only `--no-pager` and `-P`.
+Start the worker in its intended clone. Scoped rules reject all `-C`
+directory overrides, including relative paths. Missing subcommands, unknown
 options and config overrides such as `-c` and `--config-env` are denied.
 The SDK still applies its own permissions after the gate. Use plain
 `git commit ...` in the clone for the SDK's literal prefix rule to match.
@@ -58,7 +58,7 @@ grants no executable.
 This check applies to the literal program name `git` in calls routed through
 the gate. Avoid granting other paths to Git, wrappers, interpreters or tools
 that can execute arbitrary commands. Git aliases, helpers, hooks and repository
-configuration can run code. Arguments can select other directories or write
-files, even with inspection commands such as `git diff --output=...`.
+configuration can run code. Other arguments and helpers can still read or write files outside the clone.
+The verifier example does not enforce filesystem read-only access.
 Keep the worker under a separate `run_as` identity in a disposable clone,
 isolate credentials and enforce filesystem and network restrictions separately.

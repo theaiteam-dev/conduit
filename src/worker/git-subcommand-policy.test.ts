@@ -22,7 +22,7 @@ describe('station Git subcommand allowlist', () => {
   it.each([
     'git add -- file',
     'git commit -m "do not push"',
-    "git -C 'my clone' -C subdir --no-pager commit -m fix",
+    "git --no-pager commit -m fix",
     'git -P add -- push',
   ])('allows only the coder to run %s', (command) => {
     expect(code(command)).toEqual({ decision: 'allow' });
@@ -32,7 +32,7 @@ describe('station Git subcommand allowlist', () => {
   it('allows inspection in both stations, including pipelines and literal arguments', () => {
     for (const run of [code, verify]) {
       expect(run('git status --short')).toEqual({ decision: 'allow' });
-      expect(run("git -C push diff -- 'push | git push' | head -5")).toEqual({ decision: 'allow' });
+      expect(run("git -P diff -- 'push | git push' | head -5")).toEqual({ decision: 'allow' });
     }
     const gate = createHarnessToolGate({ projectRoot, tools: verifier });
     expect(gate({ toolName: 'Edit', input: {} })).toMatchObject({ decision: 'deny', code: 'tool_not_allowed' });
@@ -53,6 +53,22 @@ describe('station Git subcommand allowlist', () => {
       expect(run(command)).toMatchObject(denied);
       expect(run(command, 'child')).toMatchObject(denied);
     }
+  });
+
+  it.each([
+    'git -C ../sibling commit -m fix', 'git -C /tmp/other add file',
+    'git --no-pager -C . -C ../other status', "git '-C' clone diff",
+    'git diff --output=/tmp/other', 'git diff --output file',
+    'git log --output=out', 'git show "--output=out"', 'git diff --out=out',
+    'git diff --output-indicator-new=+ --output=out | head',
+  ])('denies directory overrides and inspection output options: %s', command => {
+    const run = station([...coder, 'Bash(git log:*)', 'Bash(git show:*)']);
+    expect(run(command)).toMatchObject(denied);
+    expect(run(command, 'child')).toMatchObject(denied);
+  });
+
+  it('allows output-like pathspecs after the option terminator', () => {
+    expect(verify('git diff -- --output=file')).toEqual({ decision: 'allow' });
   });
 
   it('keeps syntax checks ahead of subcommand decisions', () => {

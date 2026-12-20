@@ -28,11 +28,18 @@ export function gitSubcommandAllowed(segment: readonly BashWord[], allowed: Read
   for (let i = 1; i < segment.length; i++) {
     const word = segment[i].text;
     if (word === '--no-pager' || word === '-P') continue;
-    if (word === '-C') {
-      if (!segment[++i]?.text) return false;
-      continue;
+    // Scoped calls operate in the supplied working directory. Do not
+    // accept -C, even for a relative path through a symlink.
+    if (!allowed.has(word)) return false;
+    if (word === 'diff' || word === 'log' || word === 'show') {
+      for (const arg of segment.slice(i + 1)) {
+        if (arg.text === '--') break;
+        // Git also accepts unambiguous long-option abbreviations.
+        const option = arg.text.split('=', 1)[0]!;
+        if (option.startsWith('--o') && '--output'.startsWith(option)) return false;
+      }
     }
-    return allowed.has(word);
+    return true;
   }
   return false;
 }
