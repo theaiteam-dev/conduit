@@ -18,6 +18,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { validateStructuredOutput, type StructuredOutputSpec } from './structured-output';
 import { lexBashCommand } from './bash-lexer';
+import { gitSubcommandAllowed, gitSubcommandPolicy } from './git-subcommand-policy';
 import { checkCommandAllowed } from './deterministic';
 import { isContainedIn, resolveOwnedPath } from './integrity';
 
@@ -89,7 +90,8 @@ export interface HarnessGateConfig {
   /**
    * The station's `tools` allowlist, in Claude's rule syntax. A tool name
    * alone (`Read`, `Write`) allows that tool. `Bash(<exe>)` and `Bash(<exe>:*)`
-   * put `<exe>` on the Bash positive allowlist. A bare `Bash` entry puts no
+   * put `<exe>` on the Bash positive allowlist. `Bash(git <verb>:*)` scopes
+   * git to the listed subcommands even alongside a broad git grant. A bare `Bash` entry puts no
    * executable on it, so every Bash call is denied. A tool not listed is
    * denied.
    */
@@ -132,8 +134,9 @@ function nameForReason(toolName: string): string {
 interface ParsedTools {
   /** Tool names allowed by a plain entry (or any `Bash(...)` entry, for Bash). */
   names: ReadonlySet<string>;
-  /** Executables from `Bash(<exe>)` and `Bash(<exe>:*)` entries only. */
+  /** Executables allowed directly or subject to a Git subcommand check. */
   bashExecutables: readonly string[];
+  gitSubcommands?: ReadonlySet<string>;
 }
 
 const BASH_RULE_RE = /^Bash\(([^\s():*]+)(?::\*)?\)$/;
@@ -147,9 +150,7 @@ function parseTools(tools: readonly string[]): ParsedTools {
       // The subagent tool is `Task` in the CLI init list and `Agent` in hooks.
       names.add('Agent');
     } else if (entry.startsWith('Bash(')) {
-      // Any Bash(...) form allows the tool. Only the two exact forms add an
-      // executable, so a narrower rule such as `Bash(git status:*)` widens
-      // nothing to `git`.
+      // Scoped Git rules are collected separately below.
       names.add('Bash');
       const m = BASH_RULE_RE.exec(entry);
       if (m) bashExecutables.push(m[1]);
@@ -158,7 +159,9 @@ function parseTools(tools: readonly string[]): ParsedTools {
     }
     // Any other parenthesised form (for example `Read(./x)`) is not recognised.
   }
-  return { names, bashExecutables };
+  const gitSubcommands = gitSubcommandPolicy(tools);
+  if (gitSubcommands?.size) bashExecutables.push('git');
+  return { names, bashExecutables, gitSubcommands };
 }
 
 /**
@@ -182,11 +185,11 @@ export function gateBuiltinToolNames(tools: readonly string[]): string[] {
  * when the syntax is refused: first the whole command's syntax and every
  * program word's shape, then each program against the allowlist.
  *
- * Arguments are not checked. An allowlisted program that runs code or writes
+ * Only scoped Git rules check arguments. An allowlisted program that runs code or writes
  * files from its arguments (`sh`, `xargs`, `tee`, `curl -o`, ...) does so; the
  * MARK_DONE integrity check is the backstop for such a write.
  */
-function checkBash(input: unknown, executables: readonly string[]): GateDecision {
+function checkBash(input: unknown, { bashExecutables, gitSubcommands }: ParsedTools): GateDecision {
   const command = (input as { command?: unknown } | null | undefined)?.command;
   if (typeof command !== 'string') return deny('malformed_input', 'Bash input has no string command');
   const lexed = lexBashCommand(command);
@@ -199,11 +202,17 @@ function checkBash(input: unknown, executables: readonly string[]): GateDecision
       return deny('shell_metacharacter', 'Bash command starts with a variable assignment, which is not allowed');
     }
   }
-  for (const program of programs) {
+  for (const segment of lexed.segments) {
+    const program = segment[0]!;
     // The program check is the deterministic rule's, unchanged: safe
     // characters, then an exact match against the allowlist.
-    const verdict = checkCommandAllowed({ command: program.text, args: [] }, { allowlist: executables });
-    if (verdict.allowed) continue;
+    const verdict = checkCommandAllowed({ command: program.text, args: [] }, { allowlist: bashExecutables });
+    if (verdict.allowed) {
+      if (program.text === 'git' && gitSubcommands && !gitSubcommandAllowed(segment, gitSubcommands)) {
+        return deny('not_allowlisted', 'Git subcommand or global options are not allowlisted');
+      }
+      continue;
+    }
     if (verdict.reason === 'shell_metacharacter') {
       return deny('shell_metacharacter', 'Bash program name contains a shell metacharacter');
     }
@@ -278,7 +287,7 @@ function checkWritePath(toolName: string, input: unknown, projectRoot: string, b
  * slice.
  */
 export function createHarnessToolGate(config: HarnessGateConfig): HarnessToolGate {
-  const { names, bashExecutables } = parseTools(config.tools);
+  const parsed = parseTools(config.tools);
   const writeBoundary: WriteBoundary =
     config.ownedPaths === undefined
       ? { roots: [resolveOwnedPath(resolve(config.projectRoot))], label: 'the project root' }
@@ -296,7 +305,7 @@ export function createHarnessToolGate(config: HarnessGateConfig): HarnessToolGat
       if (toolName === 'AskUserQuestion') {
         return { decision: 'hold', code: 'needs_human', reason: 'the tool asks a human' };
       }
-      if (toolName.startsWith('mcp__') || !names.has(toolName)) {
+      if (toolName.startsWith('mcp__') || !parsed.names.has(toolName)) {
         return deny('tool_not_allowed', `tool ${nameForReason(toolName)} is not in the station allowlist`);
       }
       if (toolName === 'StructuredOutput') {
@@ -307,7 +316,7 @@ export function createHarnessToolGate(config: HarnessGateConfig): HarnessToolGat
         if (error !== undefined) return deny('malformed_input', error);
         return checkWritePath('StructuredOutput', { file_path: config.structuredOutput.path }, config.projectRoot, writeBoundary);
       }
-      if (toolName === 'Bash') return checkBash(call.input, bashExecutables);
+      if (toolName === 'Bash') return checkBash(call.input, parsed);
       if (WRITE_TOOLS.has(toolName)) {
         return checkWritePath(toolName, call.input, config.projectRoot, writeBoundary);
       }

@@ -56,9 +56,10 @@ kernel sees one call at a time. The gate
 (`src/worker/harness-gate.ts`) enforces:
 
 - **Tool allowlist.** A tool not in the station's `tools` is denied.
-- **Bash positive allowlist.** Executables come only from `Bash(<exe>)` and
-  `Bash(<exe>:*)` entries. A bare `Bash` entry allows the tool and no executable. A
-  narrower rule such as `Bash(git status:*)` is not widened to `git`. The gate reads the
+- **Bash positive allowlist.** Use `Bash(<exe>)` or `Bash(<exe>:*)` for an executable.
+  A bare `Bash` entry allows the tool and no executable.
+  [Scoped Git rules](git-subcommand-policy.md) such as `Bash(git status:*)` restrict
+  Git to the listed subcommands, even alongside a broad Git grant. The gate reads the
   command with a small shell lexer (`src/worker/bash-lexer.ts`) and refuses anything it
   does not recognise, before the allowlist is consulted (code `shell_metacharacter`). It
   accepts:
@@ -94,7 +95,8 @@ deny every tool, so the loader rejects both (`HARNESS_GATED_ADAPTER_NEEDS_TOOLS`
 
 What it does not cover:
 
-- The arguments of an allowlisted executable. `git -C / ...` and `git config` pass, and a
+- Arguments beyond the scoped Git checks. With a broad Git grant alone,
+  `git -C / ...` and `git config` pass, and a
   script the agent wrote can then be run. Some programs run arbitrary code or write files
   from their arguments: `sh`, `bash`, `env`, `xargs`, `find` (`-exec`), `psql` (`\!`),
   `curl -o`, `tee`, `sed -i`, `awk` (`system()`). Listing one of them allows what it can
