@@ -15,7 +15,7 @@ The engine image contains a copy of `docs/`, but nothing in the engine runs from
 ## What "would merge" requires
 
 - `tests`, `blackbox`, `docs` and `OKtoMerge / Review` each concluded `success` on the PR head. All
-  four run on every PR. `neutral` and `skipped` do not count as success.
+  four run on every PR to main. `neutral` and `skipped` do not count as success.
 - At most 200 changed lines and 8 files.
 - Every file is in `allow_paths` and none is in `deny_paths`. `.github/**` and agent instruction
   files are always denied.
@@ -27,6 +27,8 @@ PRs that touch the image or the source.
 
 A docs change that needs a new signature in `drift.lock` goes to a maintainer, because that file
 records who last checked the prose against the code.
+
+In the paths below, `{a,b}` matches either name, `*` stops at `/` and `**` crosses directories.
 
 ```yaml
 max_changed_lines: 200  # small enough to read in one sitting
@@ -40,6 +42,7 @@ allow_paths:
   - "docs/**"  # guides and reference pages, except the ones denied below
   - "README.md"  # root readme
 deny_paths:
+  - ".github/**"  # CI and release workflows; the check also denies these on its own
   - "docs/{harness-containment,deployment-hardening,git-subcommand-policy,ingress-listener}.md"  # security guidance operators follow
   - "docs/releasing.md"  # release steps
   - "src/**"  # the engine, including the sandbox, permission gates, listener and triage writer
