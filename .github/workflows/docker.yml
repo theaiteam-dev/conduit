@@ -56,7 +56,11 @@ jobs:
             type=raw,value=main,enable={{is_default_branch}}
             type=sha,prefix=sha-
 
+      # `scope` gives this image its own cache entry. Without one, every image
+      # built in this workflow writes the same entry, and the triage build,
+      # which runs last, replaces the engine's layers with its own.
       - name: Build image
+        id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
@@ -65,8 +69,39 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=engine
+          cache-to: type=gha,mode=max,scope=engine
+
+      # The triage flow image, built FROM the engine image pushed above. Steps of
+      # this job rather than a job of its own, so QEMU, buildx and the login are
+      # set up once. PRs validate the engine build; the 6-line triage Dockerfile
+      # on top of it is not worth a second multi-arch build per PR.
+      - name: Docker metadata (triage)
+        id: triage-meta
+        if: github.event_name != 'pull_request'
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/conduit-triage
+          tags: |
+            type=raw,value=main,enable={{is_default_branch}}
+            type=sha,prefix=sha-
+
+      # BASE is the digest this run pushed, so a second push to main cannot
+      # change what the image is built from.
+      - name: Build triage flow image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: ./triage/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            BASE=${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          tags: ${{ steps.triage-meta.outputs.tags }}
+          labels: ${{ steps.triage-meta.outputs.labels }}
+          cache-from: type=gha,scope=triage
+          cache-to: type=gha,mode=max,scope=triage
 
   run-as:
     name: run_as tests in the engine image
@@ -83,52 +118,3 @@ jobs:
 
       - name: Run the run_as tests in the engine image
         run: scripts/run-as-container-test.sh
-
-  triage:
-    name: Build triage flow image
-    needs: engine
-    # Only after the engine image is actually pushed — this builds FROM it.
-    # PRs validate the engine build; the 6-line triage Dockerfile on top of it
-    # is not worth a second multi-arch build per PR.
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-
-      - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/conduit-triage
-          tags: |
-            type=raw,value=main,enable={{is_default_branch}}
-            type=sha,prefix=sha-
-
-      - name: Build image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: ./triage/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: |
-            BASE=${{ env.IMAGE_NAME }}:main
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
