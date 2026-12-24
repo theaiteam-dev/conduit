@@ -35,7 +35,7 @@ test('a header wider than the screen cuts the left block and keeps the elapsed c
   const header = layoutScreen({ view, selected: 0, width, height: 30 })[1]!;
   const text = header.map((segment) => segment.text).join('');
   expect(lineWidth(header)).toBe(width);
-  expect(text).toMatch(/T\+\S+ │$/);
+  expect(text).toMatch(/T\+47:00 │$/);
   expect(text).toContain('WATCHDOG x');
   expect(text).not.toContain('x'.repeat(200));
 });
