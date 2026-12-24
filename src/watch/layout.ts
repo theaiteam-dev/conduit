@@ -131,9 +131,9 @@ function headerLine(view: WatchView, inner: number): Line {
     sep,
     ...tallies,
   ];
+  // The elapsed clock stays whole; the left block is cut to the room left over.
   const right: Line = [sep, elapsedText(view), dim(' ')];
-  const gap = inner - lineWidth(left) - lineWidth(right);
-  return [...left, { text: ' '.repeat(Math.max(0, gap)) }, ...right];
+  return [...fitLine(left, inner - lineWidth(right)), ...right];
 }
 
 function legendLine(view: WatchView): Line {

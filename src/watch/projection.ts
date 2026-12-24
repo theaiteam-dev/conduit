@@ -426,6 +426,10 @@ function liveState(card: CardSnapshot, nowSec: number): RowState {
     case 'done_pending_ack':
       return 'working';
     case 'ready':
+      // Strict >, matching dispatch: planTick (controller/tick.ts) holds a card
+      // only while release_at > now, so at release_at == now it runs this tick.
+      // The watchdog row below uses >= on purpose, as the kernel's
+      // hasReleaseGatedCards does; the two comparisons answer different questions.
       return card.releaseAt !== null && card.releaseAt > nowSec ? 'parked' : 'ready';
     case 'waiting':
       return 'waiting';
