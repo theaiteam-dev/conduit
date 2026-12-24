@@ -369,4 +369,31 @@ describe('buildHarnessDefinitionRegistry — two-phase config + binding', () => 
       );
     });
   });
+
+  // Issue #181: every shipped adapter can run its child as another user, and the engine default
+  // (CONDUIT_HARNESS_USER) reaches both the config-time definition and the bound adapter.
+  describe('run_as (issue #181)', () => {
+    const SHIPPED: string[] = ['claude-headless', 'codex-exec', 'agent-sdk', 'codex-app-server', 'opencode'];
+
+    it.each(SHIPPED)('%s declares canRunAs and carries the engine default', (name) => {
+      const def: HarnessAdapterConfigDef = {
+        name,
+        envAllowlist: ['HOME', 'PATH'],
+        runAs: 'conduit-agent',
+        ...(name === 'opencode' ? { model: 'openai/gpt-test' } : {}),
+      };
+      const definition = expectOk(buildHarnessDefinitionRegistry([def]).resolve(name));
+      expect(definition.canRunAs).toBe(true);
+      expect(definition.runAs).toBe('conduit-agent');
+      const bound = definition.bind('/tmp');
+      expect(bound.canRunAs).toBe(true);
+      expect(bound.runAs).toBe('conduit-agent');
+    });
+
+    it('carries no runAs when the engine default is unset', () => {
+      const definition = expectOk(buildHarnessDefinitionRegistry([claudeDef()]).resolve('claude-headless'));
+      expect('runAs' in definition).toBe(false);
+      expect('runAs' in definition.bind('/tmp')).toBe(false);
+    });
+  });
 });

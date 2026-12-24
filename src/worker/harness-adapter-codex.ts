@@ -46,6 +46,8 @@ import type { HarnessCommand, HarnessRunnerConfig, HarnessSpawnResult } from './
 export interface CodexHarnessAdapterConfig {
   /** Absolute project root threaded through to the process runner's cwd confinement. */
   projectRoot: string;
+  /** Engine-default run_as login (issue #181, CONDUIT_HARNESS_USER). A station's own run_as wins. */
+  runAs?: string;
   /** Env var names visible to the child (NFR-Security-2), sourced from engine config. */
   envAllowlist: string[];
   /** Binary to invoke. Defaults to 'codex' (resolved via PATH). */
@@ -270,6 +272,10 @@ export function createCodexHarnessAdapter(config: CodexHarnessAdapterConfig): Ha
       return tools.length === 0 || planCodexSandbox(tools) !== null;
     },
     model: config.model,
+    // Issue #181: the runner switches users; the child gets the target user's HOME, so codex reads that
+    // user's ~/.codex, or an allowlisted OPENAI_API_KEY / CODEX_API_KEY.
+    canRunAs: true,
+    ...(config.runAs !== undefined ? { runAs: config.runAs } : {}),
 
     async probeBinary(): Promise<BinaryProbe> {
       return probe();
@@ -320,6 +326,7 @@ export function createCodexHarnessAdapter(config: CodexHarnessAdapterConfig): Ha
           timeoutMs: call.timeoutMs,
           ...(call.idleTimeoutMs !== undefined ? { idleTimeoutMs: call.idleTimeoutMs } : {}),
           envAllowlist: config.envAllowlist,
+          ...(call.runAs !== undefined ? { runAs: call.runAs } : {}),
         },
       );
 

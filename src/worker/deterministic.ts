@@ -21,6 +21,7 @@
 
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
 import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
+import { withSwitchCapabilities, type AmbientCapabilityOps } from './run-as';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -62,6 +63,16 @@ export interface LawLiteConfig {
    * process-wide detection in ./cgroup-containment.ts.
    */
   containment?: Containment;
+  /**
+   * Issue #191: start the command with CAP_SETUID and CAP_SETGID in its
+   * ambient set (the station's `worker.switch_caps: keep`). The kernel raises
+   * them around the one synchronous spawn and lowers them before the spawn
+   * returns, so no other child is started while they are raised. Absent: the
+   * spawn is made exactly as before.
+   */
+  keepSwitchCaps?: boolean;
+  /** The ambient-set operations for keepSwitchCaps. Injected by tests; defaults to prctl through libc. */
+  ambientOps?: AmbientCapabilityOps;
 }
 
 export type LawLiteVerdict =
@@ -234,7 +245,11 @@ export async function runDeterministic(
 
   let proc: ReturnType<typeof spawnCommand>;
   try {
-    proc = spawnCommand(contained.argv, config.cwd, env);
+    const spawn = () => spawnCommand(contained.argv, config.cwd, env);
+    // Issue #191: Bun.spawn creates the child before it returns, from this
+    // thread, so the child copies the raised ambient set. The raise, the spawn
+    // and the lower are one synchronous call: no other spawn can run inside it.
+    proc = config.keepSwitchCaps === true ? withSwitchCapabilities(spawn, config.ambientOps, 'switch_caps') : spawn();
   } catch (err) {
     if (cgroup !== undefined) await removeCgroup(cgroup);
     throw err;

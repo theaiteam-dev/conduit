@@ -131,6 +131,8 @@ export type OpenCodeSpawn = ContainedSpawn;
 export interface OpenCodeHarnessAdapterConfig {
   /** Absolute project root: the server's cwd and the confinement root for tool paths. */
   projectRoot: string;
+  /** Engine-default run_as login (issue #181, CONDUIT_HARNESS_USER). A station's own run_as wins. */
+  runAs?: string;
   /** Env var names visible to the child (NFR-Security-2), sourced from engine config. */
   envAllowlist: string[];
   /** opencode binary. Defaults to `opencode`, resolved on PATH. A path is used as given. */
@@ -323,6 +325,8 @@ export function createOpenCodeHarnessAdapter(config: OpenCodeHarnessAdapterConfi
     canRestrictTools: true,
     canGatePerCall: true,
     canConfineWrites: true,
+    canRunAs: true,
+    ...(config.runAs !== undefined ? { runAs: config.runAs } : {}),
     model: config.model,
 
     async probeBinary(): Promise<BinaryProbe> {
@@ -356,13 +360,16 @@ export function createOpenCodeHarnessAdapter(config: OpenCodeHarnessAdapterConfi
         Object.entries(buildHarnessChildEnv(config.envAllowlist, sourceEnv)).filter(([k]) => !k.startsWith('OPENCODE_')),
       );
       const password = randomBytes(24).toString('hex');
-      const dirs = createRunScopedOpenCodeDirs();
+      // Issue #181: under run_as the run-scoped HOME and XDG dirs are created as that user. HOME stays the
+      // run-scoped one, not the user's own, for the reason above.
+      const runAs = call.runAs;
+      const dirs = createRunScopedOpenCodeDirs(runAs);
       // Issue #122: a write-confined call gets a per-call temp dir for TMPDIR. HOME and the XDG dirs are
       // already run-scoped on every call, under `dirs.root`.
       const confined = call.confinement;
       let callTmp: CallTempDir | undefined;
       try {
-        if (confined !== undefined) callTmp = createCallTempDir();
+        if (confined !== undefined) callTmp = createCallTempDir(runAs);
       } catch (err) {
         removeRunScopedOpenCodeDirs(dirs);
         throw err;
@@ -1097,6 +1104,7 @@ export function createOpenCodeHarnessAdapter(config: OpenCodeHarnessAdapterConfi
               env,
               // Throws before anything is spawned if the confinement cannot be built: never run unconfined.
               ...(confined !== undefined ? { confinement: requireSpawnConfinement(confined, callTmp, [dirs.root]) } : {}),
+              ...(runAs !== undefined ? { runAs } : {}),
             },
             handlers,
           );

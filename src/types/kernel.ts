@@ -102,6 +102,12 @@ export type StationKind = 'deterministic' | 'transform' | 'harness' | 'subflow';
  * The `effectful` flag distinguishes pure (replayable) from effectful
  * (billed call or irreversible side-effect) stations.
  */
+/** A harness station's keyed session (issue #180). */
+export interface HarnessSessionConfig {
+  /** One entry per key part, each a list of '$.'-rooted JSON path alternatives. */
+  key: Array<{ json_path: string[] }>;
+}
+
 export interface StationConfig {
   /** Execution kind — determines which worker runtime handles this station. */
   kind: StationKind;
@@ -229,6 +235,24 @@ export interface StationConfig {
    * the wall-clock timeout applies.
    */
   idle_timeout_seconds?: number;
+  /**
+   * Login a `kind: harness` station's child runs as (issue #181), from
+   * `worker.run_as`. Validated at load (a login name, harness only, an adapter
+   * with `canRunAs`). Absent: the adapter's engine default
+   * (`CONDUIT_HARNESS_USER`), else the kernel's own user.
+   */
+  run_as?: string;
+  /** Named run_as service from trusted adapter configuration. */
+  service?: string;
+  /**
+   * Issue #191: a `kind: deterministic` station that keeps CAP_SETUID and
+   * CAP_SETGID, from `worker.switch_caps: keep`. The kernel starts this
+   * station's command, and no other child, with both in its ambient set, so
+   * the command can switch users itself. Validated at load (only `keep`,
+   * deterministic and not rank, Linux). Absent: the station starts with
+   * neither, as every child does.
+   */
+  switch_caps?: 'keep';
   /** Path to the model station's prompt template, resolved relative to the flow.yaml dir. */
   prompt_file?: string;
   /**
@@ -273,6 +297,15 @@ export interface StationConfig {
    * promptTemplateVersion (computeAgentAwarePromptTemplateVersion).
    */
   agent?: string;
+  /**
+   * Keyed session for a `kind: harness` station on the `agent-sdk` adapter
+   * (issue #180), from `worker.session`. Each key part lists '$.'-rooted JSON
+   * path alternatives, read against the station's first declared input; the
+   * first that resolves to a non-empty scalar is the part's value, as for an
+   * ingress `run_key`. Absent when undeclared: every invocation is a fresh
+   * session.
+   */
+  session?: HarnessSessionConfig;
   /**
    * Absolute path to the child flow.yaml for a `kind: subflow` station
    * (the original multi-flow engine work, flow-as-station composition) — required for subflow stations,

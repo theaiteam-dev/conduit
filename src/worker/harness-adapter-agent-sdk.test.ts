@@ -1110,3 +1110,194 @@ describe('agent-sdk adapter: registration', () => {
     ).not.toThrow();
   });
 });
+
+it('classifies a project root stat failure before querying the SDK', async () => {
+  const { symlinkSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'sdk-root-'));
+  try {
+    const projectRoot = join(dir, 'loop');
+    symlinkSync(projectRoot, projectRoot);
+    const sdk = scripted(async function* () { yield RESULT_OK; });
+    await expect(makeAdapter(sdk.query, { projectRoot }).invoke(invocation())).rejects.toThrow('agent-sdk: project root');
+    expect(sdk.seen).toHaveLength(0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+describe('opt-in StructuredOutput', () => {
+  const fields = [{ name: 'answer', type: 'string', required: true }];
+  const answer = { answer: 'clean' };
+
+  it('uses the declared schema, gates the terminal tool, and writes the declared destination', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sdk-structured-'));
+    try {
+      const destination = { name: 'result.json', path: join(dir, 'nested/result.json') };
+      const other = { name: 'notes.txt', path: join(dir, 'notes.txt') };
+      writeFileSync(other.path, 'agent notes');
+      const { createHarnessToolGate } = await import('./harness-gate');
+      const gate = createHarnessToolGate({ projectRoot: dir, tools: ['Read', 'StructuredOutput'], structuredOutput: { fields, path: destination.path } });
+      const seenCalls: GateToolCall[] = [];
+      const sdk = scripted(async function* (ctx) {
+        expect(ctx.options.outputFormat).toEqual({ type: 'json_schema', schema: { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false } });
+        expect(ctx.options.tools).toEqual(['Read']);
+        expect(ctx.options.allowedTools).toEqual(['Read', 'StructuredOutput']);
+        expect(ctx.options.permissionMode).toBe('default');
+        expect(await ctx.hook({ tool_name: 'StructuredOutput', tool_input: answer })).toEqual({ continue: true });
+        yield { ...RESULT_OK, structured_output: answer };
+      });
+      const result = await makeAdapter(sdk.query, { projectRoot: dir }).invoke(invocation({ tools: ['Read', 'StructuredOutput'], outputFields: fields, declaredOutputs: [destination, other], gate: (call) => { seenCalls.push(call); return gate(call); } }));
+      expect(result.outputs).toEqual([destination]);
+      expect(await Bun.file(other.path).text()).toBe('agent notes');
+      expect(JSON.parse(await Bun.file(destination.path).text())).toEqual(answer);
+      expect(seenCalls.map((c) => c.toolName)).toEqual(['StructuredOutput', 'StructuredOutput', 'StructuredOutput', 'StructuredOutput']);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  for (const mode of ['missing', 'malformed', 'unapproved', 'subagent-only', 'missing-root', 'denied', 'mismatch', 'error'] as const) {
+    it(`rejects ${mode} terminal output without writing and preserves usage`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'sdk-structured-'));
+      try {
+        const destination = { name: 'result.json', path: join(dir, 'result.json') };
+        const sdk = scripted(async function* (ctx) {
+          if (mode === 'subagent-only') {
+            // The permissive gate isolates the adapter's main-thread approval check.
+            expect(await ctx.hook({ tool_name: 'StructuredOutput', tool_input: answer, agent_id: 'sub-7' })).toEqual({ continue: true });
+          } else if (mode !== 'unapproved') {
+            await ctx.hook({ tool_name: 'StructuredOutput', tool_input: answer });
+          }
+          if (mode === 'missing-root') rmSync(dir, { recursive: true });
+          yield { ...RESULT_OK, ...(mode === 'error' ? { subtype: 'error_during_execution', is_error: true } : {}), ...(mode === 'missing' ? {} : { structured_output: mode === 'malformed' ? { answer: 1 } : mode === 'mismatch' ? { answer: 'other' } : answer }) };
+        });
+        let caught: unknown;
+        try {
+          await makeAdapter(sdk.query, { projectRoot: dir }).invoke(invocation({ tools: ['StructuredOutput'], outputFields: fields, declaredOutputs: [destination], gate: mode === 'denied' ? () => ({ decision: 'deny', code: 'tool_not_allowed', reason: 'denied' }) : allowAll }));
+        } catch (error) { caught = error; }
+        expect(caught).toBeInstanceOf(Error);
+        // SDK execution errors keep the existing failure classification.
+        expect(caught).toMatchObject({ code: mode === 'error' ? 'harness-nonzero-exit' : 'harness-invalid-structured-output' });
+        const reason = {
+          missing: 'StructuredOutput must be an object',
+          malformed: 'StructuredOutput has invalid answer',
+          unapproved: 'not approved by the tool gate',
+          'subagent-only': 'not approved by the tool gate',
+          'missing-root': 'could not write StructuredOutput',
+          denied: 'not approved by the tool gate',
+          mismatch: 'not approved by the tool gate',
+          error: 'error_during_execution',
+        };
+        expect((caught as Error).message).toContain(reason[mode]);
+        const billed = usageFromThrow(caught);
+        expect(billed !== undefined && 'tokens' in billed ? billed.tokens : undefined).toBe(100);
+        expect(existsSync(destination.path)).toBe(false);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+  }
+
+  it('cleans up through the original directory if the parent changes at publication', async () => {
+    const { renameSync, symlinkSync } = await import('node:fs');
+    const dir = mkdtempSync(join(tmpdir(), 'sdk-structured-publish-'));
+    const parent = join(dir, 'nested');
+    const moved = join(dir, 'moved');
+    const replacement = join(dir, 'replacement');
+    const destination = { name: 'result.json', path: join(parent, 'result.json') };
+    try {
+      mkdirSync(replacement);
+      const sdk = scripted(async function* (ctx) {
+        await ctx.hook({ tool_name: 'StructuredOutput', tool_input: answer });
+        yield { ...RESULT_OK, structured_output: answer };
+      });
+      let swapped = false;
+      const gate: HarnessToolGate = () => {
+        if (!swapped && existsSync(parent) && readdirSync(parent).length) {
+          renameSync(parent, moved);
+          symlinkSync(replacement, parent);
+          swapped = true;
+        }
+        return { decision: 'allow' };
+      };
+      await expect(makeAdapter(sdk.query, { projectRoot: dir }).invoke(invocation({
+        tools: ['StructuredOutput'], outputFields: fields, declaredOutputs: [destination], gate,
+      }))).rejects.toThrow('could not write StructuredOutput');
+      expect(swapped).toBe(true);
+      expect(readdirSync(moved)).toEqual([]);
+      expect(readdirSync(replacement)).toEqual([]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('does not enable structured output by default', async () => {
+    const sdk = scripted(async function* (ctx) {
+      expect(ctx.options.outputFormat).toBeUndefined();
+      yield { ...RESULT_OK, structured_output: answer };
+    });
+    expect((await makeAdapter(sdk.query).invoke(invocation({ gate: allowAll }))).outputs).toEqual([]);
+  });
+
+  it('rejects incomplete opt-in before querying', async () => {
+    const sdk = scripted(async function* () { yield RESULT_OK; });
+    await expect(makeAdapter(sdk.query).invoke(invocation({ tools: ['StructuredOutput'], gate: allowAll }))).rejects.toThrow('output_schema.fields');
+    await expect(makeAdapter(sdk.query).invoke(invocation({ tools: ['StructuredOutput'], outputFields: fields, gate: allowAll }))).rejects.toThrow('declared output');
+    await expect(makeAdapter(sdk.query).invoke(invocation({
+      tools: ['StructuredOutput'], outputFields: fields, declaredOutputs: [{ name: 'result.json', path: 'result.json' }],
+    }))).rejects.toThrow('tool gate');
+    expect(sdk.seen).toHaveLength(0);
+  });
+});
+
+it('rechecks StructuredOutput destination after the SDK result and refuses a symlink escape', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sdk-structured-path-'));
+  const outside = mkdtempSync(join(tmpdir(), 'sdk-structured-outside-'));
+  const fields = [{ name: 'answer', type: 'string', required: true }];
+  const answer = { answer: 'clean' };
+  const destination = { name: 'result.json', path: join(dir, 'result.json') };
+  try {
+    const { symlinkSync } = await import('node:fs');
+    const { createHarnessToolGate } = await import('./harness-gate');
+    const gate = createHarnessToolGate({ projectRoot: dir, tools: ['StructuredOutput'], structuredOutput: { fields, path: destination.path } });
+    const sdk = scripted(async function* (ctx) {
+      expect(await ctx.hook({ tool_name: 'StructuredOutput', tool_input: answer })).toEqual({ continue: true });
+      symlinkSync(join(outside, 'result.json'), destination.path);
+      yield { ...RESULT_OK, structured_output: answer };
+    });
+    await expect(makeAdapter(sdk.query, { projectRoot: dir }).invoke(invocation({ tools: ['StructuredOutput'], outputFields: fields, declaredOutputs: [destination], gate }))).rejects.toThrow('destination denied');
+    expect(existsSync(join(outside, 'result.json'))).toBe(false);
+    expect(readdirSync(dir)).toEqual(['result.json']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+it('does not write a temporary result through a parent swapped after gate approval', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sdk-structured-race-'));
+  const outside = mkdtempSync(join(tmpdir(), 'sdk-structured-outside-'));
+  const fields = [{ name: 'answer', type: 'string', required: true }];
+  const answer = { answer: 'clean' };
+  const destination = { name: 'result.json', path: join(dir, 'nested/result.json') };
+  try {
+    const { symlinkSync } = await import('node:fs');
+    const { createHarnessToolGate } = await import('./harness-gate');
+    const gate = createHarnessToolGate({ projectRoot: dir, tools: ['StructuredOutput'], structuredOutput: { fields, path: destination.path } });
+    let calls = 0;
+    let outsideFilesAtRecheck: string[] = [];
+    const sdk = scripted(async function* (ctx) {
+      await ctx.hook({ tool_name: 'StructuredOutput', tool_input: answer });
+      yield { ...RESULT_OK, structured_output: answer };
+    });
+    let caught: unknown;
+    try {
+      await makeAdapter(sdk.query, { projectRoot: dir }).invoke(invocation({ tools: ['StructuredOutput'], outputFields: fields, declaredOutputs: [destination], gate: (call) => {
+        const decision = gate(call);
+        if (++calls === 2) symlinkSync(outside, join(dir, 'nested'));
+        if (calls > 2) outsideFilesAtRecheck = readdirSync(outside);
+        return decision;
+      } }));
+    } catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(Error);
+    expect(outsideFilesAtRecheck).toEqual([]);
+    expect(readdirSync(outside)).toEqual([]);
+    const usage = usageFromThrow(caught);
+    expect(usage !== undefined && 'tokens' in usage ? usage.tokens : undefined).toBe(100);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});

@@ -75,6 +75,7 @@ import { createRunScopedCodexHome, removeRunScopedCodexHome } from './codex-home
 import { createHarnessEventEmitter } from './harness-events';
 import { HARNESS_GATE_HOLD_CODE, callGateFailClosed, type GateDecision, type GateToolCall } from './harness-gate';
 import { buildHarnessChildEnv } from './harness-runner';
+import { applyRunAsEnv } from './run-as';
 import { isContainedIn, resolveOwnedPath } from './integrity';
 import { resolveContainment, type Containment } from './cgroup-containment';
 import { callTempDirEnv, createCallTempDir, removeCallTempDir, requireSpawnConfinement, type CallTempDir } from './landlock-confinement';
@@ -82,6 +83,8 @@ import { callTempDirEnv, createCallTempDir, removeCallTempDir, requireSpawnConfi
 export interface CodexAppServerHarnessAdapterConfig {
   /** Absolute project root: the app-server's cwd and the confinement root for commands. */
   projectRoot: string;
+  /** Engine-default run_as login (issue #181, CONDUIT_HARNESS_USER). A station's own run_as wins. */
+  runAs?: string;
   /** Env var names visible to the child (NFR-Security-2), sourced from engine config. */
   envAllowlist: string[];
   /** Codex binary. Defaults to `codex`, resolved on PATH. A path is used as given. */
@@ -528,6 +531,8 @@ export function createCodexAppServerHarnessAdapter(config: CodexAppServerHarness
     canRestrictTools: true,
     canGatePerCall: true,
     canConfineWrites: true,
+    canRunAs: true,
+    ...(config.runAs !== undefined ? { runAs: config.runAs } : {}),
     model: config.model,
 
     async probeBinary(): Promise<BinaryProbe> {
@@ -547,15 +552,17 @@ export function createCodexAppServerHarnessAdapter(config: CodexAppServerHarness
       const model = call.model ?? config.model;
 
       // Built before the dir exists: nothing between the dir's creation and the try below can throw.
-      const baseEnv = buildHarnessChildEnv(config.envAllowlist, sourceEnv);
+      // Issue #181: under run_as the server gets that user's HOME, and its dirs are created as them.
+      const runAs = call.runAs;
+      const baseEnv = applyRunAsEnv(buildHarnessChildEnv(config.envAllowlist, sourceEnv), runAs);
       // Throws before anything is spawned when the child could not authenticate.
-      const codexHome = createRunScopedCodexHome(sourceEnv, config.envAllowlist);
+      const codexHome = createRunScopedCodexHome(sourceEnv, config.envAllowlist, runAs);
       // Issue #122: a write-confined call gets a per-call temp dir that TMPDIR and the XDG cache and state
       // dirs point at. CODEX_HOME is already run-scoped on every call.
       const confined = call.confinement;
       let callTmp: CallTempDir | undefined;
       try {
-        if (confined !== undefined) callTmp = createCallTempDir();
+        if (confined !== undefined) callTmp = createCallTempDir(runAs);
       } catch (err) {
         removeRunScopedCodexHome(codexHome);
         throw err;
@@ -1012,6 +1019,7 @@ export function createCodexAppServerHarnessAdapter(config: CodexAppServerHarness
               env,
               // Throws before anything is spawned if the confinement cannot be built: never run unconfined.
               ...(confined !== undefined ? { confinement: requireSpawnConfinement(confined, callTmp, [codexHome]) } : {}),
+              ...(runAs !== undefined ? { runAs } : {}),
             },
             handlers,
           );

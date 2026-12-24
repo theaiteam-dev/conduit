@@ -55,8 +55,10 @@ import {
   resolveWriteConfinement,
   type WriteConfinement,
 } from '../worker/landlock-confinement';
+import { resolveContainment } from '../worker/cgroup-containment';
+import { checkKeepSwitchCapabilities, prepareRunAsCall, readRunAsOutput, RUN_AS_FAILED_CODE, SWITCH_CAPS_KEEP, type RunAsSpec } from '../worker/run-as';
 import { attemptClaim, beginWork, renewLease, reconcile } from '../dispatch/claim';
-import { checkCommandAllowed, runDeterministic, deterministicCardEnv } from '../worker/deterministic';
+import { checkCommandAllowed, runDeterministic, deterministicCardEnv, type DeterministicResult } from '../worker/deterministic';
 import { runTransformStation, coerciveParse, computeFindingsHash } from '../worker/transform';
 import type {
   HarnessRegistry, MountedInput, HarnessResult, KnownUsage, UsageBreakdown, RateLimitSnapshot,
@@ -70,6 +72,7 @@ import { loadImageInput, hashImageInputs, assertImagePayloadWithinLimits } from 
 import type { ImageInput } from '../worker/image-input';
 import { renderPrompt } from '../flow/render';
 import { resolveInputPath, SEED_INPUT } from '../flow/resolve-input';
+import { prepareHarnessSession, type PreparedHarnessSession } from './harness-session';
 import {
   cardScopedArtifactNames,
   describeOutputDestinations,
@@ -96,7 +99,7 @@ import {
   reconcileOnResume,
 } from '../checkpoint/checkpoint';
 import type { FlowGraph } from '../checkpoint/checkpoint';
-import { checkIntegrity } from '../worker/integrity';
+import { checkIntegrity, isContainedIn } from '../worker/integrity';
 import type { IntegrityResult } from '../worker/integrity';
 import { checkConsumptionAndon, checkLiveness, planDrain, type ConsumptionAndon } from '../control/watchdog';
 import { TRANSFORM_ADAPTER_NAME } from '../worker/adapter-cache-weights';
@@ -1293,7 +1296,10 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         !stationConfig.effectful &&
         stationConfig.gateCheck === undefined &&
         stationConfig.deliver === undefined &&
-        flow.defaults?.enforceOwnedPaths !== true;
+        flow.defaults?.enforceOwnedPaths !== true &&
+        // Issue #191: a pool worker starts without the switch capabilities and
+        // could not pass them on; a station that keeps them runs in-process.
+        stationConfig.switch_caps === undefined;
 
       if ((concurrency > 1 || poolMode) && spawn !== undefined && poolEligible) {
         // ── Pool path (plain pure deterministic stations, spawn+onMessage wired) ─
@@ -2571,6 +2577,38 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
     return false;
   }
 
+  // Issue #191: a station that keeps the switch capabilities needs a kernel
+  // that holds them. Checked before anything else, the outbox intent included,
+  // and a failure holds the card without spending an attempt: retrying cannot
+  // fix a deployment. The raise at the spawn can still fail; runStationCommand
+  // below holds on that too.
+  const keepSwitchCaps = stationConfig.switch_caps === SWITCH_CAPS_KEEP;
+  const switchCapsHold = (reason: string): string =>
+    `deterministic station '${stationId}' keeps the switch capabilities (worker.switch_caps: keep), and ${reason}`;
+  if (keepSwitchCaps) {
+    const ready = checkKeepSwitchCapabilities();
+    if (!ready.ok) {
+      escalateToHold(stateDb, db, cardId, stationId, card, switchCapsHold(ready.reason), err, runId);
+      return false;
+    }
+  }
+  const runStationCommand = async (): Promise<DeterministicResult | { held: string }> => {
+    try {
+      return await runDeterministic(
+        { command: stationConfig.command!, args: stationConfig.args ?? [] },
+        {
+          allowlist: commandAllowlist, cwd: projectRoot, timeoutMs, env: deterministicCardEnv(card.rework_count ?? 0, card.attempt ?? 0),
+          ...(keepSwitchCaps ? { keepSwitchCaps: true } : {}),
+        },
+      );
+    } catch (runErr) {
+      if (keepSwitchCaps && (runErr as { code?: string }).code === RUN_AS_FAILED_CODE) {
+        return { held: switchCapsHold((runErr as Error).message.replace(/^switch_caps: /, '')) };
+      }
+      throw runErr;
+    }
+  };
+
   // MARK_DONE integrity baseline (SPEC §5/§6): snapshot the project tree BEFORE
   // the command runs so we can later verify its writes stayed within the card's
   // owned_paths. Only taken when the flow opts in AND the card declares
@@ -2635,10 +2673,13 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
       intent: { kind: 'deterministic', station: stationId, command: stationConfig.command, args: stationConfig.args ?? [] },
     });
 
-    const result = await runDeterministic(
-      { command: stationConfig.command!, args: stationConfig.args ?? [] },
-      { allowlist: commandAllowlist, cwd: projectRoot, timeoutMs, env: deterministicCardEnv(card.rework_count ?? 0, card.attempt ?? 0) },
-    );
+    const result = await runStationCommand();
+    if ('held' in result) {
+      // Nothing was spawned: the intent written above never fired.
+      discardIntent(stateDb, idempotencyKey);
+      escalateToHold(stateDb, db, cardId, stationId, card, result.held, err, runId);
+      return false;
+    }
 
     if (result.ok) {
       // Side effect landed — commit the intent, then advance via the FSM.
@@ -2695,10 +2736,11 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
   }
 
   // ── Pure (effectful=false) deterministic station — original behaviour ──────
-  const result = await runDeterministic(
-    { command: stationConfig.command!, args: stationConfig.args ?? [] },
-    { allowlist: commandAllowlist, cwd: projectRoot, timeoutMs, env: deterministicCardEnv(card.rework_count ?? 0, card.attempt ?? 0) },
-  );
+  const result = await runStationCommand();
+  if ('held' in result) {
+    escalateToHold(stateDb, db, cardId, stationId, card, result.held, err, runId);
+    return false;
+  }
 
   if (result.ok) {
     // the deterministic-output work fix 1 — persist stdout to the single declared output when the
@@ -4050,6 +4092,8 @@ interface HarnessArgs {
   overlap?: HarnessOverlapMember;
   /** See ExecuteStationArgs.overlapFallback. */
   overlapFallback?: string;
+  /** Run by executeHarnessStation on every exit from the body, after it returns or throws. */
+  exitHooks?: Array<() => void>;
 }
 
 /**
@@ -4094,9 +4138,12 @@ async function executeHarnessStation(args: HarnessArgs): Promise<boolean> {
   // attribution for siblings. The normal close points inside the body stay in
   // place (close is idempotent, the first end wins) so the window ends before
   // `intersecting()` is computed.
+  // Issue #180: a keyed station's session lease is released here, on every exit.
+  const exitHooks: Array<() => void> = [];
   try {
-    return await executeHarnessStationBody(args);
+    return await executeHarnessStationBody({ ...args, exitHooks });
   } finally {
+    for (const hook of exitHooks) hook();
     if (args.overlap !== undefined) args.overlap.windows.closeOpenFor(args.cardId);
   }
 }
@@ -4106,7 +4153,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     db, stateDb, runId, stationConfig, stationId, cardId, trackingAdapter, happyPathNext, terminalLanes,
     maxExecutionAttempts, projectRoot, flow, currentNow, now, runStartedAt, wallClockSeconds, maxTokens,
     getTokensSpent, onAndonTrip, harnessRegistry, foldHarnessUsage, stampHarnessActivity, sleep, err,
-    overlap, overlapFallback,
+    overlap, overlapFallback, exitHooks,
   } = args;
 
   const card = db.getCard(runId, cardId);
@@ -4379,6 +4426,15 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       declaredOutputs = resolveDeclaredOutputs(stationConfig, projectRoot, card.owned_paths, {
         requireWithinProjectRoot: true,
       });
+      // A structured result replaces a directory entry by rename. Check the entry
+      // itself before any mutation, even when normal tool write checks are off.
+      // Following an existing leaf symlink here would authorize the wrong path.
+      if (stationConfig.tools?.includes('StructuredOutput')) {
+        const output = declaredOutputs[0];
+        if (!output || !card.owned_paths?.some((path) => isContainedIn(resolve(output.path), resolve(projectRoot, path)))) {
+          throw new Error('StructuredOutput requires a first output inside the card’s owned paths');
+        }
+      }
     } catch (resolveErr) {
       if (pendingIntentKey !== null) {
         discardIntent(stateDb, pendingIntentKey);
@@ -4398,6 +4454,41 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       prompt += describeOutputDestinations(declaredOutputs);
     }
 
+    // Issue #181: run the child as another user. The station's run_as wins over
+    // the adapter's engine default, as for the model. Absent both, nothing below
+    // runs and the call is made exactly as before. Every check (the login, the
+    // switch capabilities, the cgroup kill, outputs inside the owned paths) and
+    // the grant of the owned paths to that user's group happen here, before
+    // the first attempt, and a failure holds the card: retrying cannot fix a
+    // deployment.
+    const effectiveRunAs = stationConfig.run_as ?? harnessAdapter.runAs;
+    let runAs: RunAsSpec | undefined;
+    const runAsOwnedPaths = (card.owned_paths ?? []).map((path) => resolve(projectRoot, path));
+    if (effectiveRunAs !== undefined) {
+      const prepared =
+        harnessAdapter.canRunAs !== true
+          ? { ok: false as const, reason: `adapter '${harnessAdapter.name}' cannot run its child as another user` }
+          : prepareRunAsCall({
+              name: effectiveRunAs,
+              projectRoot,
+              ownedPaths: runAsOwnedPaths,
+              declaredOutputs: declaredOutputs.map((output) => output.path),
+              containment: await resolveContainment(),
+            });
+      if (!prepared.ok) {
+        if (pendingIntentKey !== null) {
+          discardIntent(stateDb, pendingIntentKey);
+        }
+        escalateToHold(
+          stateDb, db, cardId, stationId, card,
+          `harness station '${stationId}' cannot run its child as '${effectiveRunAs}': ${prepared.reason}`,
+          err, runId, true,
+        );
+        return false;
+      }
+      runAs = prepared.spec;
+    }
+
     const timeoutMs =
       stationConfig.timeout_seconds !== undefined
         ? stationConfig.timeout_seconds * 1000
@@ -4407,6 +4498,33 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     // declared, strictly less than timeout_seconds.
     const idleTimeoutMs =
       stationConfig.idle_timeout_seconds !== undefined ? stationConfig.idle_timeout_seconds * 1000 : undefined;
+
+    // ── Issue #180: a keyed station continues the session stored for its key ──
+    // The key is read and its lease taken before anything is invoked. A key
+    // that cannot be read, a store that cannot be made, or a key another
+    // process keeps holding holds the card: it never runs in a session it
+    // was not given, nor alongside another invocation of the same key.
+    let keyedSession: PreparedHarnessSession | undefined;
+    if (stationConfig.session !== undefined) {
+      const prepared = await prepareHarnessSession({
+        db, stateDb, flow, stationId, stationConfig, projectRoot, ownedPaths: card.owned_paths, timeoutMs, sleep,
+        // Issue #182: under run_as the key's files live in a directory that login owns.
+        ...(runAs !== undefined ? { runAs } : {}),
+      });
+      if (!prepared.ok) {
+        if (pendingIntentKey !== null) {
+          discardIntent(stateDb, pendingIntentKey);
+        }
+        escalateToHold(
+          stateDb, db, cardId, stationId, card,
+          `harness station '${stationId}' could not take its session: ${prepared.reason}`,
+          err, runId, true,
+        );
+        return false;
+      }
+      keyedSession = prepared.session;
+      exitHooks?.push(prepared.session.release);
+    }
 
     // ── WI-566: bounded retry loop, mirroring transform.ts runTransformStation
     // (`while callsMade < maxExecutionAttempts`). Every distinct failure class
@@ -4424,6 +4542,9 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     // Date.now(), the same clock that times the call (invokeStartedAt), so
     // tool-call durations keep millisecond precision.
     const harnessEventSink = createHarnessEventJournalSink(db, { runId, cardId, station: stationId });
+    // Project-scoped output files may survive a failed attempt. Check their contents
+    // against every binding from this dispatch, even if a later retry succeeds.
+    const serviceGuards: Array<(value: unknown) => boolean> = [];
 
     while (callsMade < maxExecutionAttempts) {
       // WI-567: attemptIndex is the PRE-increment call count (mirrors
@@ -4510,6 +4631,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           prompt,
           inputs: mountedInputs,
           declaredOutputs: declaredOutputs.map((o) => ({ name: o.name, path: o.path })),
+          outputFields: stationConfig.output_schema?.fields,
           tools: stationConfig.tools ?? [],
           timeoutMs,
           model: effectiveModel,
@@ -4517,6 +4639,13 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           onEvent,
           ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
           ...(effectiveAgent !== undefined ? { agent: effectiveAgent } : {}),
+          // Issue #180: read per invoke, so a retry resumes what the previous attempt stored.
+          ...(keyedSession !== undefined ? { session: keyedSession.binding() } : {}),
+          ...(runAs !== undefined ? { runAs } : {}),
+          ...(stationConfig.service !== undefined ? {
+            service: stationConfig.service,
+            onServiceGuard: contains => { serviceGuards.push(contains); },
+          } : {}),
           // Issue #122, ADR-0013: an overlapped call runs write-confined to the
           // card's owned paths (plus the adapter's temp and config dirs).
           ...(overlap !== undefined
@@ -4532,6 +4661,9 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
                 gate: createHarnessToolGate({
                   projectRoot,
                   tools: stationConfig.tools ?? [],
+                  structuredOutput: stationConfig.tools?.includes('StructuredOutput')
+                    ? { fields: stationConfig.output_schema?.fields ?? [], path: declaredOutputs[0]?.path ?? '' }
+                    : undefined,
                   ...(flow.defaults?.enforceOwnedPaths === true && (card.owned_paths ?? []).length > 0
                     ? { ownedPaths: card.owned_paths }
                     : {}),
@@ -4816,14 +4948,76 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // "validated present" == the declared output file exists on disk at its
       // resolved path — the harness wrote it itself during invoke. A directory
       // at the path is not an output: it could not be hashed below.
+      // Under run_as the child can leave a symlink where an output belongs (it can
+      // write the owned path), so the output is read without following links
+      // (readRunAsOutput) and a link is as good as missing.
+      // Read once per attempt: the presence check, the parse and the hash share the buffer.
+      const runAsOutputs = new Map<string, Buffer>();
+      const readOutput = (p: string): Buffer => {
+        if (runAs === undefined) return readFileSync(p);
+        let buffer = runAsOutputs.get(p);
+        if (buffer === undefined) {
+          buffer = readRunAsOutput(runAsOwnedPaths, p);
+          runAsOutputs.set(p, buffer);
+        }
+        return buffer;
+      };
       const isFile = (p: string): boolean => {
         try {
+          if (runAs !== undefined) {
+            readOutput(p);
+            return true;
+          }
           return statSync(p).isFile();
         } catch {
           return false;
         }
       };
       const missingOutputs = declaredOutputs.filter((o) => !isFile(o.path)).map((o) => o.name);
+      // ── Coercive-parse + schema-validate ────────────────────────────────────
+      // Reuses the exact transform recovery logic (coerciveParse) and the same
+      // buildOutputSchema validator a transform station validates against.
+      let payload: unknown = null;
+      let bindingFailure: 'service-binding-leaked' | 'service-binding-scan-failed' | undefined;
+      if (serviceGuards.length) {
+        // Every service uses run_as. Scan every buffer we collected, even if a
+        // sibling was missing. Only the primary output feeds schema validation.
+        try {
+          for (const [path, buffer] of runAsOutputs) {
+            const text = buffer.toString('utf8');
+            const primary = path === outputFile?.path;
+            // JSON escapes can hide a binding from a raw scan. Secondary files
+            // without escapes need no parsing (and may be arbitrary binary data).
+            const decoded = primary || text.includes('\\') ? coerciveParse(text) : null;
+            if (serviceGuards.some(contains => contains(text) || contains(decoded))) {
+              bindingFailure = 'service-binding-leaked';
+              break;
+            }
+            if (primary) payload = decoded;
+          }
+        } catch {
+          // A scanner failure must not permit unchecked output to advance.
+          bindingFailure = 'service-binding-scan-failed';
+        }
+      } else if (missingOutputs.length === 0 && outputFile !== undefined) {
+        try {
+          payload = coerciveParse(readOutput(outputFile.path).toString('utf-8'));
+        } catch {
+          payload = null;
+        }
+      }
+      // A leaked binding takes precedence over absent or invalid output. Keep
+      // the billed span and hold for inspection without copying any file data.
+      if (bindingFailure) {
+        const outcome = bindingFailure;
+        db.appendJournalSpan({
+          runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.harness`, ...provenance, invocationId,
+          adapter: harnessAdapter.name, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
+          attributes: { outcome, ready_waiting: readyWaiting, ...overlapAttrs },
+        });
+        escalateToHold(stateDb, db, cardId, stationId, card, outcome, err, runId, true);
+        return false;
+      }
       if (missingOutputs.length > 0) {
         callsMade++;
         scrapReason = `harness-output-missing: ${missingOutputs.join(', ')}`;
@@ -4835,17 +5029,6 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
         continue;
       }
 
-      // ── Coercive-parse + schema-validate ────────────────────────────────────
-      // Reuses the exact transform recovery logic (coerciveParse) and the same
-      // buildOutputSchema validator a transform station validates against.
-      let payload: unknown = null;
-      if (outputFile !== undefined) {
-        try {
-          payload = coerciveParse(readFileSync(outputFile.path, 'utf-8'));
-        } catch {
-          payload = null;
-        }
-      }
       if (payload === null) {
         callsMade++;
         scrapReason = `harness-output-unparseable: station '${stationId}' output '${outputFile?.name ?? '(none declared)'}' is not valid JSON`;
@@ -4892,7 +5075,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       const artifactHashes: Record<string, string> = {};
       for (const { name, path } of declaredOutputs) {
         try {
-          artifactHashes[name] = createHash('sha256').update(readFileSync(path)).digest('hex');
+          artifactHashes[name] = createHash('sha256').update(readOutput(path)).digest('hex');
         } catch {
           /* best-effort — presence of this exact file was already confirmed above */
         }

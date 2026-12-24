@@ -13,9 +13,65 @@ historical context, not public releases or public repository history.
 
 ### Added
 
+- Harness stations can run their child as a second login, set per station
+  with `worker.run_as` or for every station with `CONDUIT_HARNESS_USER`
+  ([#181](https://github.com/theaiteam-dev/conduit/issues/181)). The child
+  then cannot read the kernel's environment or its private files, cannot
+  write in the project root outside the owned paths granted to that login
+  (grants are not revoked), and cannot leave its cgroup. Under run_as,
+  authenticate with an allowlisted token or key: a refresh made from the
+  copied credentials file is lost. Linux only; the kernel needs `CAP_SETUID` and `CAP_SETGID`, and
+  `conduit doctor` names any missing prerequisite. Without either setting,
+  nothing changes. See docs/harness-containment.md.
+
 - `conduit watch [--run <id>]` opens a read-only terminal view of a run's
   cards, stations, and status. It follows the newest run by default and
   requires a terminal at least 160 columns wide and 20 rows tall.
+- An `agent-sdk` harness station can continue one Claude Code session per key
+  across invocations with `worker.session.key`, a list of JSON paths into the
+  station's first input. The kernel stores the session id in the state DB and the
+  session files next to it, runs one invocation per key at a time, and starts a
+  fresh session with a `session-lost` journal event when the stored one is gone.
+  A session it could not store is journaled as `session-not-kept`. A re-invoked
+  call (after a rate-limit park or a failed attempt) sends its prompt again into
+  the resumed session. A resumed call is billed only what it added, not the
+  session totals the CLI reports on resume.
+  `conduit session drop <flow> <station> <key part>...` forgets a key's session.
+  A keyed station may also run its child as another user (`worker.run_as` or
+  `CONDUIT_HARNESS_USER`): the session's files are then kept in a directory that
+  login owns and copied in and out as the login, and `conduit session drop`
+  removes them as the login
+  ([#182](https://github.com/theaiteam-dev/conduit/issues/182)). `conduit
+  doctor`'s run-as check also checks that a session can be kept for the login.
+  A resumed call whose reported session totals are below what was already
+  billed (the CLI restores them from the transcript, which the child can
+  rewrite) is billed its own requests and journals `session-totals-backwards`.
+  See `docs/harness-containment.md`.
+- The harness `usage` event carries `contextTokens`, the last request's context
+  size, on the `agent-sdk` adapter, and `journal inspect` prints it.
+- A deterministic station can keep `CAP_SETUID` and `CAP_SETGID` with
+  `worker.switch_caps: keep`
+  ([#191](https://github.com/theaiteam-dev/conduit/issues/191)), so its own
+  command can switch users (`setpriv --reuid=<login> ...`). The kernel starts
+  that station's process, and no other child, with both in its ambient set.
+  Rejected at load on any other kind of station and off Linux. A kernel that
+  does not hold them holds the station's card with a sentence, and
+  `conduit doctor <flow>` reports it. `conduit explain` shows the key. The
+  station can become any user and must drop both before it starts anything
+  untrusted. See docs/harness-containment.md.
+
+### Changed
+
+- **Behaviour change for deployments that grant the kernel `CAP_SETUID` and
+  `CAP_SETGID`.** Since #184 (`run_as`, issue #181) the kernel takes both out
+  of its ambient set at start, so no child inherits them. A deterministic
+  station that switched users itself with the inherited capabilities (for
+  example `setpriv --reuid=<login> ...`) now fails with `setresuid failed:
+  Operation not permitted`. Declare `worker.switch_caps: keep` on that station
+  ([#191](https://github.com/theaiteam-dev/conduit/issues/191)). Deployments
+  that do not grant the capabilities are not affected.
+- The state DB schema is version 13 (adds `harness_sessions`). An older DB is
+  migrated on open; a binary older than this one refuses a version 13 DB.
 
 ## [2.1.0] - 2026-11-10
 

@@ -25,10 +25,14 @@ import type { WorkerMessage } from '../worker/ipc-protocol';
 import { parseWorkerMessage, serializeWorkerMessage } from '../worker/ipc-protocol';
 import { startWorkerMain } from '../worker/worker-entry';
 import { protectProcessEnvironment } from './non-dumpable';
+import { HARNESS_USER_ENV, lowerSwitchCapabilities, passSwitchCapabilities } from '../worker/run-as';
+import { checkRunAs, checkSwitchCaps, credentialCopyNotice } from '../worker/run-as-probe';
 import { openConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
 import { validateRunId } from '../run/run-id';
 import { registerRun, computeFingerprint } from '../run/run-registry';
 import { acquireRunLease, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive, leaseClaimFor } from '../run/run-lock';
+import { dropHarnessSession, harnessSessionKeyJson } from '../run/harness-sessions';
+import { harnessSessionDir, harnessSessionsRoot, removeHarnessSessionDir } from '../worker/harness-session-store';
 import {
   getRunState,
   getRunParkedRelease,
@@ -502,6 +506,84 @@ export function buildWriteConfinementProbe(
       const confinement = await resolveConfinement();
       const detail = describeWriteConfinement(confinement);
       return { ok: true, detail: confinement.available ? detail : `warning: ${detail}` };
+    },
+  };
+}
+
+/**
+ * run_as probe (issue #181): for each login a harness child is configured to
+ * run as (the engine default `CONDUIT_HARNESS_USER`, and with a flow argument
+ * each station's `worker.run_as`), whether the login exists, the kernel holds
+ * the capabilities to switch to it, the kernel's user is in its group, and a
+ * process started as it can be ended (./run-as-probe.ts). FAILs with a
+ * sentence naming what is missing: a station configured this way would hold.
+ * Added to doctor's list only when a login is configured.
+ */
+export function buildRunAsProbe(
+  names: readonly string[],
+  check: (name: string) => Promise<{ ok: true; detail: string } | { ok: false; reason: string }> = (name) => checkRunAs(name),
+  notice: () => string | undefined = () => undefined,
+): PrereqProbe {
+  return {
+    name: 'run-as',
+    async check() {
+      const details: string[] = [];
+      for (const name of [...new Set(names)]) {
+        const result = await check(name);
+        if (!result.ok) return { ok: false, detail: `run_as '${name}': ${result.reason}` };
+        details.push(result.detail);
+      }
+      // Issue #181: a notice, not a failure, when a child would authenticate from a copied credentials file.
+      const extra = notice();
+      return { ok: true, detail: [...details, ...(extra !== undefined ? [extra] : [])].join('; ') };
+    },
+  };
+}
+
+/** The credentials-copy notice for the configured adapters (issue #181), limited to `adapters` when given. */
+function runAsCredentialNotice(adapters?: readonly string[]): string | undefined {
+  const parsed = parseHarnessConfig(process.env);
+  return parsed.ok ? credentialCopyNotice(parsed.defs, process.env, adapters) : undefined;
+}
+
+/** The run_as logins a flow's harness stations name (issue #181). */
+export function flowRunAsUsers(flow: FlowConfig): string[] {
+  return Object.values(flow.stations).flatMap((station) => (station.run_as !== undefined ? [station.run_as] : []));
+}
+
+/** The deterministic stations of a flow that keep the switch capabilities (issue #191). */
+export function flowSwitchCapsStations(flow: FlowConfig): string[] {
+  return Object.entries(flow.stations).flatMap(([id, station]) => (station.switch_caps !== undefined ? [id] : []));
+}
+
+export const SWITCH_CAPS_NO_CGROUP_NOTICE =
+  'no cgroup containment is available here, so at a timeout the kernel can end only processes of its own user: ' +
+  'a descendant the station started as another user outlives the station unless the station ends it';
+
+/**
+ * switch_caps probe (issue #191): for a flow whose deterministic stations
+ * declare `worker.switch_caps: keep`, whether the kernel can start them with
+ * CAP_SETUID and CAP_SETGID (./run-as-probe.ts `checkSwitchCaps`). FAILs with a
+ * sentence naming the stations and what is missing: those stations would hold.
+ * Added to doctor's list only when a station declares the key. Stays ok without cgroup containment, with a
+ * notice that a descendant started as another user outlives the station's timeout.
+ */
+export function buildSwitchCapsProbe(
+  stations: readonly string[],
+  check: () => { ok: true; detail: string } | { ok: false; reason: string } = () => checkSwitchCaps(),
+  resolveMechanism: () => Promise<Containment> = resolveContainment,
+): PrereqProbe {
+  const named = `${stations.length === 1 ? 'station' : 'stations'} ${stations.map((id) => `'${id}'`).join(', ')} ${stations.length === 1 ? 'keeps' : 'keep'}`;
+  return {
+    name: 'switch-caps',
+    async check() {
+      const result = check();
+      if (result.ok) {
+        const mechanism = await resolveMechanism();
+        const notice = mechanism.mechanism === 'cgroup' ? '' : `. Notice: ${SWITCH_CAPS_NO_CGROUP_NOTICE} (${mechanism.reason})`;
+        return { ok: true, detail: `${named} the switch capabilities: ${result.detail}${notice}` };
+      }
+      return { ok: false, detail: `${named} the switch capabilities (worker.switch_caps: keep), and ${result.reason}` };
     },
   };
 }
@@ -2918,6 +3000,71 @@ async function cmdRunManage(argv: string[], deps: CliDeps): Promise<number> {
 }
 
 // ---------------------------------------------------------------------------
+// session drop (issue #180)
+// ---------------------------------------------------------------------------
+
+const SESSION_USAGE = 'usage: conduit session drop <flow> <station> <key part>...';
+
+/**
+ * `conduit session drop <flow> <station> <key part>...`: forget the session a
+ * keyed harness station keeps for one key, so the key's next invocation starts
+ * fresh. `<flow>` is the flow's `flow:` name and the key parts are the values
+ * the station's `session.key` paths resolved to, in order. The stored id and
+ * the key's session files are both removed; files a run_as login owns are
+ * removed as that login (issue #182). Refused while an invocation holds the
+ * key.
+ */
+async function cmdSession(argv: string[], deps: CliDeps): Promise<number> {
+  if (argv[1] !== 'drop') {
+    deps.io.err(`unknown session subcommand: ${argv[1] ?? '(none)'}. ${SESSION_USAGE}`);
+    return 1;
+  }
+  const [flowName, station, ...parts] = argv.slice(2);
+  if (flowName === undefined || station === undefined || parts.length === 0) {
+    deps.io.err(SESSION_USAGE);
+    return 1;
+  }
+  const ref = { flow: flowName, station, key: harnessSessionKeyJson(parts) };
+  // Files are removed inside the drop's write transaction, also when the DB has no row, so a store left by a
+  // lost write does not outlive the drop and no invocation can take the key between the check and the removal.
+  const root = harnessSessionsRoot(deps.db.getStateDb().filename);
+  let result: ReturnType<typeof dropHarnessSession>;
+  try {
+    result = dropHarnessSession(
+      deps.db,
+      ref,
+      {},
+      root === undefined ? undefined : () => removeHarnessSessionDir(harnessSessionDir(root, ref.flow, ref.station, ref.key)),
+    );
+  } catch (err) {
+    // Issue #182: a run_as login's files are removed as that login, which needs the switch capabilities. The
+    // stored id is kept when a removal fails, but a key with more than one login's directory may have lost
+    // some of its files before the failure, so the message does not say the files are intact.
+    deps.io.err(
+      `error: could not remove all the session files of ${flowName}/${station} ${ref.key}, so its stored id was ` +
+        `kept and some files may already be gone; run the drop again once this is fixed: ` +
+        `${(err as Error).message.replace(/^run_as: /, '')}`,
+    );
+    return 1;
+  }
+  if (!result.dropped && result.reason === 'in_use') {
+    deps.io.err(
+      `error: session ${flowName}/${station} ${ref.key} is in use by process ${result.holderPid}; ` +
+        `drop it after that invocation ends`,
+    );
+    return 1;
+  }
+  if (!result.dropped) {
+    deps.io.err(`error: no stored session for ${flowName}/${station} ${ref.key}`);
+    return 1;
+  }
+  deps.io.out(
+    `session ${flowName}/${station} ${ref.key}: dropped${result.sessionId !== null ? ` (was ${result.sessionId})` : ''}`,
+  );
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -2965,10 +3112,13 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     case 'watch':
       return cmdWatch(argv, deps);
 
+    case 'session':
+      return cmdSession(argv, deps);
+
     default:
       deps.io.err(
         `unknown command: ${cmd ?? '(none)'}. Available: run, run delete, run status, ` +
-          `resume, doctor, journal, reply, listen, build, explain, watch`,
+          `resume, doctor, journal, reply, listen, build, explain, watch, session drop`,
       );
       return 1;
   }
@@ -3049,6 +3199,10 @@ export function buildProductionDeps(): CliDeps {
     err: (line: string) => process.stderr.write(line + '\n'),
   };
 
+  // Issue #182: the run_as check also makes sure a keyed session can be kept for the login, next to the state DB.
+  const sessionsRoot = harnessSessionsRoot(stateDbPath);
+  const checkRunAsWithSessions = (name: string) => checkRunAs(name, sessionsRoot !== undefined ? { sessionsRoot } : {});
+
   // buildStateDirProbe replaces the legacy SELECT-1 read check with a real write
   // test so a read-only bind mount (FR-7 footgun) is detected at doctor time.
   const prereqs: PrereqProbe[] = [
@@ -3056,6 +3210,10 @@ export function buildProductionDeps(): CliDeps {
     buildProjectRootProbe(process.env.CONDUIT_PROJECT_ROOT),
     buildProcessContainmentProbe(),
     buildWriteConfinementProbe(),
+    // Issue #181: only when an engine default is configured, so doctor's output is otherwise unchanged.
+    ...(process.env[HARNESS_USER_ENV]?.trim()
+      ? [buildRunAsProbe([process.env[HARNESS_USER_ENV]!.trim()], checkRunAsWithSessions, () => runAsCredentialNotice())]
+      : []),
     {
       name: 'model_api_key',
       check: () => {
@@ -3104,10 +3262,14 @@ export function buildProductionDeps(): CliDeps {
   // cannot be exec'd — inside the async seams that surfaces as a rejected
   // promise, which runSpawnPath already treats as a spawn failure.
   const launchConduitRun = (args: string[]): { exited: Promise<{ code: number }> } => {
-    const proc = Bun.spawn([process.execPath, import.meta.path, 'run', ...args], {
-      stdout: null,
-      stderr: null,
-    });
+    // Issue #181: a child kernel gets this kernel's switch capabilities, when it holds them, so its
+    // run_as stations can switch too. It lowers them from its ambient set at start.
+    const proc = passSwitchCapabilities(() =>
+      Bun.spawn([process.execPath, import.meta.path, 'run', ...args], {
+        stdout: null,
+        stderr: null,
+      }),
+    );
     return { exited: proc.exited.then((code) => ({ code })) };
   };
 
@@ -3121,9 +3283,11 @@ export function buildProductionDeps(): CliDeps {
   // discipline as spawnConduitRun, `resume` subcommand. The run's recorded
   // project root re-anchors automatically (WI-593), so no --project-root here.
   const spawnConduitResume = async (req: { flowPath: string; runId: string }): Promise<{ ok: boolean; error?: string }> => {
-    const proc = Bun.spawn(
-      [process.execPath, import.meta.path, 'resume', req.flowPath, '--run', req.runId],
-      { stdout: null, stderr: null },
+    const proc = passSwitchCapabilities(() =>
+      Bun.spawn(
+        [process.execPath, import.meta.path, 'resume', req.flowPath, '--run', req.runId],
+        { stdout: null, stderr: null },
+      ),
     );
     const exitCode = await proc.exited;
     return exitCode === 0
@@ -3170,6 +3334,18 @@ export function buildProductionDeps(): CliDeps {
     flowProbes: (flow: FlowConfig): PrereqProbe[] => [
       buildFlowPrereqsProbe(flow.prerequisites ?? []),
       buildModelEndpointProbe(process.env.CONDUIT_BASE_URL),
+      // Issue #181: the logins this flow's stations name, when any do.
+      ...(flowRunAsUsers(flow).length > 0
+        ? [
+            buildRunAsProbe(flowRunAsUsers(flow), checkRunAsWithSessions, () =>
+              runAsCredentialNotice(
+                Object.values(flow.stations).flatMap((s) => (s.run_as !== undefined && s.harness !== undefined ? [s.harness] : [])),
+              ),
+            ),
+          ]
+        : []),
+      // Issue #191: only when a station keeps the switch capabilities.
+      ...(flowSwitchCapsStations(flow).length > 0 ? [buildSwitchCapsProbe(flowSwitchCapsStations(flow))] : []),
     ],
     // Real worker pool: one Bun subprocess per dispatched card (see buildWorkerPool).
     makeWorkerPool: (args) => buildWorkerPool(args, io),
@@ -3783,6 +3959,9 @@ if (import.meta.main) {
   // Before anything else, in the kernel and in every worker: harness children run as the same
   // user, so this process's /proc/<pid>/environ must not be readable to them (non-dumpable.ts).
   protectProcessEnvironment();
+  // Issue #181: a kernel granted CAP_SETUID and CAP_SETGID for run_as holds them in its ambient set,
+  // which every child would inherit. Take them out now; run_as raises them around its own spawns only.
+  lowerSwitchCapabilities();
   // Worker subprocess entry — intercepted BEFORE buildProductionDeps so a worker
   // never opens the state DB (NFR-3: workers do no DB I/O). startWorkerMain wires
   // the harness to real process IPC + timers and self-exits after one task.

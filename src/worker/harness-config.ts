@@ -7,12 +7,38 @@
  */
 
 import { isAbsolute } from 'node:path';
+import { HARNESS_USER_ENV, RUN_AS_NAME_RE } from './run-as';
 
 export type HarnessConfigResult =
   | { ok: true; defs: HarnessAdapterConfigDef[] }
   | { ok: false; error: string };
 
+export interface HarnessService {
+  command: string;
+  run_as: string;
+  env: string[];
+}
+
+export const SERVICE_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
+
+function parseServices(raw: string, allowlist: string[]): Record<string, HarnessService> {
+  const services = JSON.parse(raw);
+  if (!services || typeof services !== 'object' || Array.isArray(services)) throw new Error();
+  for (const [name, def] of Object.entries(services) as [string, HarnessService][]) {
+    if (!SERVICE_NAME.test(name) || !def || Object.keys(def).some(k => !['command', 'run_as', 'env'].includes(k)) ||
+        typeof def.command !== 'string' || !isAbsolute(def.command) || def.command.includes('\0') ||
+        typeof def.run_as !== 'string' || !RUN_AS_NAME_RE.test(def.run_as) ||
+        !Array.isArray(def.env) || !def.env.length || new Set(def.env).size !== def.env.length ||
+        def.env.some(k => typeof k !== 'string' || !/^[A-Z][A-Z0-9_]*$/.test(k) || allowlist.includes(k) ||
+          /^(HOME$|PATH$|TMPDIR$|SHELL$|ENV$|BASH_ENV$|IFS$|LD_|DYLD_|NODE_|BUN_|XDG_|CLAUDE|ANTHROPIC_|CONDUIT_)/.test(k))) {
+      throw new Error();
+    }
+  }
+  return services;
+}
+
 export interface HarnessAdapterConfigDef {
+  services?: Record<string, HarnessService>;
   name: string;
   envAllowlist: string[];
   command?: string;
@@ -29,6 +55,12 @@ export interface HarnessAdapterConfigDef {
    * #29). From `_ISOLATE_CONFIG`: `1`/`true` or `0`/`false`.
    */
   isolateConfig?: boolean;
+  /**
+   * Engine-default run_as login for this adapter's calls (issue #181). From
+   * `CONDUIT_HARNESS_USER`, which applies to every configured adapter. A
+   * station's own `worker.run_as` wins.
+   */
+  runAs?: string;
 }
 
 const BOOLEAN_VALUES: Record<string, boolean> = { '1': true, true: true, '0': false, false: false };
@@ -51,6 +83,17 @@ export function parseHarnessConfig(env: Record<string, string | undefined>): Har
   }
 
   const names = splitCsv(adaptersRaw);
+
+  // Issue #181: one engine default for every adapter. Syntax only here; the
+  // login is looked up at dispatch and by `conduit doctor`.
+  const harnessUserRaw = env[HARNESS_USER_ENV];
+  let harnessUser: string | undefined;
+  if (harnessUserRaw !== undefined && harnessUserRaw.trim() !== '') {
+    harnessUser = harnessUserRaw.trim();
+    if (!RUN_AS_NAME_RE.test(harnessUser)) {
+      return { ok: false, error: `harness config: ${HARNESS_USER_ENV} "${harnessUser}" is not a valid login name` };
+    }
+  }
 
   const prefixToNames = new Map<string, string[]>();
   for (const name of names) {
@@ -87,6 +130,15 @@ export function parseHarnessConfig(env: Record<string, string | undefined>): Har
       name,
       envAllowlist: splitCsv(envAllowlistRaw),
     };
+
+    const services = env[`${prefix}SERVICES`];
+    if (services !== undefined) {
+      try {
+        def.services = parseServices(services, def.envAllowlist);
+      } catch {
+        return { ok: false, error: `harness config: invalid ${prefix}SERVICES (expected named command, run_as and env bindings)` };
+      }
+    }
 
     const command = env[`${prefix}COMMAND`];
     if (command !== undefined) {
@@ -142,6 +194,8 @@ export function parseHarnessConfig(env: Record<string, string | undefined>): Har
       }
       def.isolateConfig = isolate;
     }
+
+    if (harnessUser !== undefined) def.runAs = harnessUser;
 
     defs.push(def);
   }

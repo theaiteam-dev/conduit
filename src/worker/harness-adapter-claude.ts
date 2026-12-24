@@ -35,6 +35,8 @@ import type { HarnessCommand, HarnessRunnerConfig, HarnessSpawnResult } from './
 export interface ClaudeHarnessAdapterConfig {
   /** Absolute project root threaded through to the process runner's cwd confinement. */
   projectRoot: string;
+  /** Engine-default run_as login (issue #181, CONDUIT_HARNESS_USER). A station's own run_as wins. */
+  runAs?: string;
   /** Env var names visible to the child (NFR-Security-2), sourced from engine config. */
   envAllowlist: string[];
   /** Binary to invoke. Defaults to 'claude' (resolved via PATH). */
@@ -478,6 +480,8 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
     name: 'claude-headless',
     reportsUsage: true,
     canRestrictTools: true,
+    canRunAs: true,
+    ...(config.runAs !== undefined ? { runAs: config.runAs } : {}),
     model: config.model,
     agent: config.agent,
 
@@ -517,7 +521,11 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
       // The run-scoped config dir fences user-level MCP config; this also drops
       // the account's claude.ai connectors, which the CLI loads regardless of
       // the config dir.
-      if (config.isolateConfig === true) {
+      // Issue #181: a child run as another user cannot read the operator's config dir, so it always gets
+      // a constructed one, owned by that user.
+      const runAs = call.runAs;
+      const isolate = config.isolateConfig === true || runAs !== undefined;
+      if (isolate) {
         args.push('--strict-mcp-config');
       }
       // Comma-joined single value — claude accepts comma- or space-separated.
@@ -531,8 +539,7 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
       args.push('--', call.prompt);
 
       // Throws before anything is spawned when the child could not authenticate.
-      const configDir =
-        config.isolateConfig === true ? createRunScopedClaudeConfigDir(sourceEnv, config.envAllowlist) : undefined;
+      const configDir = isolate ? createRunScopedClaudeConfigDir(sourceEnv, config.envAllowlist, runAs) : undefined;
 
       // Event sink (issue #70). Absent, the line hook below is exactly what it
       // was and no line is mapped. Present, every stdout line is mapped and
@@ -562,6 +569,7 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
             envAllowlist: config.envAllowlist,
             ...(config.sourceEnv !== undefined ? { sourceEnv: config.sourceEnv } : {}),
             ...(configDir !== undefined ? { injectedEnv: { CLAUDE_CONFIG_DIR: configDir } } : {}),
+            ...(runAs !== undefined ? { runAs } : {}),
             // stream-json carries the whole agent transcript; we need two events
             // from it. Filtering as it arrives keeps a long station's memory
             // proportional to what we actually read, not to how much it did.
@@ -574,7 +582,7 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
         emit?.({ type: 'lifecycle', phase: 'end' });
         throw err;
       } finally {
-        if (configDir !== undefined) removeRunScopedClaudeConfigDir(configDir);
+        if (configDir !== undefined) removeRunScopedClaudeConfigDir(configDir, runAs);
       }
       // Exactly one closing phase, checked in the same order as the throws
       // below: an idle kill, then a wall-clock kill, then any other exit.

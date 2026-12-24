@@ -13,6 +13,7 @@ import {
   removeRunScopedOpenCodeDirs,
   splitOpenCodeModel,
 } from './opencode-isolation';
+import { setRunAsHelperForTesting, type RunAsHelper, type RunAsSpec } from './run-as';
 
 const HOME = realpathSync(mkdtempSync(join(tmpdir(), 'conduit-oc-iso-')));
 afterAll(() => rmSync(HOME, { recursive: true, force: true }));
@@ -174,5 +175,48 @@ describe('createRunScopedOpenCodeDirs failure', () => {
     expect(out.msg).toContain('simulated');
     expect(out.calls).toBe(2);
     expect(out.left).toEqual([]);
+  });
+});
+
+describe('run-scoped opencode dirs under run_as (issue #181)', () => {
+  // The helper runs its argv as this user: the switch is not under test here, the calls and what is left behind are.
+  const spec: RunAsSpec = { user: { name: 'agent', uid: process.getuid!(), gid: process.getgid!(), home: '/home/agent' }, setpriv: '/usr/bin/setpriv' };
+  const calls: string[][] = [];
+  const recording = (failOn?: string): RunAsHelper => (_spec, argv) => {
+    calls.push([...argv]);
+    if (failOn !== undefined && argv.includes(failOn)) return { status: 1, stderr: 'refused' };
+    const result = Bun.spawnSync([...argv], { stderr: 'pipe' });
+    return { status: result.exitCode, stderr: result.stderr.toString() };
+  };
+  afterEach(() => {
+    setRunAsHelperForTesting();
+    calls.length = 0;
+  });
+
+  it('creates the root and the five dirs through the helper, and removes the tree through it', () => {
+    setRunAsHelperForTesting(recording());
+    const dirs = createRunScopedOpenCodeDirs(spec);
+    expect(dirs.runAs).toBe(spec);
+    expect(calls[0]![0]).toBe('/bin/mkdir');
+    expect(calls[0]!.at(-1)).toBe(dirs.root);
+    for (const path of Object.values(dirs.env)) expect(existsSync(path)).toBe(true);
+    expect(calls.some((argv) => argv[0] === '/bin/mkdir' && argv.includes(dirs.env.HOME) && argv.includes(dirs.env.XDG_CACHE_HOME))).toBe(true);
+
+    removeRunScopedOpenCodeDirs(dirs);
+    expect(calls.at(-1)).toEqual(['/bin/rm', '-rf', '--', dirs.root]);
+    expect(existsSync(dirs.root)).toBe(false);
+    // Registered and then released: a second removal is refused.
+    expect(() => removeRunScopedOpenCodeDirs(dirs)).toThrow('not a run-scoped opencode directory');
+  });
+
+  it('leaves no tree behind when making the subdirectories fails', () => {
+    let root: string | undefined;
+    setRunAsHelperForTesting((s, argv, input) => {
+      if (argv[0] === '/bin/mkdir' && root === undefined) root = argv.at(-1);
+      return recording(root !== undefined && argv[0] === '/bin/mkdir' && argv.at(-1) !== root ? argv.at(-1) : undefined)(s, argv, input);
+    });
+    expect(() => createRunScopedOpenCodeDirs(spec)).toThrow();
+    expect(root).toBeDefined();
+    expect(existsSync(root!)).toBe(false);
   });
 });

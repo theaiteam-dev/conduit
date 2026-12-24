@@ -45,11 +45,14 @@ import type {
   ImageInputDeclaration,
   StationDeliverConfig,
   SkipWhenConfig,
+  HarnessSessionConfig,
 } from '../types/kernel';
 import { findCycleNodes } from './dag-utils';
 import { validateTokenWeights } from '../control/token-weights';
 import { FEEDBACK_INPUT } from './render';
 import { harnessOutputInputOverlap } from './resolve-output';
+import { SERVICE_NAME } from '../worker/harness-config';
+import { RUN_AS_NAME_RE, SWITCH_CAPS_KEEP } from '../worker/run-as';
 import { flowHarnesses } from './station-harnesses';
 import { resolveSkill, type ResolveSkillResult } from '../skills/resolve';
 import type { ParsedSkill } from '../skills/parse';
@@ -81,6 +84,8 @@ interface LoadFlowOptions {
   harnessRegistry?: HarnessRegistry;
   /** Explain only: check shipped adapter capabilities and defer unregistered agents' file lookups. */
   explainHarnessRegistry?: HarnessRegistry;
+  /** The platform worker.switch_caps is checked against (issue #191). Defaults to process.platform; injected by tests. */
+  platform?: NodeJS.Platform;
   _subflowChain?: string[];
 }
 
@@ -140,8 +145,25 @@ interface RawWorker {
    * to a non-empty string on a harness station in collectErrors.
    */
   agent?: unknown;
+  /**
+   * Login the child of a `kind: harness` station runs as (issue #181).
+   * Untrusted: validated in collectErrors to a login name, on a harness
+   * station, whose adapter can switch users when a registry is given.
+   */
+  run_as?: unknown;
+  service?: unknown;
+  /**
+   * Issue #191: `keep` on a `kind: deterministic` station. Untrusted:
+   * validated in collectErrors (the value, the kind, the platform).
+   */
+  switch_caps?: unknown;
   /** Child flow.yaml path for a `kind: subflow` station (the original multi-flow engine work). */
   flow?: string;
+  /**
+   * Keyed session (issue #180). Untrusted: validated by validateHarnessSession
+   * in collectErrors before buildStationConfig copies it.
+   */
+  session?: unknown;
   /** Tools allowlist for a harness station's underlying agent-CLI. */
   tools?: string[];
   /** Optional waiver opting a harness station out of the `tools` allowlist. */
@@ -451,6 +473,13 @@ function buildStationConfig(
   // Issue #28: absent stays absent (no key), as for model; collectErrors has
   // already rejected a non-string or empty value.
   if (typeof w?.agent === 'string') config.agent = w.agent;
+  // Issue #180: validateHarnessSession has already rejected every malformed shape.
+  if (w?.session !== undefined) config.session = normalizeHarnessSession(w.session);
+  // Issue #181: collectErrors has already rejected anything but a login name on a harness station.
+  if (typeof w?.service === 'string') config.service = w.service;
+  if (typeof w?.run_as === 'string') config.run_as = w.run_as;
+  // Issue #191: collectErrors has already rejected any value but `keep`, on any station but a deterministic one.
+  if (w?.switch_caps === SWITCH_CAPS_KEEP) config.switch_caps = SWITCH_CAPS_KEEP;
   // The original multi-flow engine work: lift the subflow child-flow reference, resolved to an absolute
   // path against the parent flow's directory (mirrors prompt_file resolution).
   if (w?.flow !== undefined) config.flow = isAbsolute(w.flow) ? w.flow : resolve(flowDir, w.flow);
@@ -1696,6 +1725,97 @@ function collectErrors(
     }
   }
 
+  for (const station of stations) {
+    const worker = station.worker;
+    if (worker?.service === undefined) continue;
+    const registry = harnessRegistry ?? options?.explainHarnessRegistry;
+    const resolved = registry?.resolve('agent-sdk');
+    const adapter = resolved?.ok ? resolved.adapter : undefined;
+    if (resolveStationKind(station) !== 'harness' || worker.harness !== 'agent-sdk' ||
+        typeof worker.service !== 'string' || !SERVICE_NAME.test(worker.service) || worker.session !== undefined ||
+        (registry && (!adapter?.serviceLogin?.(worker.service) ||
+          adapter.serviceLogin(worker.service) !== (worker.run_as ?? adapter.runAs)))) {
+      errors.push({
+        code: 'INVALID_HARNESS_SERVICE',
+        message: `Station '${station.id}' requires a named worker.service configured for the effective agent-sdk run_as login and no keyed session`,
+      });
+    }
+  }
+
+  // ── Issue #181: worker.run_as ──
+  // Only a harness adapter switches users, so a run_as anywhere else would be
+  // ignored and is rejected. The login itself is looked up at dispatch and by
+  // `conduit doctor`, where the deployment is: a flow can be loaded on a host
+  // without that user.
+  for (const station of stations) {
+    const runAs = station.worker?.run_as;
+    if (runAs === undefined) continue;
+    if (typeof runAs !== 'string' || !RUN_AS_NAME_RE.test(runAs)) {
+      errors.push({
+        code: 'INVALID_RUN_AS',
+        message: `Station '${station.id}' has invalid worker.run_as '${String(runAs)}': must be a login name`,
+      });
+      continue;
+    }
+    if (resolveStationKind(station) !== 'harness') {
+      errors.push({
+        code: 'RUN_AS_REQUIRES_HARNESS',
+        message:
+          `Station '${station.id}' sets worker.run_as but is not a harness station. Only a harness ` +
+          `adapter runs its child as another user; remove it or set worker.kind: harness`,
+      });
+      continue;
+    }
+    const adapterName = station.worker?.harness;
+    const registry = harnessRegistry ?? options?.explainHarnessRegistry;
+    if (registry === undefined || adapterName === undefined) continue;
+    const resolved = registry.resolve(adapterName);
+    if (resolved.ok && resolved.adapter.canRunAs !== true) {
+      errors.push({
+        code: 'HARNESS_ADAPTER_CANNOT_RUN_AS',
+        message:
+          `Station '${station.id}' sets worker.run_as, and adapter '${resolved.adapter.name}' cannot run ` +
+          `its child as another user`,
+      });
+    }
+  }
+
+  // ── Issue #191: worker.switch_caps ──
+  // The kernel lowers CAP_SETUID and CAP_SETGID for every child; `keep` names
+  // the one deterministic station started with them. On any other kind the
+  // key would be ignored (a harness child switches through run_as, a rank
+  // station's command never runs), and the capabilities are Linux's, so each
+  // of those is rejected by station name.
+  for (const station of stations) {
+    const keep = station.worker?.switch_caps;
+    if (keep === undefined) continue;
+    if (keep !== SWITCH_CAPS_KEEP) {
+      errors.push({
+        code: 'INVALID_SWITCH_CAPS',
+        message: `Station '${station.id}' has invalid worker.switch_caps '${String(keep)}': the only value is keep`,
+      });
+      continue;
+    }
+    const kind = resolveStationKind(station);
+    if (kind !== 'deterministic' || station.check?.kind === 'rank') {
+      errors.push({
+        code: 'SWITCH_CAPS_REQUIRES_DETERMINISTIC',
+        message:
+          `Station '${station.id}' sets worker.switch_caps but is a ${station.check?.kind === 'rank' ? 'rank' : String(kind ?? station.worker?.kind)} ` +
+          `station. Only a deterministic station that runs its command can keep the switch capabilities; ` +
+          `a harness child switches users with worker.run_as`,
+      });
+      continue;
+    }
+    const platform = options?.platform ?? process.platform;
+    if (platform !== 'linux') {
+      errors.push({
+        code: 'SWITCH_CAPS_REQUIRES_LINUX',
+        message: `Station '${station.id}' sets worker.switch_caps, which needs Linux capabilities (platform ${platform})`,
+      });
+    }
+  }
+
   // ── Issue #28: named-agent validation (worker.agent, check.critic.agent) ──
   // An agent only means something to a harness adapter that passes it on
   // (`--agent`), so it is rejected anywhere it would be dropped. With a
@@ -2039,7 +2159,98 @@ function collectErrors(
   // ── overlap: true (issue #30, ADR-0012) ───────────────────────────────────
   errors.push(...validateOverlap(stations, yaml.defaults?.enforce_owned_paths === true, harnessRegistry));
 
+  // ── worker.session (issue #180) ───────────────────────────────────────────
+  errors.push(...validateHarnessSession(stations, yaml.flow));
+
   return errors;
+}
+
+/** The adapters that can resume a keyed session (issue #180). Every other one is rejected by name. */
+export const SESSION_CAPABLE_HARNESS_ADAPTERS: readonly string[] = ['agent-sdk'];
+
+function isRootedJsonPath(raw: unknown): raw is string {
+  return typeof raw === 'string' && raw.startsWith('$.') && raw.length > 2;
+}
+
+/**
+ * Validate every station's `worker.session` (issue #180):
+ *
+ *   - `{ key: [...] }` and nothing else; `key` is a non-empty list whose parts
+ *     are each a '$.'-rooted JSON path or a non-empty list of alternatives,
+ *     the form an ingress `run_key` part takes;
+ *   - the station is `kind: harness` on an adapter that can resume a session
+ *     (`agent-sdk` only), named in the error otherwise;
+ *   - it declares an input, which the key is read from;
+ *   - it does not set `overlap: true`, since a key is used by one invocation
+ *     at a time;
+ *   - the flow has a `flow:` name, which is part of what a session is stored
+ *     against.
+ */
+function validateHarnessSession(stations: readonly RawStation[], flowName: unknown): FlowValidationError[] {
+  const errors: FlowValidationError[] = [];
+  for (const station of stations) {
+    const raw = station.worker?.session;
+    if (raw === undefined) continue;
+    const reject = (code: string, why: string): void => {
+      errors.push({ code, message: `Station '${station.id}' sets worker.session but ${why}` });
+    };
+    const kind = resolveStationKind(station);
+    if (kind !== 'harness') {
+      reject('INVALID_HARNESS_SESSION', `is kind=${String(kind)}; only a kind: harness station can keep a session`);
+      continue;
+    }
+    const adapter = station.worker?.harness;
+    if (adapter === undefined || !SESSION_CAPABLE_HARNESS_ADAPTERS.includes(adapter)) {
+      reject(
+        'HARNESS_SESSION_UNSUPPORTED',
+        `adapter '${String(adapter)}' cannot resume a session; only ${SESSION_CAPABLE_HARNESS_ADAPTERS.join(', ')} can`,
+      );
+      continue;
+    }
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      reject('INVALID_HARNESS_SESSION', 'its value is not a mapping with a key list');
+      continue;
+    }
+    const extra = Object.keys(raw).filter((k) => k !== 'key');
+    if (extra.length > 0) {
+      reject('INVALID_HARNESS_SESSION', `it has unknown field(s) ${extra.map((k) => `'${k}'`).join(', ')}; only 'key' is allowed`);
+      continue;
+    }
+    const key = (raw as { key?: unknown }).key;
+    if (!Array.isArray(key) || key.length === 0) {
+      reject('INVALID_HARNESS_SESSION', `its key is not a non-empty list of '$.'-rooted JSON paths`);
+      continue;
+    }
+    const badPart = key.findIndex((part) => {
+      const alternatives = Array.isArray(part) ? part : [part];
+      return alternatives.length === 0 || !alternatives.every(isRootedJsonPath);
+    });
+    if (badPart !== -1) {
+      reject(
+        'INVALID_HARNESS_SESSION',
+        `key part ${badPart} (${JSON.stringify(key[badPart])}) is not a '$.'-rooted JSON path or a non-empty list of them`,
+      );
+      continue;
+    }
+    if ((station.inputs ?? []).length === 0) {
+      reject('INVALID_HARNESS_SESSION', 'declares no inputs; the key is read from its first declared input');
+      continue;
+    }
+    if (station.overlap === true) {
+      reject('INVALID_HARNESS_SESSION', 'also sets overlap: true; a session key is used by one invocation at a time');
+      continue;
+    }
+    if (typeof flowName !== 'string' || flowName.trim() === '') {
+      reject('INVALID_HARNESS_SESSION', "the flow has no 'flow:' name, which a stored session is keyed by");
+    }
+  }
+  return errors;
+}
+
+/** The validated `worker.session` as StationConfig carries it: every part as a list of alternatives. */
+function normalizeHarnessSession(raw: unknown): HarnessSessionConfig {
+  const key = (raw as { key: unknown[] }).key;
+  return { key: key.map((part) => ({ json_path: (Array.isArray(part) ? part : [part]).map(String) })) };
 }
 
 /**

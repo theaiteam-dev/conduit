@@ -11,6 +11,7 @@ import { isAbsolute } from 'node:path';
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
 import { prepareContainedCommand, removeCgroup, type Containment } from './cgroup-containment';
 import type { SpawnWriteConfinement } from './landlock-confinement';
+import type { RunAsSpec } from './run-as';
 
 /** Longest wait for the killed process to exit before `close()` gives up on it. */
 const EXIT_WAIT_MS = 5_000;
@@ -49,6 +50,8 @@ export interface ContainedSpawnSpec {
   env: Record<string, string>;
   /** Issue #122: run the command under llexec with this writable set. Absent: not write-confined. */
   confinement?: SpawnWriteConfinement;
+  /** Issue #181: run the command as this user, through setpriv. Absent: the kernel's user. */
+  runAs?: RunAsSpec;
 }
 
 /** The three things a running process tells the adapter. */
@@ -89,16 +92,19 @@ export function containedSpawn(
       [spec.command, ...spec.args],
       { cwd: spec.cwd, env: spec.env },
       spec.confinement,
+      spec.runAs,
     );
     let child: ChildProcess;
     try {
-      child = (seams.spawn ?? nodeSpawn)(contained.argv[0]!, contained.argv.slice(1), {
-        cwd: spec.cwd,
-        env: spec.env,
-        // setsid(): the child leads its own session and group, so its pid addresses the whole group.
-        detached: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
+      child = contained.spawn(() =>
+        (seams.spawn ?? nodeSpawn)(contained.argv[0]!, contained.argv.slice(1), {
+          cwd: spec.cwd,
+          env: spec.env,
+          // setsid(): the child leads its own session and group, so its pid addresses the whole group.
+          detached: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        }),
+      );
     } catch (err) {
       if (contained.cgroup !== undefined) void removeCgroup(contained.cgroup);
       throw err;

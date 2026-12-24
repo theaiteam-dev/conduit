@@ -409,3 +409,23 @@ describe('parseHarnessConfig: _AGENT, _PLUGIN_DIRS, _ISOLATE_CONFIG (issues #28,
     expect(error).toContain('yes');
   });
 });
+
+// Issue #181: CONDUIT_HARNESS_USER sets one engine-default run_as login on every adapter.
+describe('parseHarnessConfig: CONDUIT_HARNESS_USER (issue #181)', () => {
+  it('sets runAs on every configured adapter', () => {
+    const defs = expectOk(parseHarnessConfig({ ...twoAdapterEnv(), CONDUIT_HARNESS_USER: ' conduit-agent ' }));
+    expect(defs.map((d) => d.runAs)).toEqual(['conduit-agent', 'conduit-agent']);
+  });
+
+  it('leaves runAs absent when the variable is unset or blank', () => {
+    for (const value of [undefined, '', '  ']) {
+      const defs = expectOk(parseHarnessConfig({ ...twoAdapterEnv(), CONDUIT_HARNESS_USER: value }));
+      for (const def of defs) expect('runAs' in def).toBe(false);
+    }
+  });
+
+  it.each(['Root', '1agent', 'a b', 'agent;id', '../etc', 'x'.repeat(33)])('rejects %p, naming the variable', (value) => {
+    const error = expectErr(parseHarnessConfig({ ...twoAdapterEnv(), CONDUIT_HARNESS_USER: value }));
+    expect(error).toBe(`harness config: CONDUIT_HARNESS_USER "${value}" is not a valid login name`);
+  });
+});

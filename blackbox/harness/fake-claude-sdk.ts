@@ -80,11 +80,23 @@
  * whether it was released or timed out. Two calls released by one barrier
  * were both running at once, which is how a journey proves an overlap.
  *
+ * Sessions (issue #180). Each invocation is a session with a fresh random id,
+ * unless argv carries `--resume=<id>` (the SDK's `resume` option). The fake
+ * keeps a transcript where Claude Code does, at
+ * `$CLAUDE_CONFIG_DIR/projects/<cwd slug>/<id>.jsonl`, one line per prompt.
+ * On `--resume` it looks for `<id>.jsonl` under any project slug of
+ * `$CLAUDE_CONFIG_DIR`, as the real CLI does, and exits 1 with the real CLI's
+ * "No conversation found with session ID" on stderr when there is none.
+ * Otherwise it continues that session: the log entry's `history` lists the
+ * prompts the transcript already held, which is how a journey proves that a
+ * later invocation saw an earlier one's conversation.
+ *
  * Launched through a generated `#!/bin/sh` wrapper that execs the running bun
  * binary on this file (see harness-flow.ts). The wrapper has no `.js`/`.ts`
  * extension, so the SDK runs it directly, as it runs a native `claude`.
  */
 
+import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { awaitSinkBarrier, claimSinkCallNumber, sinkLog, type SinkBarrier } from "./stub-sink-client";
@@ -253,11 +265,25 @@ export interface FakeClaudeSdkLogEntry {
   agent: string | null;
   /** True when the requested agent was loaded and sent as `agent_type`. */
   agentLoaded: boolean;
+  /** `--resume` from argv, or null (issue #180). */
+  resume: string | null;
+  /** The session id this invocation ran in. */
+  sessionId: string;
+  /** The prompts the resumed transcript already held, oldest first; empty for a fresh session. */
+  history: string[];
+  /** `CLAUDE_CONFIG_DIR` as the fake saw it, or null when unset. */
+  configDir: string | null;
 }
 
 type Json = Record<string, any>;
 
-const SESSION_ID = "00000000-0000-4000-8000-00000000fa5d";
+/** The invocation's session id: random for a fresh session, the resumed id under `--resume` (set in main). */
+let SESSION_ID: string = randomUUID();
+
+/** Where Claude Code keeps a session's transcript for `cwd` under `configDir`. */
+function transcriptPath(configDir: string, cwd: string, sessionId: string): string {
+  return join(configDir, "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"), `${sessionId}.jsonl`);
+}
 
 /** Synchronous, so nothing is lost when the kernel kills the process right after. */
 function emit(obj: unknown): void {
@@ -357,6 +383,31 @@ async function main(): Promise<number> {
   const requestedAgent = argValue(argv, "--agent");
   const loadedPluginAgents = pluginAgents(argValues(argv, "--plugin-dir"));
 
+  // Sessions (issue #180): resume finds the transcript under any project slug, or refuses as the real CLI does.
+  // The SDK sends `--resume=<id>`; the CLI also takes `--resume <id>`.
+  const resumeId = argv.find((a) => a.startsWith("--resume="))?.slice("--resume=".length) ?? argValue(argv, "--resume");
+  const configDir = process.env.CLAUDE_CONFIG_DIR;
+  let history: string[] = [];
+  // The file a resumed session already lives in: new turns are appended to it, not to a copy under this cwd's slug.
+  let resumedTranscript: string | undefined;
+  if (resumeId !== null) {
+    const projects = configDir !== undefined ? join(configDir, "projects") : undefined;
+    const found =
+      projects !== undefined && existsSync(projects)
+        ? readdirSync(projects).map((slug) => join(projects, slug, `${resumeId}.jsonl`)).find((f) => existsSync(f))
+        : undefined;
+    if (found === undefined) {
+      process.stderr.write(`No conversation found with session ID: ${resumeId}\n`);
+      return 1;
+    }
+    SESSION_ID = resumeId;
+    resumedTranscript = found;
+    history = readFileSync(found, "utf8")
+      .split("\n")
+      .filter((l) => l !== "")
+      .map((l) => String((JSON.parse(l) as { prompt?: unknown }).prompt));
+  }
+
   let preToolUseCallbackIds: string[] = [];
   let postToolUseCallbackIds: string[] = [];
   let postToolUseFailureCallbackIds: string[] = [];
@@ -400,6 +451,12 @@ async function main(): Promise<number> {
       agents: ["general-purpose", ...agents],
       uuid: "00000000-0000-4000-8000-000000000001",
     });
+
+    if (configDir !== undefined) {
+      const transcript = resumedTranscript ?? transcriptPath(configDir, cwd, SESSION_ID);
+      mkdirSync(dirname(transcript), { recursive: true });
+      appendFileSync(transcript, JSON.stringify({ prompt }) + "\n");
+    }
 
     if (call.setsidSleeperPidFile !== undefined) spawnSetsidSleeper(resolve(cwd, call.setsidSleeperPidFile));
 
@@ -565,6 +622,10 @@ async function main(): Promise<number> {
       sdkRequests,
       agent: requestedAgent,
       agentLoaded,
+      resume: resumeId,
+      sessionId: SESSION_ID,
+      history,
+      configDir: configDir ?? null,
     };
     if (sinkUrl !== undefined) await sinkLog(sinkUrl, entry);
     else appendFileSync(scenario.logPath, JSON.stringify(entry) + "\n");

@@ -22,15 +22,17 @@
  * sweeps it, and it is safe to delete when no conduit run is active.
  */
 
-import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createRunAsTempDir, removeRunAsOwnedTree, writeRunAsOwnedFile, type RunAsSpec } from './run-as';
 import { CODEX_HOME_PREFIX, taggedTempPrefix } from './stale-temp-dirs';
 
 const AUTH_FILE = 'auth.json';
 
 /** Dirs createRunScopedCodexHome returned and removeRunScopedCodexHome has not yet deleted. */
-const createdHomes = new Set<string>();
+/** Each home this module made and has not removed, with the user it belongs to under run_as. */
+const createdHomes = new Map<string, RunAsSpec | undefined>();
 
 /**
  * Variables that authenticate the CLI without an `auth.json`. Any one of them
@@ -38,6 +40,11 @@ const createdHomes = new Set<string>();
  * credentials link when the operator has no login file.
  */
 export const CODEX_AUTH_ENV_VARS: readonly string[] = ['OPENAI_API_KEY', 'CODEX_API_KEY'];
+
+/** Whether an allowlisted key authenticates the child, so no auth.json is needed (issue #181's doctor notice). */
+export function codexAuthVarAllowlisted(sourceEnv: Record<string, string | undefined>, envAllowlist: readonly string[]): boolean {
+  return CODEX_AUTH_ENV_VARS.some((name) => envAllowlist.includes(name) && (sourceEnv[name] ?? '').trim().length > 0);
+}
 
 /** The operator's own codex home as the kernel sees it: CODEX_HOME, else $HOME/.codex. */
 export function operatorCodexHome(sourceEnv: Record<string, string | undefined>): string | undefined {
@@ -53,10 +60,16 @@ export function operatorCodexHome(sourceEnv: Record<string, string | undefined>)
  *
  * Throws before anything is spawned when the child would have no way to
  * authenticate: no login file and no allowlisted auth variable.
+ *
+ * With `runAs` (issue #181) the home is created as that user, and `auth.json`
+ * is copied into it (mode 0600) rather than linked: the other user cannot read
+ * the operator's file through a link. A token Codex refreshes is then lost
+ * with the dir.
  */
 export function createRunScopedCodexHome(
   sourceEnv: Record<string, string | undefined>,
   envAllowlist: readonly string[],
+  runAs?: RunAsSpec,
 ): string {
   const operatorHome = operatorCodexHome(sourceEnv);
   const auth = operatorHome !== undefined ? join(operatorHome, AUTH_FILE) : undefined;
@@ -73,6 +86,19 @@ export function createRunScopedCodexHome(
     );
   }
 
+  if (runAs !== undefined) {
+    const owned = createRunAsTempDir(runAs, CODEX_HOME_PREFIX);
+    try {
+      writeRunAsOwnedFile(runAs, join(owned, 'config.toml'), Buffer.alloc(0));
+      if (linkAuth) writeRunAsOwnedFile(runAs, join(owned, AUTH_FILE), readFileSync(auth!));
+    } catch (err) {
+      removeRunAsOwnedTree(runAs, owned);
+      throw err;
+    }
+    createdHomes.set(owned, runAs);
+    return owned;
+  }
+
   const dir = mkdtempSync(join(tmpdir(), taggedTempPrefix(CODEX_HOME_PREFIX)));
   try {
     writeFileSync(join(dir, 'config.toml'), '');
@@ -81,7 +107,7 @@ export function createRunScopedCodexHome(
     rmSync(dir, { recursive: true, force: true });
     throw err;
   }
-  createdHomes.add(dir);
+  createdHomes.set(dir, undefined);
   return dir;
 }
 
@@ -95,7 +121,10 @@ export function removeRunScopedCodexHome(dir: string): void {
   if (!createdHomes.has(dir)) {
     throw new Error(`refusing to remove '${dir}': not a run-scoped codex home`);
   }
-  rmSync(dir, { recursive: true, force: true });
+  // A home made under run_as belongs to that user and is removed as them (issue #181).
+  const runAs = createdHomes.get(dir);
+  if (runAs !== undefined) removeRunAsOwnedTree(runAs, dir);
+  else rmSync(dir, { recursive: true, force: true });
   // Forgotten only after a successful removal, so a failed one can be retried.
   createdHomes.delete(dir);
 }

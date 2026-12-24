@@ -56,9 +56,10 @@ kernel sees one call at a time. The gate
 (`src/worker/harness-gate.ts`) enforces:
 
 - **Tool allowlist.** A tool not in the station's `tools` is denied.
-- **Bash positive allowlist.** Executables come only from `Bash(<exe>)` and
-  `Bash(<exe>:*)` entries. A bare `Bash` entry allows the tool and no executable. A
-  narrower rule such as `Bash(git status:*)` is not widened to `git`. The gate reads the
+- **Bash positive allowlist.** Use `Bash(<exe>)` or `Bash(<exe>:*)` for an executable.
+  A bare `Bash` entry allows the tool and no executable.
+  [Scoped Git rules](git-subcommand-policy.md) such as `Bash(git status:*)` restrict
+  Git to the listed subcommands, even alongside a broad Git grant. The gate reads the
   command with a small shell lexer (`src/worker/bash-lexer.ts`) and refuses anything it
   does not recognise, before the allowlist is consulted (code `shell_metacharacter`). It
   accepts:
@@ -94,7 +95,8 @@ deny every tool, so the loader rejects both (`HARNESS_GATED_ADAPTER_NEEDS_TOOLS`
 
 What it does not cover:
 
-- The arguments of an allowlisted executable. `git -C / ...` and `git config` pass, and a
+- Arguments beyond the scoped Git checks. With a broad Git grant alone,
+  `git -C / ...` and `git config` pass, and a
   script the agent wrote can then be run. Some programs run arbitrary code or write files
   from their arguments: `sh`, `bash`, `env`, `xargs`, `find` (`-exec`), `psql` (`\!`),
   `curl -o`, `tee`, `sed -i`, `awk` (`system()`). Listing one of them allows what it can
@@ -392,7 +394,8 @@ hold it together:
   (trusted), never in `flow.yaml` (validated, untrusted). An allowlisted `HOME` is more
   than a variable: it hands a CLI the operator's home directory, including its config. See
   [The child's configuration surface](#the-childs-configuration-surface).
-  The harness runs as the same user as the kernel, so the allowlist alone would not keep the
+  Unless `run_as` is set ([below](#running-the-child-as-another-user-run_as)), the harness
+  runs as the same user as the kernel, so the allowlist alone would not keep the
   kernel's environment from it: any process of that user can read `/proc/<pid>/environ`.
   The kernel and each `__worker` process therefore make themselves non-dumpable at start
   (`prctl(PR_SET_DUMPABLE, 0)`, `src/cli/non-dumpable.ts`), which leaves that file readable
@@ -498,6 +501,9 @@ requirement below), so a command that writes its own pid there leaves the invoca
 cgroup and survives `cgroup.kill`. The mechanism covers commands that detach the ordinary
 ways, which is what Claude Code's Bash tool and backgrounded shell jobs do. It is not a
 boundary against a harness that sets out to evade it; the container is that boundary.
+A harness run with `run_as` cannot do this: the parent cgroup belongs to the kernel's user,
+so the write is refused, and `cgroup.kill` reaches the child whatever user it runs as
+([Running the child as another user](#running-the-child-as-another-user-run_as)).
 
 This requires:
 
@@ -658,7 +664,228 @@ those prefixes whose owner is gone, by the same rule as the cgroup sweep
 `sweepStaleRunScopedDirs` once per process). It keeps this kernel's own dirs, a
 live owner's, an owner it cannot decide about, and untagged names, which is what a host
 without `/proc` produces. Removal drops a credentials link without touching its target, and
-a dir it cannot remove, such as another user's, is skipped.
+a dir it cannot remove, such as another user's, is skipped. Under `run_as` the dirs belong
+to the `run_as` user, so the sweep skips them and a SIGKILLed kernel leaves them, holding
+that user's copy of the credentials, until someone removes them as that user or as root.
+
+## Running the child as another user (`run_as`)
+
+By default a harness child runs as the kernel's user. Everything that user can read, the
+child can read, and everything it can write inside or outside the project root, the child
+can write until the MARK_DONE check catches it. `run_as` runs the child as a second login
+instead ([#181](https://github.com/theaiteam-dev/conduit/issues/181)). It is set per
+station with `worker.run_as: <login>`, or for every harness station with the engine
+variable `CONDUIT_HARNESS_USER`; the station's value wins, as for `model`. With neither
+set, nothing below runs and a call is made exactly as before. Every shipped adapter
+supports it. An adapter that does not declare `canRunAs` is rejected at load
+(`HARNESS_ADAPTER_CANNOT_RUN_AS`) or at boot when the engine default would reach it.
+A station may set `run_as` and a keyed session (`worker.session.key`) together; the
+session's files then belong to the login ([Keyed sessions under `run_as`](#keyed-sessions-under-run_as),
+issue #182). `run_as` is not part of the binding stamp.
+
+**The switch.** The child is started through util-linux `setpriv`, after it joins its
+cgroup and before Landlock: `setpriv --reuid --regid --init-groups --inh-caps=-all
+--ambient-caps=-all --no-new-privs`. Real, effective and saved uid and gid become the
+login's, the supplementary groups become the login's own, inheritable and ambient
+capabilities are cleared, and `no_new_privs` is set, so nothing the child runs, a setuid
+binary included, can gain privilege. `HOME` is the login's home.
+
+**What it adds to the profile.** Tested in the engine image, per adapter, by the run_as
+cases of the containment conformance suite, and by `src/worker/run-as.container.test.ts`:
+
+- The child cannot read the kernel's `/proc/<pid>/environ`, nor any other process of the
+  kernel's user, including a deterministic station running at the same time (one of the
+  two limits of the non-dumpable flag above).
+- The child cannot read a file the kernel's user wrote with mode 0600, or a directory with
+  0700. This covers the state DBs and the operator's credentials when their modes are set
+  that way.
+- The child can write the card's owned paths, and the OS refuses every other write in the
+  project root that has not been granted (below) before the MARK_DONE check runs. The
+  check is unchanged and stays the backstop. Before each call the kernel gives each file
+  and directory it owns under the owned paths to the login's primary group, adds group
+  read and write (and search and setgid on directories), and leaves the rest of the
+  project root alone. Declared outputs must lie inside the owned paths
+  (`output_scope: owned_dir` does this); otherwise the card holds before the call,
+  because the child could not write them. An owned path may not be the project root, nor
+  contain the files `CONDUIT_STATE_DB`, `CONDUIT_JOURNAL_DB` or `CONDUIT_DB` name, because
+  the grant would give the login's group those files; the card holds with a sentence
+  naming the path. After the call the kernel reads each declared
+  output without following links: the owned path and every directory below it are opened
+  with `O_NOFOLLOW` through their parent's descriptor, and the output must be a regular
+  file. A child that leaves a symlink where an output belongs, to a file only the kernel
+  can read, gets the output treated as missing.
+- The login's groups are the child's groups (`--init-groups`), and the grant gives the owned
+  paths to its primary group. Use a dedicated login with its own primary group that no other
+  account is in, and no supplementary group that confers privilege (`docker`, `sudo`, `wheel`,
+  `adm`): any member of that primary group can write every owned path granted to it, and the
+  child holds every group the login has. `conduit doctor` checks that the kernel's user is in
+  the group, not who else is.
+- The grant never follows a path twice, because a child of the same login can write
+  directories granted earlier and swap an entry for a symlink at any moment. Each entry
+  is opened with `O_NOFOLLOW` through its parent's descriptor, checked with `fstat`, and
+  changed with `fchown` and `fchmod` on that descriptor, and the owned path is reached
+  from the canonical project root one component at a time the same way. It skips
+  symlinks, entries that are neither files nor directories, entries another user owns,
+  and files with more than one hard link. It holds the card, with a sentence, when an
+  owned path lies outside the project root or passes through a symlink, or when the
+  kernel cannot open one of its own entries. The container suite swaps a file and a
+  directory for symlinks between the check and the change and shows the targets
+  outside the owned path keep their group and mode.
+- The child runs under umask 002, so what it creates in an owned path is group-writable
+  and its directories keep setgid. The kernel's user, a member of the group, can change
+  and remove it afterwards, as later stations and workspace cleanup need.
+- The child cannot move itself out of its cgroup, so `cgroup.kill` ends every process it
+  started, including one that called `setsid()` and ignores SIGTERM.
+- The child holds no capabilities and cannot signal the kernel or its other children.
+
+**What it does not change.**
+
+- **Network egress.** Unchanged; [#173](https://github.com/theaiteam-dev/conduit/issues/173)
+  tracks it.
+- **Reads of anything world-readable**, which includes a project root with the usual 0644
+  and 0755 modes. `run_as` separates writes and the kernel's private files; set modes on
+  anything else the child must not read.
+- **Writes anywhere world-writable**, such as `/tmp`, and anything the login itself owns.
+- **Two children run as the same login** can read each other's environment and files.
+- **Grants last.** A grant is not revoked after the call, and every granted owned path
+  shares the login's group. A child run as that login can therefore write any owned path
+  granted earlier, another card's included, in this run or an earlier one. The OS refuses
+  a write into a sibling card's dir only while that dir has not been granted.
+  A regular file with more than one hard link in an owned path is not granted and stays
+  read-only to the child: another link to it could sit outside the owned path, and a
+  child could have made the link itself to a kernel-owned file, so granting it would
+  grant that file.
+- **Gate critics** still run as the kernel's user: the critic writes `verdict.json` at the
+  project root, which the switch would refuse. Deterministic stations run as the kernel's
+  user, as before; one that must switch users itself declares `worker.switch_caps: keep`
+  ([below](#a-deterministic-station-that-switches-users-itself-switch_caps)).
+- **Token refresh.** A link to the operator's credentials would only work if the login could
+  read the operator's file, so the kernel copies it instead: it reads `.credentials.json`
+  (Claude) or `auth.json` (Codex) and writes a 0600 copy, owned by the login, into the
+  call's run-scoped dir. The operator's file keeps its owner and mode. A token the child
+  refreshes is written to the copy and lost with it. If the provider rotates refresh
+  tokens on use, a refresh made from the copy could also leave the operator's stored
+  login unable to refresh; this has not been measured. Under `run_as`, authenticate with
+  an allowlisted token or key variable (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY` or `CODEX_API_KEY`). `conduit doctor`'s `run-as` probe prints a notice,
+  not a failure, naming each adapter that would authenticate from a copy. `codex-exec`
+  builds no run-scoped dir: its child reads the login's own `~/.codex`, or an allowlisted
+  key.
+- **Per adapter.** `claude-headless` and `agent-sdk` always construct the config dir under
+  `run_as`, as if `_ISOLATE_CONFIG` were set, since the child cannot read the operator's
+  `~/.claude`. Every run-scoped dir (config, `CODEX_HOME`, the opencode XDG root, the
+  per-call temp dir) is created, checked and removed by a helper running as the login,
+  because the kernel holds no `CAP_CHOWN`.
+
+**What the deployment needs.** `conduit doctor` checks each item and names the one missing:
+the login exists, is not root, is not in group 0, is not the kernel's own user, and has an
+absolute home; `setpriv` is installed; the kernel holds `CAP_SETUID` and `CAP_SETGID` in
+its permitted and inheritable sets; cgroup containment is available (`run_as` is refused on
+the process-group fallback, because the kernel cannot kill another user's processes
+without it); the kernel's user is a member of the login's primary group; and a process
+started as the login, in a new session with SIGTERM ignored, is ended by `cgroup.kill`.
+When the state DB is a file, it also makes the login's directory for a scratch session key
+under `harness-sessions/`, has the session helper write and read a file in it as the login,
+and removes it, so a keyed station that could not keep its session is named before a run
+(issue #182). A station whose `run_as` fails any of these holds the card with the same
+sentence. Extending
+the cgroup setup above, with a login named `conduit-agent`:
+
+```sh
+podman run --systemd=always --user root --entrypoint sh <image> -c '
+  useradd --system --create-home --shell /bin/false conduit-agent &&
+  usermod -aG conduit-agent conduit &&
+  mkdir /sys/fs/cgroup/conduit &&
+  chown -R conduit:conduit /sys/fs/cgroup/conduit &&
+  echo $$ > /sys/fs/cgroup/conduit/cgroup.procs &&
+  exec setpriv --reuid=conduit --regid=conduit --init-groups \
+    --inh-caps=-all,+setuid,+setgid --ambient-caps=-all,+setuid,+setgid \
+    --bounding-set=-all,+setuid,+setgid \
+    env CONDUIT_HARNESS_USER=conduit-agent bun src/cli/main.ts "$@"' sh doctor
+```
+
+Add the login in the image rather than at start if the container's root filesystem is
+read-only. The kernel takes the two capabilities out of its ambient set at start and
+raises them only around a spawn that switches, so other children, deterministic stations
+and gate critics included, start with none. The one exception is a deterministic station that
+declares `worker.switch_caps: keep` (next section). They stay in the kernel's permitted and
+inheritable sets; a child without `run_as` that executed a file carrying inheritable file
+capabilities could still gain them. The engine image has no such file: `getcap -r /`, run
+after installing `libcap2-bin` (the image does not ship it), lists none. The bounding set above limits the worst case to those two.
+`scripts/run-as-container-test.sh` runs the run_as tests in the engine image this way, and
+CI runs it with `CONDUIT_REQUIRE_RUN_AS=1`, so a missing prerequisite fails the job instead
+of skipping.
+
+## A deterministic station that switches users itself (`switch_caps`)
+
+Since the kernel lowers `CAP_SETUID` and `CAP_SETGID` from its ambient set at start, a
+deterministic station inherits neither. A station whose own command switches users, for
+example `setpriv --reuid=<login> --regid=<login> --clear-groups --inh-caps=-all
+--ambient-caps=-all -- <untrusted child>`, then fails with `setresuid failed: Operation not
+permitted`, and under `no_new_privs` it has no way to get them back. Such a station declares
+it ([#191](https://github.com/theaiteam-dev/conduit/issues/191)):
+
+```yaml
+- id: sandbox
+  worker:
+    kind: deterministic
+    command: setpriv
+    args: [--reuid=conduit-agent, --regid=conduit-agent, --clear-groups,
+           --inh-caps=-all, --ambient-caps=-all, --no-new-privs, --, run-tool]
+    switch_caps: keep
+```
+
+`keep` is the only value. The loader rejects the key on any station that is not a
+deterministic station running its command (a harness child switches with `run_as`; a rank
+station's command never runs) and on a platform that is not Linux, naming the station.
+`conduit explain` shows `switch_caps=keep` on the station, so a reader of the flow sees which
+station holds the power.
+
+**How the grant reaches one child.** The spawn of a keyed station is made inside
+`withSwitchCapabilities`, the same helper the `run_as` switch uses: both capabilities are raised
+into the ambient set of the kernel thread that spawns, `Bun.spawn` creates the child, and both
+are lowered again before the call returns. The raise, the spawn and the lower are one
+synchronous call, so nothing else runs on that thread between the raise and the lower. Ambient
+capabilities belong to the thread that raised them, so a child started from any other thread
+never inherits them. A keyed station is never sent to the worker pool, whose processes start without them. The container suite starts a second deterministic station, a
+harness child through the harness spawn path, and a transform call while a keyed station runs,
+and each shows `CapAmb` zero.
+
+**What the station's process holds.** `CAP_SETUID` and `CAP_SETGID` in its ambient,
+permitted and effective sets. Its inheritable and bounding sets are the kernel's, and it keeps
+`no_new_privs` when the kernel has it. Beyond the kernel's own permitted and inheritable sets,
+it holds only the two capabilities above; its ambient set holds them although the kernel's does not.
+
+**What it is trusted with.** The station can become any user, root included; with the
+recommended `--bounding-set=-all,+setuid,+setgid`, a process that becomes root holds at most
+those two capabilities. It runs as the kernel's user until it switches, with everything that
+user can read and write. Its own code is responsible for dropping both capabilities before it
+starts anything untrusted. For a station that runs as a non-root user, `setpriv
+--inh-caps=-all --ambient-caps=-all` does that, and `--no-new-privs` stops the child gaining
+any back. That recipe is not enough for a station that is root: an exec as root takes the new
+permitted set from the bounding set, which still holds both, so a root station must switch to
+a non-root user before it execs anything untrusted (a switch to a non-root uid clears the
+permitted and effective sets, unless the process set `PR_SET_KEEPCAPS` first, which keeps the
+permitted set across the switch; the station's code must not set it). A keyed station that execs an untrusted program without
+dropping them hands that program the power to become any user. Put the key on
+as few stations as possible, and keep their commands fixed in the flow.
+
+**Ending what the station starts.** A deterministic station gets a cgroup when the host has one,
+and at a timeout the kernel ends everything in it with `cgroup.kill`, whatever user a process runs
+as. Without cgroup containment only the process-group kill is left: a descendant that switched to
+another user cannot be signalled by the kernel's user, the failed signal is ignored, and that
+process outlives the station and its timeout. The key is still accepted there, because the
+deployments it is for include hosts with no delegated cgroup. The station's own code must end
+what it starts as another user, or the deployment must provide cgroup containment. `conduit
+doctor <flow>` keeps `switch-caps` ok in that case and adds a notice saying so.
+
+**When the kernel does not hold them.** Before the first attempt, and before an effectful
+station writes its outbox intent, the executor checks that the kernel holds both in its
+permitted and inheritable sets. Otherwise the card holds with a sentence naming the station and
+what is missing, and no attempt is spent. A raise that still fails at the spawn holds the card
+the same way and discards the unfired intent. `conduit doctor <flow>` adds a `switch-caps`
+probe when a station declares the key: Linux, both capabilities held, and a child started with
+them raised holds both in its ambient set. Grant the capabilities as for `run_as` above.
 
 ## The child's configuration surface
 
@@ -726,6 +953,221 @@ What isolation does **not** fence, stated so the claim stays narrow:
   `OPENCODE_AUTH_CONTENT`. A credential the child refreshes is not written back to the
   operator's `auth.json`.
 
+## Keyed sessions on `agent-sdk`
+
+A station with `worker.session.key` (issue #180, `agent-sdk` only) continues one Claude
+Code session per key across invocations. The kernel keeps two things per key:
+
+- **The session id**, in the state DB table `harness_sessions`, keyed by flow name,
+  station id and the key's resolved values. The same row holds the lease that lets only
+  one invocation use a key at a time.
+- **The session's files**, next to the state DB in `harness-sessions/<hash>/`, where
+  `<hash>` is the first 32 hex digits of the SHA-256 of the flow, station and key.
+  `key.json` in that directory names the flow, station and key it belongs to, so an
+  operator can find a key's files without computing the hash. `session/projects/<cwd
+  slug>/` holds the transcript, `<id>.jsonl`, and the `<id>/` directory of its subagent
+  transcripts, as Claude Code writes them. Nothing else from the config dir is kept:
+  no credentials, settings, plugin or account state.
+
+**Who can read them.** Directories are created mode 0700 and files 0600, owned by the
+kernel's OS user. Any process running as that user can read them, which includes every
+harness child: a transcript holds the whole conversation, including tool output, so
+whatever a call read (file contents, command output, an echoed secret) is on disk until
+the key is dropped. During a keyed call the kernel copies the key's `projects/` tree
+into the call's run-scoped `CLAUDE_CONFIG_DIR`, so the child reads its own session there,
+and copies the transcript back when the call ends; the run-scoped dir is deleted as for
+any isolated call. A keyed call always gets a run-scoped config dir, whatever
+`CONDUIT_HARNESS_AGENT_SDK_ISOLATE_CONFIG` says, so it loads no operator plugin, user
+agent, user settings or user `CLAUDE.md`. Under `run_as` the files are the login's
+instead; see [Keyed sessions under `run_as`](#keyed-sessions-under-run_as).
+
+**What resuming carries.** A resumed session replays every earlier turn for the key.
+Text a previous call took in, such as an issue body, is part of every later call's
+context until the key is dropped; it is not re-checked by the gate, which sees tool
+calls, not context. Size and cost grow with the transcript: the `usage` event's
+`contextTokens` reports the last request's context size, so a flow can watch it.
+
+A re-invoked call sends its prompt again into the resumed session. After a rate-limit
+park, the session already holds the parked attempt's prompt and whatever the model did
+before the cap, and the re-invocation adds the same prompt as a new turn. The same holds
+for a retry after a failed attempt, since a failed call's session is kept too. Write a
+keyed station's prompt so that seeing it twice in a row is harmless, for example by
+saying what to do when the work is already done.
+
+**Lost and refused sessions.** When the stored transcript is missing, or the CLI refuses
+the resume ("No conversation found with session ID"), the call starts a fresh session,
+journals a `lifecycle session-lost` event and continues; the new id replaces the old.
+When the kernel cannot keep a call's session (the copy back failed, or the config dir
+held no regular transcript for the reported id), it journals `lifecycle session-not-kept`
+after the call's `end`; the stored session stays as it was, so the key's next call
+resumes the older one, and the call's own outcome does not change.
+
+**Links in the config dir.** The child writes the run-scoped config dir, so the kernel
+treats every path in it as untrusted. Both copies keep only regular files and real
+directories: entries are inspected with `lstat`, files are opened with `O_NOFOLLOW` and
+checked on the open descriptor, and a symlink, FIFO, socket or device is skipped, never
+followed. A transcript that is not a regular file counts as no transcript. Modes are set
+only on the copies the kernel creates. One race remains: a directory can be swapped for a
+link between its `lstat` and the read of its entries, because Node has no `openat` walk;
+it needs a process of the child's still running after the call, which containment kills
+except for a `setsid` descendant under the process-group fallback. The copies under
+`run_as` do not have this race (below).
+
+**How a resumed call is billed.** On `--resume` the CLI reports `modelUsage` and
+`total_cost_usd` as the whole session's running totals, earlier invocations included. The
+kernel stores a billing baseline, `baseline.json` (0600, read back under the same no-link
+rule and parsed as untrusted), beside the transcript and replaced in the same rename: what
+it has billed for the session so far. A resumed call is billed the reported totals minus
+the baseline, per model and token class and for cost, floored at zero; a model new to the
+session is billed in full. The baseline sits in the key's directory, which a harness child
+running as the same OS user can write: a serial child that rewrites it can lower or raise
+what the next resumed call is billed, so a keyed session's budget figures are not
+tamper-proof against the child. A fresh session, including the one after `session-lost`, starts
+from zero. A call that ends without a result message (a park, a timeout, a crash) reported
+nothing and is billed nothing, and it leaves the baseline as it was, so the next resumed
+call's difference includes what the interrupted turn spent. A resumed call with no readable
+baseline journals `lifecycle session-baseline-missing` and is billed its own requests (each
+assistant message's usage, once per request), which leaves out the side-task requests only
+`modelUsage` reports; its cost is the reported total scaled by its share of the reported
+tokens. The returned usage, the budget folds and the journaled usage event all get the
+billed figure. The baseline never enters the child's config dir.
+
+The CLI restores a session's totals on `--resume` from a cost entry it writes into the
+transcript, and the transcript is the child's: a child that rewrites or truncates it
+between calls lowers the totals the next resumed call reports. When a resumed call's
+reported cost, or any token class or cost of a model the baseline holds, is below the
+baseline, or a model of the baseline is missing, the baseline does not describe the
+session. The call is billed its own requests, as when the baseline is missing, and
+journals `lifecycle session-totals-backwards`; its result's totals become the next
+baseline. This holds with and without `run_as`. It does not catch a rewrite that leaves
+every total at or above the baseline: a child with a write tool or a shell can raise the
+restored totals to just under what an honest call would report. The call is then billed the
+raised total minus the baseline, which can be near zero, so it is under-billed by up to its
+own spend. A station whose child has no write
+tool and no shell is not exposed. Tracked in issue #190.
+`conduit session drop <flow> <station> <key part>...` removes a key's id and files, and
+is refused while an invocation holds the key.
+
+### Keyed sessions under `run_as`
+
+Under `run_as` the call's run-scoped config dir belongs to the login, mode 0700, so the
+kernel can neither copy a transcript out of it nor stage one into it (issue #182). The
+key's files then live in a directory the login owns, and a helper the kernel starts as the
+login moves them. The key's directory gains two entries:
+
+| Path | Owner | Mode | Holds |
+|------|-------|------|-------|
+| `harness-sessions/` and `harness-sessions/<hash>/` | kernel | 0700 | as above |
+| `<hash>/run-as/` | kernel, group = the login's primary group | 0710; 01730 while a login's directory is made or removed | one directory per login |
+| `<hash>/run-as/<uid>/` | the login | 0700 | `session/projects/<cwd slug>/<id>.jsonl` and `<id>/`, files 0600, directories 0700 |
+| `<hash>/run-as-baseline.json` | kernel | 0600 | the billing baseline |
+
+The login's directory is made by the same function that makes every other directory a
+`run_as` child writes, as the login, before the call and while the key's lease is held. A
+directory that cannot be made (the kernel's user is not in the login's group, or the
+helper cannot run) holds the card with a sentence naming the login, and `conduit doctor`
+checks it beforehand. An entry already at `run-as/<uid>` that is a symlink, not a
+directory, or another user's is refused before anything runs as the login, so nothing
+acts on what a link points at, and the card holds with the same sentence.
+
+**How the files move.** The helper is `src/worker/run-as-session-helper.ts`, run by the
+kernel's `bun` through the same switch as the child, with its working directory set to
+`<hash>/run-as/`. The directory change is made before the switch, so the helper starts
+inside a directory the login can search but could not reach by name: every directory above
+it is the kernel's, mode 0700. Before it opens anything the helper makes itself
+non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`), which closes its `/proc/<pid>/cwd` and
+`/proc/<pid>/fd/` to other processes of the login, and it refuses to run if that fails.
+`execve` makes a process dumpable again, so the time Bun takes to start and load the
+helper, before that call, stays open. Before the call it copies the stored session into the
+config dir; after the call, on every path, it copies the session the CLI reported into a
+new `session.new-*` and renames it into place. The kernel reads nothing from inside the
+login's directory, and nothing from the helper but its exit status: staged, kept, no
+session, or failed.
+
+**Links.** A child of the same login can write the config dir while the helper copies out
+of it (it sits in the OS temp dir), and can reach the login's directory through a
+descriptor to `run-as/` (below). The helper therefore opens every entry with
+`O_NOFOLLOW` through its parent's descriptor (`/proc/self/fd/<parent>/<name>`), checks it
+on the descriptor it got, lists and enters directories only through descriptors, and
+creates every copy through the destination's descriptor with `O_EXCL`, as the owned-path
+grant does. A symlink, FIFO, socket or device is skipped, never followed, and so is a
+directory swapped for a link between the helper's look and its open. The kernel never
+opens a path inside the login's directory.
+
+**Who can read a kept session.** The login, and therefore every child run as that login.
+That includes children of other stations, other flows and other keys that run as the same
+login: two stations that share a login and hold different keys can each read the other's
+kept session. A process of the login can open the call's config dir in the OS temp dir
+while the call runs. It can also open `/proc/<pid>/cwd` of a session helper in the moment
+between the helper's start and its `prctl` call, and so get a descriptor to `run-as/` that
+it can keep after the helper exits. With that descriptor it reaches `run-as/<uid>/` of its
+own login at any time, not only while a helper runs. Give a station whose sessions must
+stay apart its own login. The kernel's user can see that the login's directory exists and
+remove it as the login, and cannot read inside it. A third user can read none of it:
+`harness-sessions/` and `<hash>/` are the kernel's, mode 0700, and `run-as/<uid>/` is the
+login's, mode 0700; a second login sharing the key holds no group on another login's
+directory.
+
+**What a login can do to `run-as/`.** It has no path to it: `harness-sessions/` and `<hash>/`
+are the kernel's, mode 0700, so it reaches `run-as/` only through a descriptor it kept (see
+above). Through that descriptor it can search the directory, and it cannot list it, or
+rename or remove its own directory there. It can also add entries while the directory is
+open (01730) to its group, which is while its own login's directory is made and while
+`session drop` removes that login's directory from `run-as/`; at any other time the group
+cannot write. Every member of the login's primary group has the same access to the open directory. The
+kernel's user is itself a member of that group, so the group always has a second member; a
+member alone reaches nothing: no path leads to `run-as/` for anyone but the kernel's user,
+and a process of the login can get a descriptor to it only through the helper's `/proc`
+window described above. A group member that is not the login cannot, because dereferencing
+another process's `/proc/<pid>/cwd` is a ptrace access check (`PTRACE_MODE_READ_FSCREDS`,
+proc_pid_cwd(5)) that a different uid fails without `CAP_SYS_PTRACE`. Keep the group free of other
+accounts all the same (see the `run_as` section above).
+It cannot rename or remove another user's entry (the sticky bit). An entry it adds under a
+uid name is refused when that login's next call prepares its directory, so the call holds
+with a sentence: a login can stop another login that shares a key from keeping a session
+under it, until the key is dropped. It cannot make the kernel follow a link or read
+anything: the kernel opens no path inside `run-as/` but the directory itself. It takes
+`lstat` of the entries there, to refuse a link or another user's entry under a uid name, and
+opens nothing it finds. `session
+drop` removes every entry that is not the kernel's as its owner.
+
+**Billing under `run_as`.** The baseline stays the kernel's, in `run-as-baseline.json`
+beside the login's directory, so a child cannot rewrite it. It is written before the
+helper's copy and moved into place only after the copy is in place. A helper that ends with
+anything but success or "no session" (a non-zero exit, a signal, a spawn error) leaves the
+kernel unable to tell whether the new session was installed, so the kernel removes the
+baseline too: the next resumed call journals `lifecycle session-baseline-missing` and is
+billed its own requests, which is right whether or not the swap happened. The child cannot
+write the baseline. The transcript is still the login's, and the CLI restores the totals it
+reports from it, so a child can lower them (caught, and billed from the call's own
+requests, as described above) or raise them to just under what an honest call would report
+(not caught; issue #190). Every other billing rule above is unchanged.
+
+**Failures.** A stage that fails partway is removed by the helper (and again by the
+kernel, as the login, if the helper died first), and the call starts a fresh session with
+`lifecycle session-lost`. A keep that fails journals `lifecycle session-not-kept` and removes
+the baseline, because the stored session may or may not be the new one; the call that
+follows resumes with `session-baseline-missing`. Neither changes the call's outcome.
+Neither copy has a size limit, in either direction, and the login's directory is on the
+state DB's filesystem; a bound is tracked with issue #188.
+
+**Turning `run_as` on or off, or changing the login.** A session is kept where the mode it
+ran in keeps it: by the kernel in `<hash>/session/` without `run_as`, and in
+`<hash>/run-as/<uid>/` with it. The other mode does not look there, so the first call
+after `run_as` is turned on or off for a station, or after its login changes, starts a
+fresh session with `lifecycle session-lost`, and the new session's id replaces the stored
+one. Nothing is migrated, and nothing throws. The files of the earlier mode or login stay
+until the key is dropped.
+
+**Dropping.** `conduit session drop` removes every entry under `run-as/` that is not the
+kernel's as the login that owns it, whatever its name or type (`rm -rf` as that login
+removes a link, not what it points at), then the rest of the key's directory. It reads
+`run-as/` again after each pass, and fails with a sentence if entries are still appearing
+after four. That needs `CAP_SETUID` and `CAP_SETGID`,
+as the kernel has; a `session drop` run without them fails and keeps the stored id. A key
+with more than one login's directory can lose some of its files before a removal fails, so
+the message says some files may already be gone and asks for the drop to be run again.
+
 ## Network posture: full egress in v1
 
 **Harness stations have full network egress in v1.** This is stated plainly, not implied
@@ -792,3 +1234,6 @@ has the full rules.
   to the containment profile above.
 - Treat the container's network policy as the place to restrict egress if your deployment
   requires it — the kernel does not do this for you in v1.
+- On Linux, set `CONDUIT_HARNESS_USER` (or `worker.run_as`) so harness children run as a
+  second user, separate from the kernel and its files. See
+  [Running the child as another user](#running-the-child-as-another-user-run_as).

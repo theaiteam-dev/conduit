@@ -234,6 +234,15 @@ user or CI consumer actually sees, not internal implementation details.
   budget. A fifth case checks that a `setsid` sleeper spawned by the CLI is
   dead after the run, with the same cgroup skip and require logic as
   `harness-idle-timeout.test.ts`.
+- `agent-sdk-session.test.ts`: a keyed `agent-sdk` session (issue #180)
+  across five `conduit run`s of a station with `session.key`. fake-claude-sdk
+  keeps its transcript under `$CLAUDE_CONFIG_DIR/projects/` and resumes it on
+  `--resume=<id>`. The second run with the same key resumes the first run's
+  session and sees its prompt; another key starts fresh; after the stored
+  transcript is deleted, the next run starts fresh, `journal inspect` prints
+  `lifecycle session-lost` and the run completes; after `conduit session
+  drop`, the key starts fresh. Every call ran in a run-scoped config dir,
+  removed after its run, with `--setting-sources=`.
 - `landlock-overlap.test.ts`: Landlock write confinement of overlapped
   harness calls (issue #122, ADR-0013) on the `agent-sdk` adapter, under
   `conduit run --concurrency 3`. A deterministic station fans out to three

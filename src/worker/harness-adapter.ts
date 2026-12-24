@@ -24,6 +24,7 @@ import type { HarnessAdapterConfigDef } from './harness-config';
 import type { HarnessEventSink } from './harness-events';
 import type { HarnessToolGate } from './harness-gate';
 import type { HarnessCommand, HarnessRunnerConfig, HarnessSpawnResult } from './harness-runner';
+import type { RunAsSpec } from './run-as';
 
 /** A declared input mounted into the harness invocation's working directory. */
 export interface MountedInput {
@@ -58,6 +59,8 @@ export interface HarnessInvocation {
    * not.
    */
   declaredOutputs?: ProducedOutput[];
+  /** Declared fields for opt-in Agent SDK StructuredOutput. */
+  outputFields?: import('../types/kernel').StationOutputField[];
   /** Tools allowlist honoured by adapters that can restrict tools. */
   tools: string[];
   /** Wall-clock timeout bound in milliseconds. */
@@ -108,6 +111,43 @@ export interface HarnessInvocation {
    * set, and must not start the process at all if it cannot.
    */
   confinement?: HarnessWriteConfinement;
+  /**
+   * Run the harness child as this user (issue #181), resolved by the executor
+   * from the station's `worker.run_as` or the adapter's engine default. Set
+   * only for an adapter with `canRunAs`. The adapter switches inside its own
+   * spawn, gives the child that user's HOME, creates every run-scoped dir the
+   * child writes as that user, and must not start the process at all if it
+   * cannot.
+   */
+  runAs?: RunAsSpec;
+  /** Operator-defined service name, never its values. */
+  service?: string;
+  /** Keep echoed bindings out of declared files collected after this or a later retry. */
+  onServiceGuard?: (contains: (value: unknown) => boolean) => void;
+  /**
+   * A keyed session to continue (issue #180). Set by the executor only for a
+   * station that declares `worker.session`, which the loader allows only on
+   * `agent-sdk`. Absent: a fresh session whose files are deleted with the call.
+   */
+  session?: HarnessSessionBinding;
+}
+
+/** What the executor hands an adapter for a keyed session (issue #180). */
+export interface HarnessSessionBinding {
+  /**
+   * The key's directory (harness-session-store.ts `harnessSessionDir`), which
+   * exists. The adapter copies the stored session in from it before the call
+   * and the call's session back to it afterwards.
+   */
+  storeDir: string;
+  /** The session id stored for the key. Absent: start a fresh session. */
+  resumeId?: string;
+  /**
+   * Called once, when the call ends on any path (success or throw), with the
+   * id of the session whose files are now in `storeDir`. Not called when the
+   * call produced no session the store could keep.
+   */
+  onSessionId(id: string): void;
 }
 
 /** What the executor grants a confined call (issue #122). */
@@ -295,6 +335,19 @@ export interface HarnessAdapter {
    */
   readonly canConfineWrites?: boolean;
   /**
+   * Static capability flag (issue #181): whether this adapter honours
+   * `HarnessInvocation.runAs`. Absent means false, and the loader rejects
+   * `worker.run_as` on a station that uses it, naming the adapter.
+   */
+  readonly canRunAs?: boolean;
+  /**
+   * Engine-default run_as login for this adapter's calls (issue #181), from
+   * `CONDUIT_HARNESS_USER`. A station's own `worker.run_as` wins, as for model.
+   */
+  readonly runAs?: string;
+  /** Login pinned by the operator for a configured service. */
+  serviceLogin?(name: string): string | undefined;
+  /**
    * Per-list expressibility negotiation (the original per-list tool-expression work): can this adapter enforce
    * THIS specific allowlist? Adapters whose containment surface is a
    * capability lattice rather than a per-tool-name flag (codex-exec's OS
@@ -420,6 +473,12 @@ export interface HarnessAdapterDefinition {
   readonly canGatePerCall?: boolean;
   /** Write-confinement capability passthrough (issue #122) — see HarnessAdapter.canConfineWrites. */
   readonly canConfineWrites?: boolean;
+  /** run_as capability passthrough (issue #181) — see HarnessAdapter.canRunAs. */
+  readonly canRunAs?: boolean;
+  /** Engine-default run_as login (issue #181) — see HarnessAdapter.runAs. */
+  readonly runAs?: string;
+  /** Login pinned by the operator for a configured service. */
+  serviceLogin?(name: string): string | undefined;
   /** Per-list expressibility passthrough (the original per-list tool-expression work) — see HarnessAdapter.canExpressTools. */
   canExpressTools?(tools: readonly string[]): boolean;
   readonly envAllowlist: readonly string[];
@@ -443,6 +502,7 @@ export interface HarnessDefinitionRegistry {
 }
 
 interface ShippedAdapterFactoryConfig {
+  services?: HarnessAdapterConfigDef['services'];
   projectRoot: string;
   envAllowlist: string[];
   command?: string;
@@ -450,6 +510,7 @@ interface ShippedAdapterFactoryConfig {
   agent?: string;
   pluginDirs?: string[];
   isolateConfig?: boolean;
+  runAs?: string;
   run?: (cmd: HarnessCommand, config: HarnessRunnerConfig) => Promise<HarnessSpawnResult>;
   probe?: () => Promise<BinaryProbe>;
 }
@@ -460,10 +521,11 @@ interface ShippedAdapterFactoryConfig {
  * word, so the registry rejects the combination instead (issues #28, #29).
  */
 const ADAPTER_SPECIFIC_OPTIONS: ReadonlyArray<{
-  field: 'agent' | 'pluginDirs' | 'isolateConfig';
+  field: 'services' | 'agent' | 'pluginDirs' | 'isolateConfig';
   suffix: string;
   adapters: readonly string[];
 }> = [
+  { field: 'services', suffix: 'SERVICES', adapters: ['agent-sdk'] },
   { field: 'agent', suffix: 'AGENT', adapters: ['claude-headless', 'agent-sdk'] },
   { field: 'pluginDirs', suffix: 'PLUGIN_DIRS', adapters: ['claude-headless', 'agent-sdk'] },
   { field: 'isolateConfig', suffix: 'ISOLATE_CONFIG', adapters: ['claude-headless', 'agent-sdk'] },
@@ -541,6 +603,8 @@ export function buildHarnessDefinitionRegistry(
         ...(configDef.agent !== undefined ? { agent: configDef.agent } : {}),
         ...(configDef.pluginDirs !== undefined ? { pluginDirs: [...configDef.pluginDirs] } : {}),
         ...(configDef.isolateConfig !== undefined ? { isolateConfig: configDef.isolateConfig } : {}),
+        ...(configDef.services !== undefined ? { services: configDef.services } : {}),
+        ...(configDef.runAs !== undefined ? { runAs: configDef.runAs } : {}),
         run: deps.run,
         probe: deps.probe,
       });
@@ -548,6 +612,13 @@ export function buildHarnessDefinitionRegistry(
     // Root-independent instance used ONLY to read static identity/caps and to
     // probe the binary — never invoked, so the empty sentinel root is safe.
     const identityAdapter = buildAdapter('');
+    // Issue #181: an engine default the adapter would ignore fails boot, naming it.
+    if (configDef.runAs !== undefined && identityAdapter.canRunAs !== true) {
+      throw new Error(
+        `harness registry: adapter "${configDef.name}" cannot run its child as another user, so ` +
+          `CONDUIT_HARNESS_USER cannot apply to it; remove the adapter or the variable`,
+      );
+    }
 
     const definition: HarnessAdapterDefinition = {
       name: configDef.name,
@@ -555,6 +626,9 @@ export function buildHarnessDefinitionRegistry(
       canRestrictTools: identityAdapter.canRestrictTools,
       ...(identityAdapter.canGatePerCall !== undefined ? { canGatePerCall: identityAdapter.canGatePerCall } : {}),
       ...(identityAdapter.canConfineWrites !== undefined ? { canConfineWrites: identityAdapter.canConfineWrites } : {}),
+      ...(identityAdapter.canRunAs !== undefined ? { canRunAs: identityAdapter.canRunAs } : {}),
+      ...(identityAdapter.serviceLogin && { serviceLogin: identityAdapter.serviceLogin }),
+      ...(identityAdapter.runAs !== undefined ? { runAs: identityAdapter.runAs } : {}),
       envAllowlist: [...configDef.envAllowlist],
       command: configDef.command,
       probeBinary: () => identityAdapter.probeBinary(),
@@ -638,6 +712,9 @@ export function bindHarnessDefinitionsForIntrospection(
         canRestrictTools: def.canRestrictTools,
         ...(def.canGatePerCall !== undefined ? { canGatePerCall: def.canGatePerCall } : {}),
         ...(def.canConfineWrites !== undefined ? { canConfineWrites: def.canConfineWrites } : {}),
+        ...(def.canRunAs !== undefined ? { canRunAs: def.canRunAs } : {}),
+        ...(def.serviceLogin && { serviceLogin: def.serviceLogin }),
+        ...(def.runAs !== undefined ? { runAs: def.runAs } : {}),
         // Load-time validation judges per-list expressibility (the original per-list tool-expression work), so
         // the introspection binding must carry it — omitting it here would
         // silently demote a lattice adapter back to its conservative boolean.
@@ -675,6 +752,10 @@ export interface FakeHarnessAdapterConfig {
   canGatePerCall?: boolean;
   /** Write-confinement capability fake (issue #122); absent = cannot confine. */
   canConfineWrites?: boolean;
+  /** run_as capability fake (issue #181); absent = cannot switch users. */
+  canRunAs?: boolean;
+  /** Engine-default run_as login fake (issue #181). */
+  runAs?: string;
   /** Per-list expressibility fake (the original per-list tool-expression work); absent = boolean-only adapter. */
   canExpressTools?: (tools: readonly string[]) => boolean;
   binaryPresent?: boolean;
@@ -691,6 +772,8 @@ export function makeFakeHarnessAdapter(config: FakeHarnessAdapterConfig = {}): {
     canRestrictTools = true,
     canGatePerCall,
     canConfineWrites,
+    canRunAs,
+    runAs,
     canExpressTools,
     binaryPresent = true,
     results = [],
@@ -703,6 +786,8 @@ export function makeFakeHarnessAdapter(config: FakeHarnessAdapterConfig = {}): {
     canRestrictTools,
     ...(canGatePerCall !== undefined ? { canGatePerCall } : {}),
     ...(canConfineWrites !== undefined ? { canConfineWrites } : {}),
+    ...(canRunAs !== undefined ? { canRunAs } : {}),
+    ...(runAs !== undefined ? { runAs } : {}),
     ...(canExpressTools !== undefined ? { canExpressTools } : {}),
     async probeBinary(): Promise<BinaryProbe> {
       return { present: binaryPresent };
