@@ -11,6 +11,8 @@ historical context, not public releases or public repository history.
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-25
+
 ### Added
 
 - `conduit listen` resumes interrupted ingress runs at startup and on each
@@ -501,7 +503,8 @@ historical context, not public releases or public repository history.
 - Added a locally verified, model-free README quickstart and a decision guide
   comparing Conduit with Temporal, n8n, and LangGraph.
 
-[Unreleased]: https://github.com/theaiteam-dev/conduit/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/theaiteam-dev/conduit/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/theaiteam-dev/conduit/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/theaiteam-dev/conduit/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/theaiteam-dev/conduit/compare/v1.1.2...v2.0.0
 [1.1.2]: https://github.com/theaiteam-dev/conduit/compare/v1.1.1...v1.1.2
