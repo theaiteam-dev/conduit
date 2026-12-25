@@ -2138,9 +2138,11 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
         `).all(runId) as Array<{ card_id: string; station: string; attempt: number }>;
         for (const hold of repaired) {
           if (result.flow.stations[hold.station]?.kind !== 'subflow') continue;
-          state.query(`UPDATE cards SET status = 'ready', lane = ?, attempt = ?
-                       WHERE run_id = ? AND id = ? AND lane = 'hold' AND status = 'held'`)
-            .run(hold.station, hold.attempt, runId, hold.card_id);
+          // A stale hold cannot rewind an attempt or authorize a different child.
+          const restored = state.query(`UPDATE cards SET status = 'ready', lane = ?, attempt = ?
+                       WHERE run_id = ? AND id = ? AND lane = 'hold' AND status = 'held' AND attempt <= ?`)
+            .run(hold.station, hold.attempt, runId, hold.card_id, hold.attempt);
+          if (!restored.changes) continue;
           state.query('DELETE FROM subflow_holds WHERE run_id = ? AND card_id = ?').run(runId, hold.card_id);
         }
       }).immediate());
@@ -3358,7 +3360,6 @@ export function buildProductionDeps(): CliDeps {
       if (seconds <= 0) return { ok: false, interrupted: true, error: 'parent deadline reached' };
       invocation = { ...invocation, budgetWallClockSeconds: seconds };
     }
-    const holder = peekRunLeaseHolder(db, runId);
     const input = invocation.seedPath === undefined ? {} : { file: invocation.seedPath };
     const fingerprint = computeFingerprint(resolve(invocation.flowPath), input, invocation.projectRoot);
     const child = db.getRun(runId);
@@ -3385,7 +3386,17 @@ export function buildProductionDeps(): CliDeps {
       }).immediate());
       if (completed) return { ok: true, interrupted: false };
     }
-    const interrupted = holder !== null && getRunState(db, runId).status === 'halted';
+    // Read the verdict and lease from the same snapshot. A clean halt
+    // released its lease. A fresh child could repeat effects or exceed
+    // the original budget. A racing driver must also keep ownership.
+    const { status, holder } = db.getStateDb().transaction(() => ({
+      status: getRunState(db, runId).status,
+      holder: peekRunLeaseHolder(db, runId),
+    }))();
+    if (status === 'held' || status === 'running' || (status === 'halted' && !holder)) {
+      return { ok: false, interrupted: true, error: 'child stopped for manual review' };
+    }
+    const interrupted = status === 'halted';
     if (interrupted && runFlowVersion(db, runId) === null) {
       return { ok: false, interrupted, error: 'child flow version is unknown' };
     }

@@ -598,8 +598,10 @@ the run before using it. A manual resume resets the count. Older databases
 may only have a shared version pin. Check the flow and resume those runs
 manually to establish their per-run versions.
 
-If a child needs review, the parent status reads `held`. Inspect both
-runs. Reconcile any uncertain effects and complete the original child.
+If a child needs review, the parent status reads `held`. This includes
+a child that halted with unfinished work and released its lease before
+the parent resumed. Inspect both runs. Reconcile any uncertain effects
+and complete the original child.
 Then run `conduit resume <parent-flow> --run <parent-id>`. The parent
 rechecks that specific child before continuing. A bare resume checks all
 selected flow versions before driving the first run. A new pass also

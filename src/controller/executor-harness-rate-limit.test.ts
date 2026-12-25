@@ -623,6 +623,24 @@ describe('issue #7 — a cap on the REWORK invocation parks the card (real adapt
 // Issue #7 — a run that cannot afford to wait out the cap halts as PARKED.
 // ---------------------------------------------------------------------------
 
+for (const effectful of [false, true]) {
+  it(`a rate-limit ${effectful ? 'hold' : 'park'} preserves the interrupted resume count`, async () => {
+    db = openDb();
+    db.insertRun({ run_id: DEFAULT_RUN_ID, flow: 'test', status: 'running', input_fingerprint: 'fp' });
+    db.getStateDb().exec('UPDATE runs SET resume_attempts = 2');
+    const { adapter } = makeScriptedHarness(rateLimited());
+    const registry = createHarnessRegistry([adapter]);
+    const flow = writeHarnessFlow(projectDir, registry, { ...HALT_AT_FIRST_GATE, effectful });
+    seedCoderCard(db);
+
+    await run(flow, registry, virtualClock(1000));
+
+    expect(getCard(db)?.status).toBe(effectful ? 'held' : 'ready');
+    if (!effectful) expect(releaseAtOf(db)).toBeGreaterThan(1000);
+    expect(db.getStateDb().query('SELECT resume_attempts FROM runs').get()).toEqual({ resume_attempts: 2 });
+  });
+}
+
 describe('issue #7 — the andon halt during a rate-limit park is reported as parked', () => {
   it('names the gate on stderr as ISO-8601 UTC and leaves the card exactly as parked', async () => {
     db = openDb();

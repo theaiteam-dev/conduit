@@ -857,3 +857,20 @@ it('reconciles the final child commit after a crash before the verdict', () =>
     expect(result.outcome).toBe('done');
     expect(deps.db.getRun('child')?.status).toBe('done');
   }));
+
+for (const status of ['ready', 'held'] as const) {
+  it(`a previously halted child with a ${status} card and no holder requires manual review`, () =>
+    withSubflowDeps(async deps => {
+      const path = '/child.yaml';
+      deps.db.insertRun({ run_id: 'child', flow: path, input_fingerprint: computeFingerprint(path, {}, '/'),
+        status: 'halted', outcome: 'halted', project_root: '/' });
+      deps.db.insertCard({ run_id: 'child', id: 'c', lane: 'work', status, parent_id: null,
+        wave: 0, attempt: 0, owned_paths: [], rework_count: 0 });
+      const result = await deps.runSubflow!({
+        runId: 'child', flowPath: path, projectRoot: '/', parentStation: 'station', parentRunId: 'parent',
+      });
+      expect(result.outcome).toBe('held');
+      if (result.outcome === 'held') expect(result.reason).toContain('manual review');
+      expect(deps.db.getCard('child', 'c')?.status).toBe(status);
+    }));
+}

@@ -481,16 +481,16 @@ stations:
 `);
   db.insertRun({ run_id: 'parent', flow: parentPath, input_fingerprint: 'fp', status: 'halted' });
   const state = db.getStateDb();
-  for (const id of ['finished', 'busy', 'unfinished', 'failed']) {
+  for (const id of ['finished', 'busy', 'unfinished', 'failed', 'advanced']) {
     seedRun(id);
     db.insertCard({
       run_id: 'parent', id, parent_id: null, lane: 'hold', status: 'held',
-      attempt: 3, wave: 0, owned_paths: [], rework_count: 0,
+      attempt: id === 'advanced' ? 3 : 1, wave: 0, owned_paths: [], rework_count: 0,
     });
     state.query("INSERT INTO subflow_holds (run_id, card_id, station, child_run_id, attempt) VALUES ('parent', ?, 'child', ?, 2)")
       .run(id, id);
   }
-  state.exec("UPDATE runs SET status = 'done', outcome = 'complete' WHERE run_id IN ('finished', 'busy')");
+  state.exec("UPDATE runs SET status = 'done', outcome = 'complete' WHERE run_id IN ('finished', 'busy', 'advanced')");
   state.exec("UPDATE runs SET status = 'done', outcome = 'failed' WHERE run_id = 'failed'");
   state.query("UPDATE runs SET holder_pid = ? WHERE run_id = 'busy'").run(process.pid);
   const claim = JSON.stringify({ id: 'test', parked: false, holderPid: process.pid, holderStartTime: null });
@@ -503,9 +503,10 @@ stations:
     expect(db.getCard('parent', 'finished')?.status).toBe('held');
     expect(await main(argv, makeDeps())).toBe(0);
     expect(db.getCard('parent', 'finished')).toMatchObject({ lane: 'child', status: 'ready', attempt: 2 });
+    expect(db.getCard('parent', 'advanced')).toMatchObject({ lane: 'hold', status: 'held', attempt: 3 });
     for (const id of ['busy', 'failed', 'unfinished']) expect(db.getCard('parent', id)?.status).toBe('held');
     expect(state.query('SELECT card_id FROM subflow_holds ORDER BY card_id').all())
-      .toEqual([{ card_id: 'busy' }, { card_id: 'failed' }, { card_id: 'unfinished' }]);
+      .toEqual([{ card_id: 'advanced' }, { card_id: 'busy' }, { card_id: 'failed' }, { card_id: 'unfinished' }]);
   } finally {
     if (prev === undefined) delete process.env.CONDUIT_RESUME_CLAIM;
     else process.env.CONDUIT_RESUME_CLAIM = prev;
