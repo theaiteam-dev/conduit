@@ -291,6 +291,22 @@ against the matrix.
 A flow is **data**, not code. The same Kernel runs any flow by loading and validating
 its routing.
 
+**Unknown keys fail at load.** Run `conduit explain <flow.yaml>` with the new
+binary before upgrading. The loader reports every unknown key (`UNKNOWN_KEY`)
+with its path and the station name where applicable. For example, move a
+station's `timeout_seconds` under `worker`. Expand YAML merge keys (`<<`)
+explicitly. The [key table](src/flow/load.ts) covers every configuration
+mapping. Authors choose the names inside `worker.params`, `check.critic.params`
+and `channels.ingress.substrate`. The loader checks `skip_when.equals` as a
+scalar value. Child flow errors appear under `SUBFLOW_INVALID`.
+
+Use YAML booleans for `effectful` and `defaults.enforce_owned_paths`. Budget
+limits must be finite numbers greater than zero. Cache weights have their own
+ranges (§8). Deterministic commands always reject shell metacharacters, so
+omit `security.bash.deny_shell_metachars` or set it to `true`.
+`security.network_egress` accepts `allow` and `deny`. Setting `deny` warns at
+load because the engine does not enforce network denial yet (#173).
+
 ### Station kinds (the two axes)
 
 Not every station is the same animal. Each is classified on **two orthogonal axes**, and
@@ -346,20 +362,20 @@ The assembler is `deterministic`+effectful (it publishes). `grep`/`ffprobe` are
 > the first shippable Conduit omitted §7's tool-using surface entirely and still ran a
 > customer's flow end-to-end. Coding-style flows (A(i)-Team) use `harness` stations.
 
-Each station declares its `kind` in `flow.yaml` below (critics are implicitly
-`transform`):
+This routing excerpt shows where each setting belongs. It omits worker
+templates, schemas and the links between stations.
 
 ```yaml
 flow: studio-ad-factory
 project_root: ./campaign-2026
-flow_version: 7                # bumped on any edit, pinned at the start of each pass (§5)
+flow_version: 7                # pinned at the start of each pass (§5)
 
 budgets:
   run:                         # consumption andon (§8)
     wall_clock_minutes: 90
-    max_tokens: 2_000_000
+    max_tokens: 2000000
   per_wave:                    # subtree andon keyed by parent_id — all children of one parent card (rev-1 H3)
-    max_tokens: 400_000
+    max_tokens: 400000
     max_dispatches: 200
   token_weights:               # optional: overrides every adapter's cache weights (§8, ADR-0014)
     cache_read: 0.1            # range 0..1; unset = the billing adapter's default
@@ -384,9 +400,9 @@ stations:
     worker: { kind: transform, role: director, model: gpt-4o }
     wip: 10
     check:
-      kind: gate               # gate | rank | market
-      class: taste             # taste (market-replaceable) | risk (mandatory)
-      critic: { role: prompt-critic, model: gpt-4o }
+      kind: gate               # gate | rank
+      class: taste             # a label for the reviewer
+      critic: { role: prompt-critic, model: gpt-4o, prompt_file: prompts/check.md }
       on_reject: direct        # back-edge target (validated against lane graph)
       rework_cap: 3
       progress_signal: findings_hash   # hash findings, NOT artifact (rev-1 H2)
@@ -394,7 +410,6 @@ stations:
   - id: generate
     worker: { kind: transform, role: image-executor, model: gemini-2.5-flash-image }
     effectful: true            # billed external call → intent log (§5)
-    materialize: on_approval   # JIT: only after the prompt proxy passes
     fan_out: 2                 # variants are the product, not candidates
     inputs:  [brief.json, seed.json]
     outputs: [asset.png]
@@ -405,8 +420,8 @@ stations:
   - id: review
     check:
       kind: rank
-      class: risk              # brand-safety stays hard regardless of signal
-      critic: { role: visual-reviewer, model: gemini-2.5-pro }
+      class: risk              # author label for brand safety
+      critic: { role: visual-reviewer, model: gemini-2.5-pro, prompt_file: prompts/rank.md }
       on_reject: direct        # re-do the prompt, NOT re-materialize (rev-1 L3)
       rework_cap: 2
 
@@ -414,15 +429,12 @@ stations:
     worker: { kind: deterministic, role: assembler }
     fan_in: { policy: quorum, k: 1 }     # proceed if ≥1 of the 2 variants survives (rev-1 C4)
     effectful: true            # publishes the CSV → idempotency key (§5)
-    adapter: meta-ads-csv
 
 terminal_lanes: [done, scrap, hold]
-output:
-  tag_assets: true             # stamp every asset with a stable ID (§13)
 
 security:                      # the Law (§7)
   bash: { allow: ["ffmpeg", "ffprobe"], deny_shell_metachars: true }
-  network_egress: deny         # content-processing workers get no network by default
+  network_egress: deny         # warns at load, enforcement pending (#173)
 ```
 
 **Card scope — `input_scope` / `output_scope` (fan-out children).** By default a
@@ -528,7 +540,8 @@ The loader rejects:
 
 | Code | When |
 |---|---|
-| `INVALID_SKIP_WHEN` | the block is not a mapping; the source is unknown; `field` is missing or empty; `equals` is missing or not a scalar; an unexpected key is present; or a `source: output` station is unknown, not a `transform`, missing the field from its `output_schema`, or not upstream |
+| `UNKNOWN_KEY` | the predicate contains a key outside `source`, `field`, `equals` and `station` |
+| `INVALID_SKIP_WHEN` | the predicate needs a mapping, a known source, a non-empty field and a scalar value. Only an output predicate can name a station, which must be an upstream transform declaring the field in its output schema |
 | `SKIP_WHEN_WITHOUT_NEXT` | the station declares no `next` to skip to |
 | `SKIP_WHEN_OUTPUTS_CONSUMED` | another station lists one of this station's `outputs` in its `inputs`; a skipped station writes none of them |
 | `SKIP_WHEN_ON_REWORK_TARGET` | a `check.on_reject` targets this station; the card would skip again and return to the gate unchanged |
@@ -775,12 +788,12 @@ channels:
     - type: slack
       target: "#campaigns"
       uses: [status, hitl, alerts, delivery]  # any subset
-      hold_timeout_minutes: 30
+      hold_timeout_seconds: 1800
       on_timeout: scrap                        # scrap | proceed_with_findings | escalate; required when hold_timeout is set
 
 stations:
   - id: deliver-photo
-    worker: { kind: transform, ... }
+    worker: { kind: transform, model: editor }
     deliver:
       files: [work/edited.jpg]                 # non-empty; verbatim declared paths
       thread_from: thread_ts                   # optional — substrate field naming the reply thread
@@ -897,11 +910,12 @@ strictly separate (rev-1 H7):
   tool-using surface (§4) — it's cheap and safe by construction.
 
 ### Check archetypes (`check.kind`)
-- **`gate`** — reject until *one* artifact passes (code; the edit plan). Drives
-  convergence.
-- **`rank`** — don't converge to one; *curate/score* a short-list. Terminal is a
-  selection (human via `hold`, or downstream).
-- **`market`** — the real grader is external (clicks, signups, watch-time). Internal
+- **`gate`** (default) requires `critic` and `on_reject`. A rejection returns
+  the card for rework. The findings hash guard always runs, so the only
+  supported `progress_signal` is `findings_hash`.
+- **`rank`** takes exactly one source, a `critic` or `candidates_from` (§4A).
+  A critic on either kind of check requires a non-empty `prompt_file`.
+- **`market`** (planned, rejected at load) — the real grader is external (clicks, signups, watch-time). Internal
   critics become a cheap **pre-filter**; the fitness function lives downstream (§13).
 
 **Model gate critics.** Set `check.critic.params` to pass inference settings
@@ -922,10 +936,13 @@ check:
 ```
 
 ### Check classes (`check.class`)
+
+`class` is a free label for flow authors. It changes no engine behavior.
+Two conventions are common.
+
 - **`taste`** — market-replaceable; thin as the external signal cheapens.
-- **`risk`** — brand / safety / legal / compliance. **Mandatory regardless of signal
-  economics** — the market won't catch an off-brand-but-converting ad in time. Risk
-  gates stay hard even when taste gates go light.
+- **`risk`** — authors keep brand, safety and compliance checks mandatory
+  even when they relax taste checks.
 
 ### The rework loop and its FOUR bounding guards
 The back-edge makes the flow cyclic, not a DAG — DAG engines structurally cannot

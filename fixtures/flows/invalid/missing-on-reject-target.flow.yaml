@@ -42,6 +42,7 @@ stations:
       kind: gate
       class: taste
       critic:
+        prompt_file: ../prompts/critic.md
         role: critic
         model: gpt-4o-mini
       on_reject: ghost_station  # ERROR: 'ghost_station' does not exist

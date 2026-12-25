@@ -233,37 +233,28 @@ CHANGELOG upgrade note.
 
 ### Per-flow binding declaration
 
-In `flow.yaml`, declare `channels.ingress`:
+Declare one `channels.ingress` mapping per flow. A webhook can read a delivery
+ID from a request header.
 
 ```yaml
 channels:
   ingress:
-    - type: webhook
-      route: /webhook/github
-      auth:
-        shared_secret: env:GITHUB_WEBHOOK_SECRET
-      event_id:
-        from: header
-        name: X-GitHub-Delivery
+    type: webhook
+    route: /webhook/github
+    auth: { type: hmac, secret_env: GITHUB_WEBHOOK_SECRET }
+    event_id: { from: header, name: X-GitHub-Delivery }
+```
 
-    - type: slack
-      event_id:
-        from: json_path
-        path: $.event_id
+For Slack Socket Mode the app token authenticates the outbound connection.
 
-    # Slack over Socket Mode — no public HTTPS endpoint required.
-    # The listener opens an OUTBOUND wss connection; auth is the app-level
-    # token, so no `auth` block (request signing never runs on this transport).
-    - type: slack
-      transport: socket            # 'events' (default, webhook) | 'socket'
-      channel: C-STUDIO
-      app_token_env: SLACK_APP_TOKEN   # xapp-…, scope connections:write
-      event_id:
-        from: json_path
-        path: $.event_id
-
-  egress: []  # optional; if omitted, uses global alert channel
-
+```yaml
+channels:
+  ingress:
+    type: slack
+    transport: socket
+    channel: C-STUDIO
+    app_token_env: SLACK_APP_TOKEN
+    event_id: { from: json_path, path: $.event_id }
 ```
 
 ### Event ID derivation
@@ -295,7 +286,8 @@ How does the listener derive a stable `event_id` (used for dedup)?
 
 ```yaml
 auth:
-  shared_secret: env:WEBHOOK_SECRET  # or literal: abc123
+  type: hmac
+  secret_env: WEBHOOK_SECRET
 ```
 
 Verification: HMAC request body signature (algorithm depends on provider; webhook.ts verifies the request matches expected signature).
@@ -304,7 +296,7 @@ Verification: HMAC request body signature (algorithm depends on provider; webhoo
 
 ```yaml
 auth:
-  signing_secret: env:SLACK_SIGNING_SECRET
+  type: signing
 ```
 
 Verification: HMAC-SHA256 of `timestamp + ':' + raw_body`, compared against `X-Slack-Request-Timestamp` and `X-Slack-Signature`. Replay window: ±5 minutes (configurable).

@@ -57,6 +57,7 @@ stations:
       kind: gate
       class: taste
       critic:
+        prompt_file: prompts/critic.md
         role: plan-critic
         model: gpt-4o-mini
       on_reject: plan           # back-edge to first work station
@@ -97,6 +98,7 @@ stations:
       kind: rank
       class: taste
       critic:
+        prompt_file: prompts/critic.md
         role: selector
         model: gpt-4o
       on_reject: draft          # rework back-edge when no variant passes

@@ -322,9 +322,8 @@ export interface StationConfig {
   /**
    * Declared image inputs for this station (WI-414, FR-1). Absent when no
    * image inputs are declared — never an empty array (follows the optional-field
-   * pattern of `next`, `prompt_file`, `output_schema`). Each entry carries at
-   * least a `path` (stored verbatim, not resolved at load time); extra keys are
-   * tolerated for extensibility (Resolved Q4). Resolution is deferred to WI-419.
+   * pattern of `next`, `prompt_file`, `output_schema`). Each entry carries
+   * a `path` stored verbatim. Resolution is deferred to loadImageInput.
    */
   image_inputs?: ImageInputDeclaration[];
 
@@ -560,15 +559,10 @@ export interface StationRankConfig {
  *
  * The `path` is stored verbatim as declared in flow.yaml — resolution to an
  * absolute path is deferred to WI-419 (`loadImageInput(projectRoot, declaredPath)`).
- *
- * Extra keys beyond `path` are tolerated for forward-compatibility (Resolved Q4):
- * a future `detail` or resolution-hint field is additive and never rejected at load.
  */
 export interface ImageInputDeclaration {
   /** Declared image file path, stored verbatim (not resolved at load time). */
   path: string;
-  /** Extension point: future fields (e.g. `detail`) are additive. */
-  [key: string]: unknown;
 }
 
 /** One declared field in a model station's output schema. */

@@ -116,7 +116,7 @@ flow: drain-wiring
 project_root: .
 flow_version: 1
 budgets:
-  run: { wall_clock_minutes: ${opts.wallClockMinutes}, max_tokens: ${opts.maxTokens} }
+  run: { wall_clock_minutes: ${opts.wallClockMinutes}, max_tokens: 1 }
   per_card: { max_execution_attempts: 4 }
   liveness: { no_progress_minutes: 999 }
 defaults: { cap_policy: scrap, on_dep_scrap: hold }
@@ -133,6 +133,8 @@ stations:
   writeFileSync(join(dir, 'flow.yaml'), flowYaml);
   const loaded = loadFlow(join(dir, 'flow.yaml'));
   if (!loaded.ok) throw new Error(`drain fixture invalid: ${JSON.stringify(loaded.errors)}`);
+  // Model an exhausted allowance in memory. A zero cap is invalid in flow.yaml.
+  loaded.flow.budgets!.run!.max_tokens = opts.maxTokens;
   return loaded.flow;
 }
 
@@ -149,7 +151,7 @@ flow: drain-wiring-two
 project_root: .
 flow_version: 1
 budgets:
-  run: { wall_clock_minutes: ${opts.wallClockMinutes}, max_tokens: ${opts.maxTokens} }
+  run: { wall_clock_minutes: ${opts.wallClockMinutes}, max_tokens: 1 }
   per_card: { max_execution_attempts: 4 }
   liveness: { no_progress_minutes: 999 }
 defaults: { cap_policy: scrap, on_dep_scrap: hold }
@@ -170,6 +172,8 @@ stations:
   writeFileSync(join(dir, 'flow.yaml'), flowYaml);
   const loaded = loadFlow(join(dir, 'flow.yaml'));
   if (!loaded.ok) throw new Error(`two-station drain fixture invalid: ${JSON.stringify(loaded.errors)}`);
+  // Model an exhausted allowance in memory. A zero cap is invalid in flow.yaml.
+  loaded.flow.budgets!.run!.max_tokens = opts.maxTokens;
   return loaded.flow;
 }
 

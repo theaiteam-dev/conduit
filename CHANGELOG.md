@@ -16,6 +16,19 @@ historical context, not public releases or public repository history.
 - Model gate critics accept `check.critic.params` and an optional per-attempt
   `check.critic.timeout_ms` ([#170](https://github.com/theaiteam-dev/conduit/issues/170)).
 
+### Changed
+
+- **Before upgrading**, run `conduit explain <flow.yaml>` with the new binary
+  for each flow. Unknown keys and YAML merge keys now fail at load. Remove
+  unused keys, correct misspellings, and move station timeouts under
+  `worker.timeout_seconds`. A gate needs a critic and `on_reject`, a rank
+  check needs one source, and every critic needs `prompt_file`. Use positive
+  finite budget limits and YAML booleans for `effectful` and
+  `defaults.enforce_owned_paths`. Only `findings_hash` is supported for
+  `progress_signal`, and `deny_shell_metachars` must be true if set.
+  `network_egress: deny` warns that denial is still unenforced (#173).
+  [#218](https://github.com/theaiteam-dev/conduit/issues/218)
+
 ## [2.2.0] - 2026-12-25
 
 **Before upgrading:** stop every process that uses the state DB, back it up, and

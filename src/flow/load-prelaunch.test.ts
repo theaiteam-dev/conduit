@@ -86,6 +86,7 @@ describe('loadFlow — no_selection_policy fail-closed (Item #4)', () => {
       '      class: taste',
       '      critic:',
       '        role: selector',
+      '        prompt_file: rank.md',
       '        model: gpt-4o',
     ];
     if (policy !== null) lines.push(`      no_selection_policy: ${policy}`);
@@ -148,6 +149,7 @@ describe('loadFlow — hitlEnabled keys off uses:[hitl], not mere egress (Item #
       '      class: taste',
       '      critic:',
       '        role: selector',
+      '        prompt_file: rank.md',
       '        model: gpt-4o',
       '      no_selection_policy: scrap',
     );
@@ -183,6 +185,7 @@ describe('loadFlow — hitlEnabled keys off uses:[hitl], not mere egress (Item #
       '      class: taste',
       '      critic:',
       '        role: selector',
+      '        prompt_file: rank.md',
       '        model: gpt-4o',
       '      no_selection_policy: scrap',
     ].join('\n') + '\n';

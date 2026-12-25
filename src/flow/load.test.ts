@@ -504,6 +504,7 @@ stations:
   - id: gate
     check:
       kind: gate
+      critic: { prompt_file: gate.md }
       on_reject: gate
 `;
     const flow = expectOk(loadInline(yaml));
@@ -948,14 +949,13 @@ function feedbackMakerFlow(backEdge: 'self' | 'separate' | 'none'): {
     '    outputs: [idea.json]',
     '    next: done',
   ];
-  if (backEdge === 'self') {
-    lines.push('    check:', '      kind: gate', '      on_reject: ideate');
-  } else if (backEdge === 'separate') {
-    lines.push('  - id: verify', '    check:', '      kind: gate', '      on_reject: ideate');
+  if (backEdge === 'separate') lines.push('  - id: verify');
+  if (backEdge === 'self' || backEdge === 'separate') {
+    lines.push('    check:', '      kind: gate', '      critic: { prompt_file: gate.md }', '      on_reject: ideate');
   }
   return {
     yaml: lines.join('\n') + '\n',
-    files: { 'prompts/ideate.md': 'Make an idea from {{context.json}}\n\nPrior feedback:\n{{feedback}}\n' },
+    files: { 'gate.md': 'Review the idea.', 'prompts/ideate.md': 'Make an idea from {{context.json}}\n\nPrior feedback:\n{{feedback}}\n' },
   };
 }
 
@@ -1177,8 +1177,9 @@ stations:
     next: done
     check:
       kind: gate
+      critic: { prompt_file: gate.md }
       on_reject: a
-`);
+`, { 'gate.md': 'Review the output.' });
     expect(result.ok).toBe(true);
   });
 });
@@ -1700,6 +1701,7 @@ describe('loadFlow — HITL rank station without on_timeout is accepted (WI-393 
       '      class: taste',
       '      critic:',
       '        role: selector',
+      '        prompt_file: rank.md',
       '        model: gpt-4o',
       '      on_reject: draft',
       '      rework_cap: 2',
@@ -1842,7 +1844,7 @@ describe('loadFlow — gate critic role preservation (WI-442)', () => {
           '    outputs: [out.md]',
           '    check:',
           '      kind: gate',
-          '      critic: { model: gpt-4o-mini }',
+          '      critic: { model: gpt-4o-mini, prompt_file: gate.md }',
           '      on_reject: write',
           '      rework_cap: 1',
         ].join('\n') + '\n',

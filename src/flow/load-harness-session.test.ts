@@ -111,13 +111,17 @@ describe('worker.session is rejected where it cannot be honoured (issue #180)', 
     ['a key part not rooted at $.', 'key: ["repo"]'],
     ['an empty alternatives list', 'key: [[]]'],
     ['a non-string part', 'key: [7]'],
-    ['an unknown field', 'key: ["$.repo"]\n        ttl: 3'],
   ];
   for (const [label, session] of shapes) {
     it(`rejects ${label}`, () => {
       expect(errorsOf(load(flow({ session }))).some((e) => e.code === 'INVALID_HARNESS_SESSION')).toBe(true);
     });
   }
+
+  it('reports unknown session keys', () => {
+    const errors = errorsOf(load(flow({ session: 'key: ["$.repo"]\n        ttl: 3' })));
+    expect(errors.some(e => e.code === 'UNKNOWN_KEY' && e.message.includes('worker.session.ttl'))).toBe(true);
+  });
 
   it('rejects a station with no input to read the key from', () => {
     const errors = errorsOf(load(flow({ inputs: '[]' })));

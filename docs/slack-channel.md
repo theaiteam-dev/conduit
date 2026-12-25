@@ -372,7 +372,7 @@ instead — declared once in `flow.yaml`, not hand-called from egress code:
 ```yaml
 stations:
   - id: edit-photo
-    worker: { kind: transform, ... }
+    worker: { kind: transform, model: editor }
     deliver:
       files: [work/edited.jpg]     # non-empty; verbatim declared paths, resolved under project_root
       thread_from: thread_ts       # optional — reads this field off the triggering ingress substrate

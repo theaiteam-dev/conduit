@@ -700,23 +700,16 @@ describe('issue #84 — the wall-clock budget bounds the release-gate sleep', ()
   });
 
   it('does not busy-spin when wall_clock_minutes is not a finite number (PR #87 review)', async () => {
-    // flow.yaml passes budgets through src/flow/load.ts unvalidated, so a YAML
-    // string like "ten" for wall_clock_minutes reaches executor.ts's
-    // `(... ?? 10) * 60` arithmetic and produces NaN there, not undefined
-    // (undefined can't reach it — the ?? default catches that case). Before the
-    // fix, `Math.min(releaseGate.soonest, runStartedAt + NaN)` is NaN, so the
-    // wait is `Math.max(1, NaN - currentNow)` = NaN and `sleep(NaN)` fires
-    // immediately: the release-gate branch spins instead of sleeping to the
-    // gate, and the wall-clock andon (elapsed >= NaN is always false) never
-    // halts it either.
+    // The loader rejects non-numeric budgets. Exercise the executor's
+    // independent guard for callers that supply a FlowConfig directly.
     db = openDb();
     const clock = virtualClock(1000);
     const { adapter, calls } = makeScriptedHarness(rateLimited());
     const registry = createHarnessRegistry([adapter]);
     const flow = writeHarnessFlow(projectDir, registry, {
       maxAttempts: 20,
-      wallClockMinutes: 'ten' as unknown as number,
     });
+    flow.budgets!.run!.wall_clock_minutes = Number.NaN;
     seedCoderCard(db);
     const sleeps: number[] = [];
     let sleepCount = 0;
@@ -849,14 +842,18 @@ describe('issue #16 review — an endless cap escalates instead of parking forev
 // state a real halt-then-resume would leave behind.
 // ---------------------------------------------------------------------------
 
-const HALT_ON_FIRST_PARK = { maxAttempts: 5, wallClockMinutes: 0 };
+function effectfulFlowWithExpiredBudget(dir: string, registry: HarnessRegistry): FlowConfig {
+  const flow = writeHarnessFlow(dir, registry, { maxAttempts: 5, effectful: true });
+  flow.budgets!.run!.wall_clock_minutes = 0;
+  return flow;
+}
 
 describe('effectful harness station + rate limit — a pending intent cannot be parked through', () => {
   it('holds the card instead of parking, and the run does not read as resumable', async () => {
     db = openDb();
     const { adapter } = makeScriptedHarness(rateLimited());
     const registry = createHarnessRegistry([adapter]);
-    const flow = writeHarnessFlow(projectDir, registry, { ...HALT_ON_FIRST_PARK, effectful: true });
+    const flow = effectfulFlowWithExpiredBudget(projectDir, registry);
     seedCoderCard(db);
 
     await run(flow, registry);
@@ -885,7 +882,7 @@ describe('effectful harness station + rate limit — a pending intent cannot be 
     db = openDb();
     const { adapter } = makeScriptedHarness(rateLimited());
     const registry = createHarnessRegistry([adapter]);
-    const flow = writeHarnessFlow(projectDir, registry, { ...HALT_ON_FIRST_PARK, effectful: true });
+    const flow = effectfulFlowWithExpiredBudget(projectDir, registry);
     seedCoderCard(db);
 
     await run(flow, registry);
