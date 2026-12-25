@@ -14,9 +14,9 @@ accepted synonyms. Cross-references point at the SPEC section that owns the conc
 checks, budgets, terminal lanes). The flow is config, not code; the kernel validates it
 at load and refuses to run an illegal one. (SPEC §2, §4)
 
-**flow_version** — an integer bumped on any `flow.yaml` edit, pinned at run start. Part
-of every checkpoint's binding stamp, so editing a flow mid-run invalidates checkpoints
-rather than silently mixing two routings. (SPEC §5)
+**flow_version** — an integer bumped on any `flow.yaml` edit, pinned at the start of
+each pass. It is part of every checkpoint's binding stamp. Editing a flow during
+a pass invalidates checkpoints. (SPEC §5)
 
 **card** — the unit of work moving through a flow; the kanban card. Carries `goal`,
 `outputs` (owned paths), `depends_on[]`, `attempt`, plus the kernel fields `lane`,

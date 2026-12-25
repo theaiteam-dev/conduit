@@ -352,7 +352,7 @@ Each station declares its `kind` in `flow.yaml` below (critics are implicitly
 ```yaml
 flow: studio-ad-factory
 project_root: ./campaign-2026
-flow_version: 7                # bumped on any edit; pinned at run start (§5)
+flow_version: 7                # bumped on any edit, pinned at the start of each pass (§5)
 
 budgets:
   run:                         # consumption andon (§8)
@@ -755,11 +755,10 @@ Keep valid pending selections until the child acquires the lease. Clear
 obsolete requests and stop on a permanent refusal. Charge a park or queued
 reply provisionally against the interruption limit. Return that attempt
 on lease acquisition. A shared version pin alone cannot authorize automatic
-recovery. Check every selected flow version
-before driving a bare resume. Appending a pass must preserve the version
-pin and refuse a mismatch until explicit rebind. Preserve
-the pass budget, checkpoint and pending outbox rules (§5). Never rebind
-automatically. Log each attempt as `interrupted-resume` and a successful
+recovery. Check every selected flow version before driving a bare resume.
+A new event on a concluded keyed run may start a pass under a different
+version (§5). Preserve the pass budget, checkpoint and pending outbox rules.
+Never rebind automatically. Log each attempt as `interrupted-resume` and a successful
 completion as `interrupted-resume-complete`. Stop and alert once
 with the manual command on refusal or after three interrupted resumes
 without a completed station. Persist the count and stop decision across
@@ -838,8 +837,13 @@ is never skipped, so each check renders the critic's current `prompt_file`.
 On resume, a completed station is skipped **only if its binding stamp matches the
 current config.** On mismatch the checkpoint is **invalidated and the invalidation
 cascades downstream** (any station whose `resolved_input_artifact_hashes` changed is
-also invalid). `flow_version` is pinned at run start; resuming against a different
-`flow.yaml` requires an explicit `--rebind` and re-validates every stamp.
+also invalid). Pin `flow_version` at run start and again when each appended
+pass starts. After the previous pass concludes, the next pass can use the
+current version even if it changed or the older run has only a shared pin.
+Update the run's pin in the transaction that seeds the entry card and records
+the pass events. A refusal, duplicate delivery or rollback leaves the pin
+unchanged. Resuming a pass under a different version requires an explicit
+`--rebind` and re-validates every stamp.
 
 A station passed over by `skip_when` (§4) writes **no checkpoint**: it produced no
 output, so there is nothing to stamp or replay. Resume needs no way to tell "skipped"

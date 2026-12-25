@@ -822,10 +822,16 @@ The transport remains best effort. A crash during the send can leave
 delivery uncertain.
 
 Review the run before resuming by hand. A pending effectful outbox intent
-puts the card on hold for inspection. A changed `flow_version` requires
-an explicit decision to rebind. The listener never passes `--rebind`.
-An older run without its own flow version needs a manual resume because
-another flow could have written the shared pin.
+puts the card on hold for inspection. If `flow_version` changed during
+a pass, resuming it requires an explicit decision to rebind. The listener
+never passes `--rebind`. Unfinished work without its own flow version
+needs a manual resume because another flow could have written the shared pin.
+
+Once a pass concludes, the next event with the same `run_key` can start a
+pass under the current flow version. The listener can do this after an
+upgrade even if the run has only a shared pin. The new pass records its
+version with its entry card. A refused or duplicate event leaves the pin
+unchanged.
 
 Keep each state database on [one host with one active PID namespace](./single-host-concurrency.md#explicit-non-goals).
 Stop the old container before attaching its volume to a replacement.

@@ -1223,9 +1223,8 @@ function admitAppendPass(
     return { ok: false, code: passEventExit };
   }
 
-  const pinned = runFlowVersion(deps.db, runId) ?? getPinnedFlowVersion(deps.db);
-  if (pinned !== null && pinned !== flow.version) {
-    return refuse(`flow version mismatch (pinned=${pinned}, current=${flow.version}). Review the flow before using resume --rebind.`);
+  if (deps.db.getStateDb().query('SELECT 1 FROM runs WHERE run_id = ? AND resume_stopped = 1').get(runId)) {
+    return refuse('automatic recovery stopped. Review the run before resuming manually.');
   }
 
   const appendable = checkRunAppendable(deps.db, runId, deps.now());
@@ -1385,7 +1384,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     return 1;
   }
 
-  // Append admission checks the existing pin before any version write.
+  // Only initial launches update the legacy shared pin. Each pass pins its version at seed time.
   if (!appendPass) setPinnedFlowVersion(deps.db, flow.version);
 
   // Ensure checkpoint schema exists before the engine loop uses it.
@@ -1724,10 +1723,12 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       // listener can trust run_pass_events to mean "this pass exists".
       try {
         deps.db.getStateDb().transaction(() => {
-          // A second flow in the same listener can change the legacy run_meta pin.
-          deps.db.getStateDb().query('UPDATE runs SET flow_version = ? WHERE run_id = ? AND flow_version IS NULL').run(flow.version, effectiveRunId);
-          deps.db.getStateDb().query('UPDATE runs SET holder_cgroup = ?, halt_cause = NULL WHERE run_id = ? AND holder_pid = ?')
-            .run(cgroup, effectiveRunId, process.pid);
+          // A concluded pass can be followed by a new version. A failed seed must keep the previous pin.
+          const pin = deps.db.getStateDb().query(`
+            UPDATE runs SET flow_version = ?, holder_cgroup = ?, halt_cause = NULL
+            WHERE run_id = ? AND holder_pid = ?
+          `).run(flow.version, cgroup, effectiveRunId, process.pid);
+          if (pin.changes !== 1) throw new Error('lost the run lease before seeding the pass');
           deps.db.insertCard(entryCard);
           if (passEvents.length > 0) deps.db.recordPassEvents(effectiveRunId, passNumber ?? 1, passEvents);
           // A pass reopens a finished run: 'running' until this process records how

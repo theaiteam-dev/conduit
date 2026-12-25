@@ -33,7 +33,8 @@ import { openConduitDB, type ConduitDB } from '../persistence/db';
 import type { ModelAdapter, ModelCall } from '../worker/adapter';
 import { runExecutor } from '../controller/executor';
 import { EXIT_PASS_REFUSED, EXIT_RUN_LEASE_CONFLICT } from '../run/run-passes';
-import { main, type CliDeps, type CliIO, type RunEngineArgs } from './main';
+import { runFlowVersion } from '../run/interruption';
+import { getPinnedFlowVersion, main, type CliDeps, type CliIO, type RunEngineArgs } from './main';
 import { peekRunLeaseHolder } from '../run/run-lock';
 import { getRunState } from '../run/run-state';
 
@@ -624,6 +625,7 @@ describe('conduit run --pass-event: the kernel records which events a pass consu
       const seedPath = join(flowRoot, 'in.json');
       expect(readFileSync(seedPath, 'utf-8')).toBe('{"n":1}');
 
+      setVersion(flowPath, 2);
       const raced = racedGetPassForEvent(db, 'ev-race');
       db.recordPassEvents('other-run', 1, ['ev-race']);
 
@@ -634,6 +636,7 @@ describe('conduit run --pass-event: the kernel records which events a pass consu
       );
 
       expect(exitCode).toBe(0);
+      expect(runFlowVersion(db, RUN)).toBe(1);
       // The refused pass's own seed write, done before the rolled-back
       // transaction, must not stick: the file must still hold what pass 1
       // (the last pass that actually committed) consumed.
@@ -1353,18 +1356,87 @@ describe('conduit run --append-pass: the pre-staged-overwrite guard', () => {
   });
 });
 
-it('refuses a changed flow before an append can replace the pin or seed', async () => {
-  const path = writeFlow();
-  const engine = completingEngine();
-  const deps = makeDeps({ runEngine: engine.runEngine });
-  expect(await runPass1(path, deps)).toBe(0);
-  writeFileSync(path, readFileSync(path, 'utf8').replace('flow_version: 1', 'flow_version: 2'));
-  expect(await appendPass(path, deps)).toBe(EXIT_PASS_REFUSED);
-  expect(io.errors.join(' ')).toContain('--rebind');
-  expect(readFileSync(join(flowRoot, 'in.json'), 'utf8')).toBe('{"n":1}');
-  expect(engine.calls).toHaveLength(1);
-  expect(peekRunLeaseHolder(db, RUN)).toBeNull();
-  expect(await main(['resume', path, '--run', RUN], deps)).toBe(1);
-  expect(await main(['resume', path, '--run', RUN, '--rebind'], deps)).toBe(0);
-  expect(await appendPass(path, deps)).toBe(0);
+function setVersion(path: string, version: number) {
+  writeFileSync(path, readFileSync(path, 'utf8').replace(/flow_version: \d+/, 'flow_version: ' + version));
+}
+
+describe('pass version', () => {
+  it('pins the new version when a concluded run takes another pass', async () => {
+    const path = writeFlow();
+    const engine = completingEngine();
+    const deps = makeDeps({ runEngine: engine.runEngine });
+    expect(await runPass1(path, deps)).toBe(0);
+    expect(runFlowVersion(db, RUN)).toBe(1);
+    setVersion(path, 2);
+    expect(await appendPass(path, deps)).toBe(0);
+    expect(engine.calls.map(call => call.flow.version)).toEqual([1, 2]);
+    expect(runFlowVersion(db, RUN)).toBe(2);
+    expect(db.getCard(RUN, `entry-${RUN}-p2`)?.lane).toBe('done');
+  });
+
+  it('protects an unfinished second pass against another append and a changed resume', async () => {
+    const path = writeFlow();
+    const deps = makeDeps({ runEngine: completingEngine().runEngine });
+    expect(await runPass1(path, deps)).toBe(0);
+    setVersion(path, 2);
+    expect(await appendPass(path, makeDeps())).toBe(1);
+    setVersion(path, 3);
+    expect(await appendPass(path, deps)).toBe(EXIT_PASS_REFUSED);
+    expect(await main(['resume', path, '--run', RUN], deps)).toBe(1);
+    expect(io.errors.join(' ')).toContain('pinned=2, current=3');
+    expect(runFlowVersion(db, RUN)).toBe(2);
+    setVersion(path, 2);
+    expect(await main(['resume', path, '--run', RUN], deps)).toBe(0);
+    expect(db.getCard(RUN, `entry-${RUN}-p2`)?.lane).toBe('done');
+  });
+
+  it('leaves the pin and input alone when recovery has stopped', async () => {
+    const path = writeFlow();
+    const deps = makeDeps({ runEngine: completingEngine().runEngine });
+    expect(await runPass1(path, deps)).toBe(0);
+    db.getStateDb().query('UPDATE runs SET resume_stopped = 1 WHERE run_id = ?').run(RUN);
+    setVersion(path, 2);
+    expect(await appendPass(path, deps)).toBe(EXIT_PASS_REFUSED);
+    expect(io.errors.join(' ')).toContain('stopped');
+    expect(runFlowVersion(db, RUN)).toBe(1);
+    expect(readFileSync(join(flowRoot, 'in.json'), 'utf8')).toBe('{"n":1}');
+    expect(peekRunLeaseHolder(db, RUN)).toBeNull();
+  });
+
+  it('ignores a different flow’s shared pin when appending after a v13 upgrade', async () => {
+    const paths = { stateDbPath: join(flowRoot, 'state.sqlite'), journalDbPath: join(flowRoot, 'journal.sqlite') };
+    db.close();
+    db = openConduitDB(paths);
+    const a = writeFlow();
+    const b = join(flowRoot, 'other.yaml');
+    writeFileSync(b, readFileSync(a, 'utf8').replace('pr-loop', 'other').replace('in.json', 'other.json').replace('p.md', 'other.md'));
+    writeFileSync(join(flowRoot, 'other.md'), 'Echo: {{other.json}}');
+    setVersion(b, 2);
+    const engine = completingEngine();
+    const deps = makeDeps({ runEngine: engine.runEngine });
+    expect(await runPass1(a, deps)).toBe(0);
+    expect(await main(['run', b, '--run-id', 'other', '--input-inline', '{"n":2}'], deps)).toBe(0);
+
+    // Reopen the two concluded runs with the v13 schema and its sole shared pin.
+    db.getStateDb().exec(`ALTER TABLE active_workers DROP COLUMN pid_start_time;
+      ALTER TABLE runs DROP COLUMN halt_cause;
+      ALTER TABLE runs DROP COLUMN holder_cgroup;
+      ALTER TABLE runs DROP COLUMN holder_clock;
+      ALTER TABLE runs DROP COLUMN resume_attempts;
+      ALTER TABLE runs DROP COLUMN resume_claim;
+      ALTER TABLE runs DROP COLUMN resume_stopped;
+      ALTER TABLE runs DROP COLUMN flow_version;
+      DROP TABLE pending_hitl_resumes;
+      DROP TABLE subflow_holds;
+      DROP TABLE resume_notices;
+      PRAGMA user_version = 13;`);
+    db.close();
+    db = openConduitDB(paths);
+    expect(getPinnedFlowVersion(db)).toBe(2);
+    expect(runFlowVersion(db, RUN)).toBeNull();
+    expect(await appendPass(a, makeDeps({ runEngine: engine.runEngine }))).toBe(0);
+    expect(runFlowVersion(db, RUN)).toBe(1);
+    expect(runFlowVersion(db, 'other')).toBeNull();
+    expect(getPinnedFlowVersion(db)).toBe(2);
+  });
 });

@@ -595,8 +595,8 @@ status says the listener will resume it. If a resume is refused or three
 automatic resumes are interrupted without a completed station, status
 says the listener stopped trying and shows the manual command. Review
 the run before using it. A manual resume resets the count. Older databases
-may only have a shared version pin. Check the flow and resume those runs
-manually to establish their per-run versions.
+may only have a shared version pin. Check the flow and resume unfinished
+runs manually to establish their per-run versions.
 
 For automatic interruption recovery, keep the recorded flow name and
 path in the listener allowlist. Keep each state database on
@@ -631,9 +631,10 @@ Then run `conduit resume <parent-flow> --run <parent-id>`. The parent
 rechecks that specific child before continuing. A parent cannot bypass
 the child's cleanup check. Resumed children enforce each caller's
 remaining token budget with that caller's cache weights. A bare resume checks all
-selected flow versions before driving the first run. A new pass also
-checks the version pinned to that run.
-Review a changed flow before using `conduit resume --rebind`.
+selected flow versions before driving the first run. Review a changed
+flow before using `conduit resume --rebind`. After a pass concludes,
+`conduit run --append-pass` can use a new flow version without a rebind.
+It records that version when it seeds the new pass.
 See [Crash recovery](./ingress-listener.md#crash-recovery) for containment
 requirements and rate limits.
 

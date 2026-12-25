@@ -293,8 +293,59 @@ test("a changed flow version needs manual rebind and alerts once", async () => {
   expect(alerts()).toHaveLength(1);
 }, 60_000);
 
+const keyed = flow.replace("    route:", '    run_key: [{ json_path: "$.subject" }]\n    route:');
+const keyedVersion = (version: number) => keyed.replace("flow_version: 1", "flow_version: " + version);
+
+async function appendAfterBump(script: string) {
+  const { id, deliver } = await launch(script, keyed);
+  await h.waitFor(async () => (await status(id)).includes("outcome=complete"));
+  await h.killListener();
+  writeFileSync(file("../http-anchor.yaml"), keyedVersion(2));
+  await h.restartListener();
+  const second = await deliver("next");
+  expect(second.run_id).toBe(id);
+  await h.waitFor(() => read("calls") === "xx" || alerts().length > 0);
+  expect(alerts()).toEqual([]);
+  return id;
+}
+
+test("a keyed version bump lets the next event complete on the same run", async () => {
+  const id = await appendAfterBump("");
+  await h.waitFor(async () => (await status(id)).includes("outcome=complete"));
+  expect(read("first.txt")).toBe("xx");
+  expect(h.ingressEvent("next")?.spawn_state).toBe("spawned");
+  expect(attempts()).toHaveLength(0);
+}, 60_000);
+
+for (const version of [2, 3]) {
+  recoveryTest(`a keyed version 2 pass interrupted before restart under v${version}`, async () => {
+    const id = await appendAfterBump(`
+      if (count === 2) {
+        writeFileSync("driver", String(process.ppid));
+        await Bun.sleep(15000);
+      }
+    `);
+    await interrupt(true);
+    writeFileSync(file("../http-anchor.yaml"), keyedVersion(version));
+    await h.restartListener();
+    await h.waitFor(async () => alerts().length > 0 || (await status(id)).includes("outcome=complete"));
+    if (version === 2) {
+      expect(alerts()).toEqual([]);
+      expect(read("calls")).toBe("xxx");
+    } else {
+      expect(alerts()[0]).toContain("Flow version changed");
+      await h.killListener();
+      await h.restartListener();
+      expect(alerts()).toHaveLength(1);
+      expect(read("calls")).toBe("xx");
+    }
+    expect(read("first.txt")).toBe("xx");
+    expect(attempts()).toHaveLength(1);
+  }, 60_000);
+}
+
 recoveryTest("a keyed run finishes its interrupted pass before taking the pending pass", async () => {
-  const { id, deliver } = await launch(waitOnce, flow.replace("    route:", '    run_key: [{ json_path: "$.subject" }]\n    route:'));
+  const { id, deliver } = await launch(waitOnce, keyed);
   await h.waitFor(() => !!read("driver"));
   expect((await deliver("next")).outcome).toBe("coalesced");
   await interrupt(true);
