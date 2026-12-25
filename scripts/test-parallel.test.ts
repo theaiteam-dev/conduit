@@ -34,6 +34,14 @@ function write(files: Record<string, string>): void {
   }
 }
 
+async function waitFor(condition: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 200; i += 1) {
+    if (condition()) return;
+    await Bun.sleep(50);
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
 function runScript(...args: string[]): { exitCode: number; stderr: string } {
   const run = Bun.spawnSync([process.execPath, SCRIPT, ...args], {
     cwd: root,
@@ -101,6 +109,46 @@ describe('the script', () => {
     expect(runScript('suite/').exitCode).toBe(1);
     expect(runScript('missing/').exitCode).toBe(1);
   });
+
+  it('reports every batch it could not start, and exits 1', () => {
+    write({ 'suite/a.test.ts': PASSING, 'suite/b.test.ts': PASSING });
+    const run = Bun.spawnSync([process.execPath, SCRIPT, 'suite/'], {
+      cwd: root,
+      env: { ...process.env, CONDUIT_TEST_JOBS: '2', TMPDIR: join(root, 'missing') },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr.toString()).toMatch(/could not run .*suite\/a\.test\.ts/);
+    expect(run.stderr.toString()).toMatch(/could not run .*suite\/b\.test\.ts/);
+  });
+
+  it('on SIGTERM ends its processes, removes their temp directories and cgroups, and exits 143', async () => {
+    const hang = (name: string): string =>
+      `import { it } from 'bun:test';\nimport { readFileSync, renameSync, writeFileSync } from 'node:fs';\nimport { tmpdir } from 'node:os';\n` +
+      `let cgroup = '';\ntry { cgroup = readFileSync('/proc/self/cgroup', 'utf-8'); } catch {}\n` +
+      `it('hangs', async () => {\n  writeFileSync('${join(root, name)}.tmp', JSON.stringify({ pid: process.pid, temp: tmpdir(), cgroup }));\n` +
+      `  renameSync('${join(root, name)}.tmp', '${join(root, name)}');\n  await Bun.sleep(60_000);\n}, 120_000);\n`;
+    write({ 'suite/a.test.ts': hang('a.json'), 'suite/b.test.ts': hang('b.json') });
+    const run = Bun.spawn([process.execPath, SCRIPT, 'suite/'], {
+      cwd: root,
+      env: { ...process.env, CONDUIT_TEST_JOBS: '2' },
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    const records = ['a.json', 'b.json'].map((f) => join(root, f));
+    await waitFor(() => records.every((f) => existsSync(f)), 'both tests to start');
+    run.kill('SIGTERM');
+    expect(await run.exited).toBe(143);
+    for (const file of records) {
+      const { pid, temp, cgroup } = JSON.parse(readFileSync(file, 'utf-8')) as { pid: number; temp: string; cgroup: string };
+      expect(() => process.kill(pid, 0)).toThrow();
+      expect(existsSync(temp)).toBe(false);
+      const path = /^0::(.*\/ct-.*)$/m.exec(cgroup)?.[1];
+      expect(path !== undefined).toBe(writableCgroup() !== undefined);
+      if (path !== undefined) expect(existsSync(join('/sys/fs/cgroup', path))).toBe(false);
+    }
+  }, 30_000);
 
   it('gives each process its own TMPDIR and removes it afterwards', () => {
     const record = (name: string): string =>

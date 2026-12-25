@@ -71,7 +71,7 @@
  */
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 
 /** One fold site, and the tests that claim to protect it. */
 interface Mutant {
@@ -418,6 +418,9 @@ async function main(): Promise<void> {
   // Every manifest entry is checked before anything runs.
   const originals = new Map<string, string>();
   for (const m of selected) {
+    if (!resolve(m.file).startsWith(resolve('src') + sep)) {
+      fatal(`manifest entry '${m.id}' names ${m.file}, which is not under src/. Only src/ is copied, so mutating it would edit the checkout.`);
+    }
     const original = originals.get(m.file) ?? readFileSync(m.file, 'utf-8');
     originals.set(m.file, original);
     const occurrences = original.split(m.find).length - 1;
@@ -437,28 +440,35 @@ async function main(): Promise<void> {
 
   // A mutant that "fails the guards" proves nothing if the guards fail clean,
   // so the unmutated sources run first in the queue, over the union of every
-  // guard, and their failure is reported before any mutant's result.
+  // guard. Mutants start beside that run to save its time; once it fails, no
+  // further mutant starts and none is reported.
   const allGuards = [...new Set(selected.flatMap((m) => m.guards))];
   const queue: Array<Mutant | 'baseline'> = ['baseline', ...selected];
   const runs = new Map<Mutant | 'baseline', { failed: boolean; output: string }>();
   const treesDir = realpathSync(mkdtempSync(join(tmpdir(), 'conduit-mutation-')));
   try {
-    await Promise.all(
+    // Every lane settles before the trees are removed below, so a lane that
+    // throws cannot take the tree away from one that is still running.
+    const lanes = await Promise.allSettled(
       Array.from({ length: Math.min(jobCount(), queue.length) }, async (_, lane) => {
         const tree = makeTree(resolve('.'), join(treesDir, String(lane)));
         for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
           if (next === 'baseline') {
-            runs.set(next, await runTests(tree, args.full ? ['src/'] : allGuards));
+            const run = await runTests(tree, args.full ? ['src/'] : allGuards);
+            runs.set(next, run);
+            if (run.failed) queue.length = 0;
             continue;
           }
           const target = join(tree, next.file);
           const original = originals.get(next.file)!;
-          writeFileSync(target, original.replace(next.find, next.replace));
+          writeFileSync(target, original.replace(next.find, () => next.replace));
           runs.set(next, await runTests(tree, args.full ? ['src/'] : next.guards));
           writeFileSync(target, original);
         }
       }),
     );
+    const failed = lanes.find((lane) => lane.status === 'rejected');
+    if (failed !== undefined) throw failed.reason;
   } finally {
     rmSync(treesDir, { recursive: true, force: true });
   }

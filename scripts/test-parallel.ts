@@ -11,7 +11,8 @@
  *   - Every test file `bun test <dir>` would find is run exactly once. Each
  *     process reports how many files it ran, and a count that differs from the
  *     number of files it was given fails the run.
- *   - Any process that exits nonzero fails the run.
+ *   - Any process that exits nonzero, or that could not be started, fails the
+ *     run. The other processes still finish and are reported.
  *   - Each process gets its own TMPDIR, because some tests list the temp
  *     directory to prove an adapter left nothing behind. It is removed when
  *     the process ends.
@@ -28,7 +29,7 @@
  * uses no CPU.
  * To run one file, or to use a `bun test` flag, call `bun test <file>`.
  */
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { availableParallelism, constants, tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 
@@ -145,6 +146,42 @@ function removeCgroup(dir: string): void {
   }
 }
 
+/** What one running batch holds on the host. */
+interface Batch {
+  temp?: string;
+  cgroup?: string;
+  child?: Bun.Subprocess;
+}
+
+function release(batch: Batch): void {
+  if (batch.cgroup !== undefined) removeCgroup(batch.cgroup);
+  if (batch.temp !== undefined) rmSync(batch.temp, { recursive: true, force: true });
+}
+
+/** End the running batches after a signal: ask, then kill, then remove what they held. Bounded to about 4 s. */
+async function stopBatches(batches: readonly Batch[], signal: NodeJS.Signals): Promise<void> {
+  const exited = Promise.all(batches.map((batch) => batch.child?.exited));
+  for (const batch of batches) batch.child?.kill(signal);
+  await Promise.race([exited, Bun.sleep(2000)]);
+  for (const batch of batches) {
+    batch.child?.kill('SIGKILL');
+    if (batch.cgroup === undefined) continue;
+    try {
+      // Also ends what the tests started, in any session or process group.
+      writeFileSync(join(batch.cgroup, 'cgroup.kill'), '1');
+    } catch {
+      /* already gone */
+    }
+  }
+  await Promise.race([exited, Bun.sleep(1000)]);
+  // A cgroup can be removed only once the kernel has finished with its killed processes.
+  for (let i = 0; i < 20; i += 1) {
+    for (const batch of batches) release(batch);
+    if (batches.every((batch) => batch.cgroup === undefined || !existsSync(batch.cgroup))) return;
+    await Bun.sleep(50);
+  }
+}
+
 function jobCount(): number {
   const raw = process.env.CONDUIT_TEST_JOBS;
   if (raw === undefined || raw === '') return Math.min(8, Math.max(4, 2 * availableParallelism()));
@@ -167,46 +204,51 @@ async function main(): Promise<void> {
   const parentCgroup = writableCgroup();
   let started = 0;
   const startedAt = performance.now();
-  const running = new Set<Bun.Subprocess>();
+  const running = new Set<Batch>();
+  let interrupted = false;
   const failures: string[] = [];
   let tests = 0;
 
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {
+      const exitCode = 128 + constants.signals[signal];
+      // A second signal ends this process without waiting any longer.
+      if (interrupted) process.exit(exitCode);
+      interrupted = true;
       queue.length = 0;
       alone.length = 0;
-      for (const child of running) child.kill(signal);
-      process.exit(128 + constants.signals[signal]);
+      void stopBatches([...running], signal).finally(() => process.exit(exitCode));
     });
   }
 
   async function runBatch(batch: string[]): Promise<void> {
-    const temp = realpathSync(mkdtempSync(join(tmpdir(), 'ct-')));
-    // The mode of /tmp: the run_as tests start children as another login, which must get through.
-    chmodSync(temp, 0o1777);
+    const held: Batch = {};
+    running.add(held);
     const command = [process.execPath, 'test', ...batch.map((file) => `./${file}`)];
-    let cgroup: string | undefined;
     try {
+      held.temp = realpathSync(mkdtempSync(join(tmpdir(), 'ct-')));
+      // The mode of /tmp: the run_as tests start children as another login, which must get through.
+      chmodSync(held.temp, 0o1777);
       if (parentCgroup !== undefined) {
-        cgroup = join(parentCgroup, `ct-${process.pid}-${(started += 1)}`);
+        const cgroup = join(parentCgroup, `ct-${process.pid}-${(started += 1)}`);
         mkdirSync(cgroup);
+        held.cgroup = cgroup;
         // The shell joins the cgroup, then becomes bun, so bun and all its children are in it.
         command.unshift('/bin/sh', '-c', 'echo $$ > "$0" && exec "$@"', join(cgroup, 'cgroup.procs'));
       }
       const child = Bun.spawn(command, {
         cwd: root,
-        env: { ...process.env, TMPDIR: temp },
+        env: { ...process.env, TMPDIR: held.temp },
         stdin: 'ignore',
         stdout: 'pipe',
         stderr: 'pipe',
       });
-      running.add(child);
+      held.child = child;
       const [stdout, stderr] = await Promise.all([
         new Response(child.stdout).text(),
         new Response(child.stderr).text(),
         child.exited,
       ]);
-      running.delete(child);
       // bun reports results on stderr; stdout holds what the tests printed.
       if (stdout !== '') process.stdout.write(stdout);
       process.stderr.write(stderr);
@@ -218,9 +260,11 @@ async function main(): Promise<void> {
       } else if (totals?.files !== batch.length) {
         failures.push(`ran ${totals?.files ?? 'an unknown number of'} of ${batch.length} files: ${batch.join(' ')}`);
       }
+    } catch (error) {
+      failures.push(`could not run (${error instanceof Error ? error.message : String(error)}): ${batch.join(' ')}`);
     } finally {
-      if (cgroup !== undefined) removeCgroup(cgroup);
-      rmSync(temp, { recursive: true, force: true });
+      running.delete(held);
+      release(held);
     }
   }
 
@@ -230,6 +274,9 @@ async function main(): Promise<void> {
     }),
   );
   for (let batch = alone.shift(); batch !== undefined; batch = alone.shift()) await runBatch(batch);
+
+  // The signal handler is still cleaning up and ends the process with the signal's exit code.
+  if (interrupted) await new Promise<never>(() => {});
 
   const seconds = ((performance.now() - startedAt) / 1000).toFixed(1);
   console.error(`\ntest-parallel: ${tests} tests across ${files.length} files in ${seconds}s (${jobs} processes)`);
