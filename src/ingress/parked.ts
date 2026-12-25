@@ -307,8 +307,9 @@ export function launchResumes<T extends ResumeTarget>(
 async function superviseResume(deps: ParkedResumeDeps, run: DueParkedRun): Promise<void> {
   const { db } = deps;
   const { runId, eventId, flowPath } = run;
-  const claim = reserveResume(db, runId, 'parked');
-  if (claim === null) return;
+  const reservation = reserveResume(db, runId, 'parked');
+  if ('reason' in reservation) return;
+  const { claim } = reservation;
   try {
     let result: Awaited<ReturnType<HitlResumeSpawn>>;
     try {

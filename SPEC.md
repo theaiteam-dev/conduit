@@ -661,7 +661,9 @@ no run yet, or a run whose launch failed before seeding, launches pass 1; a conc
 run, or a run holding a card for a human **coalesces** the event into the run's single
 pending pass, which launches once the run is free (the in-flight pass exits, or the
 resume finishes), so N events during one pass cost one trailing pass rather than N; a run at `max_passes` or stopped outside recovery with unfinished cards
-takes no pass. A pass that ran and concluded unsuccessfully is logged `pass_failed` and
+takes no pass. Once automatic recovery stops, refuse new events as
+`run_not_appendable`. Keep the existing pending pass until manual recovery.
+A pass that ran and concluded unsuccessfully is logged `pass_failed` and
 alerted, and its event is not re-driven: it was not a launch failure. The channel hears
 about a refusal, or about events waiting on a held run, once per run. Passes draw from the listener's run
 slots like any launch, under a per-run slot id, and never bypass them.
@@ -698,14 +700,17 @@ Start `conduit resume <flow> --run <id>` in event order, without waiting for
 exit. Require a free run slot and suppress concurrent launches or resumes
 for that event or run. Reserve the attempt durably before spawning. The
 child must still own the reservation when it acquires the lease. Parked
-runs and human replies also reserve their resumes. Charge a parked
+runs and human replies also reserve their resumes. A reply records the pick
+but cannot override a stop or the attempt limit. Log any suppressed resume.
+Charge a parked
 preflight against the interruption limit and return the attempt on lease
 acquisition. A shared version pin alone cannot authorize automatic
 recovery. Check every selected flow version
 before driving a bare resume. Appending a pass must preserve the version
 pin and refuse a mismatch until explicit rebind. Preserve
 the pass budget, checkpoint and pending outbox rules (§5). Never rebind
-automatically. Log each attempt as `interrupted-resume`. Stop and alert once
+automatically. Log each attempt as `interrupted-resume` and a successful
+completion as `interrupted-resume-complete`. Stop and alert once
 with the manual command on refusal or after three interrupted resumes
 without a completed station. Persist the count and stop decision across
 restarts. Record the pending notice with the stop so a restart can
@@ -1380,7 +1385,7 @@ write-lock contention at batch scale (rev-1 M1).
 | `runs` | per-run lease, workspace, flow version, status, outcome and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
 | `resume_notices` | pending operator notifications for stopped recoveries |
 | `subflow_holds` | child run and attempt that a held parent must recheck |
-| `ingress_events` | ingress dedup log and launch ledger, keyed on `event_id` — prevents a listener restart from re-triggering billed runs (§4A). Each row also carries `spawn_state` (`accepted`, `spawned`, `failed`; for keyed runs, `coalesced` into a pending pass or `refused`), `spawn_attempts`, and the attribution the re-drive relaunches from (`flow_id`, `flow_path`, `run_id`, `substrate_json`). Only `accepted` and `failed` rows under the attempt cap are re-driven |
+| `ingress_events` | ingress dedup log and launch ledger, keyed on `event_id` — prevents a listener restart from re-triggering billed runs (§4A). Each row also carries `spawn_state` (`accepted`, `spawned`, `failed`; for keyed runs, `coalesced` into a pending pass or `refused`), `spawn_attempts`, and the attribution the re-drive relaunches from (`flow_id`, `flow_path`, `run_id`, `substrate_json`). Only `accepted` and `failed` rows below the launch cap can retry a launch. For seeded runs with a dead recorded holder, `spawned` and `failed` events use the separate resume limit (§4A, Interrupted runs). |
 | `ingress_keyed_runs` | per-run state for a `run_key` ingress binding: the subject key, `max_passes`, the pending event, and the alert-once flag, so a pending pass survives a listener restart (§4A) |
 | `run_pass_events` | which pass of a run consumed each ingress event, written by the kernel with the pass's entry card, so no event is launched twice and a pass lists every event it covers (§4A) |
 

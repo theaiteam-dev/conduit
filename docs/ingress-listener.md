@@ -457,7 +457,8 @@ an accepted keyed event does depends on its run:
 | Run state | What happens | Logged |
 |-----------|--------------|--------|
 | No run yet | Launch pass 1 (`conduit run --run-id <keyed id>`) | `accepted` |
-| A pass is in flight (launching, running, resuming, queued behind busy slots) or the run is parked or interrupted | The event is folded into the run's **pending** pass | `coalesced` |
+| A pass is in flight (launching, running, resuming, queued behind busy slots) or the run is parked or awaiting automatic recovery | The event is folded into the run's **pending** pass | `coalesced` |
+| Automatic recovery stopped | Refuse new events and keep any pending pass until manual recovery | `run_not_appendable` |
 | Holding a card for a human (HITL pick, integrity hard-pause) | The event becomes the pending pass; the channel is told once that events are waiting | `coalesced` |
 | Previous pass concluded: every card in `done` or `scrap`, none held | Launch the next pass (`conduit run --append-pass`) | `accepted` |
 | Concluded, `max_passes` reached | Nothing launched | `pass_limit` |
@@ -504,8 +505,8 @@ A `pass_limit` or `run_not_appendable` refusal, and events waiting on a held
 run, alert the channel **once per run**, not once per event; every event is
 still logged. The flag clears when a pass launches, so a run that is repaired
 and blocks again is reported again. The listener resumes an interrupted pass before
-draining the pending pass. A manual resume is needed if recovery stops. A held run
-needs no such step: the human's reply resumes it, and its pending pass follows.
+draining the pending pass. A manual resume is needed if recovery stops. For a normal
+human selection, the reply resumes the run and its pending pass follows.
 
 Passes take a run slot like any launch and never bypass `max_concurrent_runs`.
 Their slot is registered per run, so two launches for one run never overlap.
@@ -781,8 +782,13 @@ hand. Only completion of that exact child releases the dependency.
 The listener reserves each attempt in the state DB before spawning.
 The child verifies that reservation when it takes the run lease. This
 also applies to parks and human replies. Human replies spend no attempt.
+A Slack reply still records the selection if recovery has stopped or reached
+its limit. It leaves the run for manual review. Check the `slack-hitl-reply`
+log for the manual command or a notice that a driver is already active.
 The final attempt remains pending while the reservation is live. The
-`interrupted-resume` log names the run and attempt. A committed station
+`interrupted-resume` log names the run and attempt. A successful resume
+adds an `interrupted-resume-complete` entry for the same event.
+A committed station
 or a manual resume resets the count. After three interrupted resumes
 without progress, or on a refusal, the listener stops and sends one alert
 with the manual command. Restarting the listener preserves that decision.

@@ -518,6 +518,11 @@ describe('subflow progress after a listener interruption', () => {
       await runExecutor({ db, flow, now: () => 1000, adapter: stubAdapter, io, runSubflow: seam });
       expect(db.getCard(DEFAULT_RUN_ID, 'card-1')?.lane).toBe(outcome === 'held' ? 'hold' : outcome);
       expect(invocations).toHaveLength(outcome === 'scrap' ? 3 : 1);
+      expect(db.getStateDb().query('SELECT run_id, card_id, station, child_run_id, attempt FROM subflow_holds').all())
+        .toEqual(outcome === 'held' ? [{
+          run_id: DEFAULT_RUN_ID, card_id: 'card-1', station: 'call-child',
+          child_run_id: deriveSubflowRunId(DEFAULT_RUN_ID, 'call-child', 0), attempt: 0,
+        }] : []);
       expect(db.getStateDb().query('SELECT resume_attempts FROM runs').get()).toEqual({
         resume_attempts: outcome === 'done' ? 0 : 2,
       });

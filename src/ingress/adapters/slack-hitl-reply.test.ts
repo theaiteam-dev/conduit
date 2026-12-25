@@ -368,6 +368,24 @@ describe('resume-after-reply (the original HITL reply-and-resume work — the lo
     expect(db.getIngressLog({ outcome: 'accepted' }).some((e) => e.reason?.includes('resume spawned'))).toBe(true);
   });
 
+  for (const condition of ['resume_stopped = 1', 'resume_attempts = 3', `holder_pid = ${process.pid}`]) {
+    it(`records the selection without spawning when ${condition}`, async () => {
+      db.acceptIngressEvent('Ev-busy', 1784200000000, {
+        flowId: 'studio', flowPath: '/repo/studio.yaml', runId: RUN, substrateJson: '{}',
+      });
+      db.getStateDb().exec(`UPDATE runs SET ${condition}`);
+      let spawned = false;
+      await resumeAfterHitlReply(db, RUN, async () => {
+        spawned = true;
+        return { ok: true };
+      });
+      expect(spawned).toBe(false);
+      expect(db.getStateDb().query(`SELECT 1 FROM runs WHERE ${condition} AND resume_claim IS NULL`).get()).toBeTruthy();
+      const log = db.getIngressLog({}).find(e => e.source === 'slack-hitl-reply');
+      expect(log?.reason).toContain(condition.startsWith('holder') ? 'in flight' : 'conduit resume');
+    });
+  }
+
   it('a run with NO ingress attribution journals the manual-resume instruction, never guesses a flow path', async () => {
     const spawned: unknown[] = [];
     await resumeAfterHitlReply(db, 'cli-run-1', async (req) => {

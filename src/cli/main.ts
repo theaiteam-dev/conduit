@@ -20,6 +20,7 @@ import { join, dirname, resolve, isAbsolute } from 'node:path';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Database } from 'bun:sqlite';
 import type { Card, FlowConfig } from '../types/kernel';
+import { withBusyRetry } from '../persistence/busy-retry';
 import type { ConduitDB } from '../persistence/db';
 import type { WorkerMessage } from '../worker/ipc-protocol';
 import { parseWorkerMessage, serializeWorkerMessage } from '../worker/ipc-protocol';
@@ -2123,11 +2124,12 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       }
     }
 
+    // A listener claim cannot authorize releasing a hold for human review.
     // A manual parent resume may continue a held dependency only after
     // that exact child has finished. Unrelated holds remain untouched.
     if (!listenerClaim) {
       const state = deps.db.getStateDb();
-      state.transaction(() => {
+      withBusyRetry(() => state.transaction(() => {
         const repaired = state.query(`
           SELECT h.card_id, h.station, h.attempt FROM subflow_holds h
           JOIN runs r ON r.run_id = h.child_run_id
@@ -2141,7 +2143,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
             .run(hold.station, hold.attempt, runId, hold.card_id);
           state.query('DELETE FROM subflow_holds WHERE run_id = ? AND card_id = ?').run(runId, hold.card_id);
         }
-      }).immediate();
+      }).immediate());
     }
 
     // Reclaim orphaned in-flight workers for this run → interrupted.
@@ -3371,7 +3373,7 @@ export function buildProductionDeps(): CliDeps {
     // Finish that verdict under the writer lock before considering a retry.
     if (child) {
       const state = db.getStateDb();
-      const completed = state.transaction(() => {
+      const completed = withBusyRetry(() => state.transaction(() => {
         if (hasLiveDriver(db, runId)) return false;
         return state.query(`
           UPDATE runs SET status = 'done', outcome = 'complete',
@@ -3380,7 +3382,7 @@ export function buildProductionDeps(): CliDeps {
             AND EXISTS (SELECT 1 FROM cards WHERE run_id = ?)
             AND NOT EXISTS (SELECT 1 FROM cards WHERE run_id = ? AND (lane != 'done' OR status != 'complete'))
         `).run(runId, fingerprint, runId, runId).changes > 0;
-      }).immediate();
+      }).immediate());
       if (completed) return { ok: true, interrupted: false };
     }
     const interrupted = holder !== null && getRunState(db, runId).status === 'halted';

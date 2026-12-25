@@ -33,20 +33,20 @@ export function hasResumeReservation(db: ConduitDB, runId: string): boolean {
 }
 
 /** A park reserves an attempt until the child takes the lease. A reply spends none. */
-export function reserveResume(db: ConduitDB, runId: string, source: 'parked' | 'hitl'): string | null {
+export function reserveResume(db: ConduitDB, runId: string, source: 'parked' | 'hitl'):
+  { claim: string } | { reason: 'busy' | 'stopped' | 'unavailable' } {
   const state = db.getStateDb();
   return state.transaction(() => {
-    if (hasLiveDriver(db, runId) || hasResumeReservation(db, runId)) return null;
+    if (hasLiveDriver(db, runId) || hasResumeReservation(db, runId)) return { reason: 'busy' as const };
     const run = db.getRun(runId);
-    if (!run || (source === 'parked' && (run.status !== 'halted' || run.outcome !== 'parked'))) return null;
+    if (!run || (source === 'parked' && (run.status !== 'halted' || run.outcome !== 'parked'))) return { reason: 'unavailable' as const };
     const parked = source === 'parked';
     const claim = newResumeClaim(parked);
     const changed = state.query(`
-      UPDATE runs SET resume_claim = ?, resume_attempts = resume_attempts + ?,
-        resume_stopped = 0
-      WHERE run_id = ? AND (? = 0 OR (resume_stopped = 0 AND resume_attempts < ?))
-    `).run(claim, Number(parked), runId, Number(parked), RESUME_LIMIT).changes;
-    return changed ? claim : null;
+      UPDATE runs SET resume_claim = ?, resume_attempts = resume_attempts + ?
+      WHERE run_id = ? AND resume_stopped = 0 AND resume_attempts < ?
+    `).run(claim, Number(parked), runId, RESUME_LIMIT).changes;
+    return changed ? { claim } : { reason: 'stopped' as const };
   }).immediate();
 }
 

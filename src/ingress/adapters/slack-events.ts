@@ -24,6 +24,7 @@
  * substrate field (NFR-5). It flows only into the injected verifyAuth seam.
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { resumeCommand } from '../../run/run-state';
 import { releaseResume, reserveResume } from '../gated-resume';
 import { deriveEventId } from '../event-id';
 import { applyHitlReply } from '../../channels/slack';
@@ -589,8 +590,19 @@ export async function resumeAfterHitlReply(
     });
     return;
   }
-  const claim = reserveResume(db, runId, 'hitl');
-  if (claim === null) return;
+  const reservation = reserveResume(db, runId, 'hitl');
+  if ('reason' in reservation) {
+    const busy = reservation.reason === 'busy';
+    const detail = busy ? 'a driver or resume is already in flight'
+      : reservation.reason === 'stopped' ? 'automatic recovery stopped' : 'the run is unavailable';
+    db.appendIngressLog({
+      source: 'slack-hitl-reply', eventId: null, outcome: busy ? 'duplicate' : 'spawn_failed',
+      reason: `Selection recorded for run '${runId}' but ${detail}.` +
+        (busy ? '' : ` Check the run before running ${resumeCommand(runId, flowPath)}`),
+    });
+    return;
+  }
+  const { claim } = reservation;
   let result;
   try {
     result = await spawnResume({ flowPath, runId, claim });

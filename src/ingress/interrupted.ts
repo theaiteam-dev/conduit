@@ -86,7 +86,13 @@ async function supervise(deps: ParkedResumeDeps, run: InterruptedRun): Promise<v
     }
     if (result.interrupted || result.superseded) return;
     if (hasLiveDriver(db, runId)) return;
-    if (result.ok && db.getRun(runId)?.status === 'done') return;
+    if (result.ok && db.getRun(runId)?.status === 'done') {
+      db.appendIngressLog({
+        source: 'interrupted-resume-complete', eventId, outcome: 'accepted',
+        reason: `conduit resume completed interrupted run '${runId}'`,
+      });
+      return;
+    }
     if (await reportPark(deps, run, SOURCE)) return;
     stopRecovery(deps, run, SOURCE, claim, 'refusal', result.error ?? 'The run halted.');
   } finally {

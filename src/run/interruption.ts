@@ -5,8 +5,24 @@ import { acquireRunLease, isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLive
 
 export const RESUME_LIMIT = 3;
 
+type ResumeClaim = Pick<RunLeaseHolder, 'holderPid' | 'holderStartTime'> & { id: string; parked: boolean };
+
+function parseResumeClaim(claim: string | null): ResumeClaim | null {
+  if (!claim) return null;
+  try {
+    const value = JSON.parse(claim);
+    if (!value || !Number.isSafeInteger(value.holderPid) || value.holderPid <= 0 ||
+        (value.holderStartTime !== null && (!Number.isSafeInteger(value.holderStartTime) || value.holderStartTime < 0)) ||
+        typeof value.id !== 'string' || !value.id || typeof value.parked !== 'boolean') return null;
+    return value;
+  } catch {
+    return null;
+  }
+}
+
 export function claimIsLive(claim: string | null): boolean {
-  return claim !== null && isLeaseHolderAlive(JSON.parse(claim) as RunLeaseHolder);
+  const owner = parseResumeClaim(claim);
+  return owner !== null && isLeaseHolderAlive(owner);
 }
 
 export function runFlowVersion(db: ConduitDB, runId: string): number | null {
@@ -28,8 +44,9 @@ export function resetResumeAttempts(state: Database, runId: string): void {
 export function acquireResumeLease(db: ConduitDB, runId: string, now: number, version: number, claim?: string, rebind = false) {
   const state = db.getStateDb();
   return withBusyRetry(() => state.transaction(() => {
-    if (claim !== undefined &&
-        !state.query('SELECT 1 FROM runs WHERE run_id = ? AND resume_claim = ?').get(runId, claim)) {
+    const reservation = parseResumeClaim(claim ?? null);
+    if (claim !== undefined && (!reservation ||
+        !state.query('SELECT 1 FROM runs WHERE run_id = ? AND resume_claim = ?').get(runId, claim))) {
       return null;
     }
     // Recheck after the CLI preflight in case a concurrent rebind won.
@@ -46,7 +63,7 @@ export function acquireResumeLease(db: ConduitDB, runId: string, now: number, ve
     }
     // A parked child now owns the lease. Only a death before this point
     // spends its provisional attempt. Later deaths leave a dead holder.
-    if (claim && JSON.parse(claim).parked) {
+    if (reservation?.parked) {
       state.query('UPDATE runs SET resume_attempts = MAX(0, resume_attempts - 1) WHERE run_id = ?').run(runId);
     }
     // A crash while driving a previously parked run is an interruption.

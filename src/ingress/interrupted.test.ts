@@ -310,3 +310,61 @@ test('a crash before the stop notice reaches the journal leaves it pending for r
   expect(alerts).toHaveLength(1);
   expect(calls).toEqual([]);
 });
+
+test('malformed reservations cannot authorize a child or break status and later sweeps', () => {
+  seed('bad');
+  seed('next');
+  for (const claim of ['{', 'null', '{"holderPid":-1}', '{}']) {
+    db.getStateDb().query("UPDATE runs SET resume_claim = ?, resume_attempts = 3 WHERE run_id = 'bad'").run(claim);
+    expect(acquireResumeLease(db, 'bad', now, 1, claim)).toBeNull();
+    expect(getRunState(db, 'bad')).toMatchObject({ recovery: 'stopped' });
+  }
+  resumeInterruptedRuns(deps);
+  expect(calls).toEqual(['next']);
+  expect(alerts).toHaveLength(1);
+});
+
+test('a successful resume records completion separately from the attempt', async () => {
+  seed('r');
+  resumeInterruptedRuns({ ...deps, resumeSpawn: async () => {
+    db.getStateDb().exec("UPDATE runs SET holder_pid = NULL, status = 'done', outcome = 'complete'");
+    return { ok: true };
+  } });
+  await Bun.sleep(0);
+  expect(db.getIngressLog({ eventId: 'r' }).map(e => e.source).sort()).toEqual([
+    'interrupted-resume', 'interrupted-resume-complete',
+  ]);
+  expect(db.getIngressEvent('r')?.spawn_state).toBe('spawned');
+  expect(alerts).toEqual([]);
+});
+
+for (const canResume of [true, false]) {
+  test(`a re-driven launch dies after seeding with canResume=${canResume}`, async () => {
+    seed('r', now, 'empty');
+    db.markIngressFailed('r');
+    const report = await redriveOnBoot({ ...deps, cap: 3, canResume, respawn: async () => {
+      db.insertCard({
+        run_id: 'r', id: 'c', status: 'working', lane: 'work', parent_id: null,
+        wave: 0, attempt: 0, owned_paths: [], rework_count: 0,
+      });
+      return { result: 'spawned', exited: Promise.resolve({ code: 137 }) };
+    } });
+    await Bun.sleep(0);
+    expect(report.spawned).toEqual(['r']);
+    expect(deps.slots.inFlight('r')).toBe(false);
+    expect(db.getIngressEvent('r')?.spawn_attempts).toBe(2);
+    expect(attempts('r')).toBe(0);
+    if (!canResume) {
+      expect(db.getIngressEvent('r')?.spawn_state).toBe('failed');
+      expect(db.getIngressLog({ outcome: 'spawn_failed' })).toHaveLength(1);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]).toContain('conduit resume');
+      return;
+    }
+    expect(db.getIngressEvent('r')?.spawn_state).toBe('spawned');
+    expect(db.getIngressLog({ outcome: 'spawn_failed' })).toEqual([]);
+    expect(alerts).toEqual([]);
+    resumeInterruptedRuns(deps);
+    expect(calls).toEqual(['r']);
+  });
+}

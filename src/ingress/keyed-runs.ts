@@ -53,7 +53,7 @@
  */
 import type { ConduitDB, IngressEventRecord, KeyedRunRecord } from '../persistence/db';
 import { isLeaseHolderAlive, peekRunLeaseHolder } from '../run/run-lock';
-import { isFailedLaunch } from '../run/run-state';
+import { isFailedLaunch, resumeCommand } from '../run/run-state';
 import {
   checkRunAppendable,
   nextPassNumber,
@@ -135,6 +135,7 @@ type Decision =
   | { kind: 'launch'; pass: number }
   | { kind: 'in_flight'; why: string }
   | { kind: 'parked' }
+  | { kind: 'stopped' }
   | { kind: 'held'; detail: string }
   | { kind: 'pass_limit'; detail: string }
   | { kind: 'not_appendable'; detail: string };
@@ -162,6 +163,11 @@ function passInFlight(deps: KeyedRunDeps, runId: string, beforeEventId: string |
 
 function decide(deps: KeyedRunDeps, keyed: KeyedRunRecord, beforeEventId: string | null): Decision {
   const { db } = deps;
+  // A stopped run can also have a held card or an older failed event.
+  // Neither will make progress until an operator resumes the run.
+  if (db.getStateDb().query('SELECT 1 FROM runs WHERE run_id = ? AND resume_stopped = 1').get(keyed.run_id)) {
+    return { kind: 'stopped' };
+  }
   const why = passInFlight(deps, keyed.run_id, beforeEventId);
   if (why !== null) return { kind: 'in_flight', why };
 
@@ -606,6 +612,9 @@ export async function routeKeyedEvent(
       return coalesce(deps, keyed, event, 'the run is parked and resumes on its own');
     case 'held':
       return coalesceHeld(deps, keyed, event, decision.detail);
+    case 'stopped':
+      return refuse(deps, keyed, event, 'run_not_appendable',
+        `automatic recovery stopped. Check the run before running ${resumeCommand(keyed.run_id, keyed.flow_path)}`);
     case 'pass_limit':
       return refuse(deps, keyed, event, 'pass_limit', decision.detail);
     case 'not_appendable':
@@ -688,6 +697,7 @@ export async function drainKeyedRun(deps: KeyedRunDeps, runId: string): Promise<
     case 'in_flight':
     case 'parked':
     case 'held':
+    case 'stopped': // Keep previously accepted work for the manual resume.
       return null;
     case 'pass_limit': {
       // refusePass() writes the durable marks and logs before the pending pointer
