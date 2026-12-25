@@ -7,6 +7,9 @@
 # Baseline at introduction: ~2.6k tests in under a minute locally; the
 # timeout is generous headroom for slower shared runners, not an expectation.
 #
+# `bun run test` runs the files in several `bun test` processes at once
+# (scripts/test-parallel.ts) and fails unless every file ran.
+#
 # Run the scoped `bun run test` script (src/ only), NOT bare `bun test` —
 # bun's default test discovery walks the whole repo tree, so a bare `bun
 # test` would also pick up blackbox/ and run that suite twice, once here and
@@ -79,7 +82,8 @@ jobs:
       # AST fingerprints can go stale repo-wide on a version bump, and a
       # long-running journey suite. This check has neither exposure: same
       # runner, same lockfile, same `bun test` as the step above, fully
-      # deterministic, ~3s for all five mutants. There is nothing to burn in.
+      # deterministic, a few seconds for the whole manifest. There is nothing
+      # to burn in.
       #
       # It belongs in the REQUIRED gate because of what it catches. The five
       # fold sites move real money into the run/wave budgets, and deleting one
@@ -89,8 +93,7 @@ jobs:
       # what this failure mode looks like, so a check that merely advises is a
       # check nobody reads at the moment it matters.
       #
-      # The script restores every file it edits (finally + SIGINT/SIGTERM) and
-      # verifies the restore byte-for-byte, so a failure here leaves no mutated
-      # source behind for later steps.
+      # The script mutates temporary copies of src/, never the checkout, so a
+      # failure here leaves no mutated source behind for later steps.
       - name: Mutation check (harness usage fold sites)
         run: bun run test:mutation

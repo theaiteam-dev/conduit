@@ -217,7 +217,7 @@ instead of the accumulator.
 
 `bun run test:mutation` (`scripts/mutation-check.ts`) deletes each fold site in
 turn and requires a named test to fail. It runs in the required CI gate and
-takes about three seconds. Two obligations follow:
+takes a few seconds. It mutates temporary copies of `src/`, never the checkout. Two obligations follow:
 
 - **Assert on the accumulator, not the journal.** A test that proves usage was
   *recorded* does not prove it was *counted*. Reach for `tokensSpent`, or for a

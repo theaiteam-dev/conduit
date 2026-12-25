@@ -80,7 +80,13 @@ function stationScript(name: string, opts: { wait?: boolean; switchTo?: string }
     [
       '#!/bin/sh',
       `cat /proc/$$/status > "${dir}/${name}.status"`,
-      `cat /proc/$PPID/status > "${dir}/${name}.kernel.status"`,
+      // The kernel lowers its ambient set once the spawn returns, and this script can run before that. So give
+      // it up to 5 s, and keep the last status either way: one that never lowers them is recorded as it is.
+      `n=0`,
+      `while cat /proc/$PPID/status > "${dir}/${name}.kernel.status"; [ $n -lt 100 ]; do`,
+      `  grep -q '^CapAmb:[[:space:]]*0*$' "${dir}/${name}.kernel.status" && break`,
+      `  sleep 0.05; n=$((n+1))`,
+      `done`,
       ...(opts.wait
         ? [`i=0`, `while [ ! -e "${dir}/release" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done`]
         : []),

@@ -2,7 +2,8 @@
  * Harness journey 4: the idle timeout kills a silent harness call, the call
  * is retried up to the attempt cap, and descendants die with it.
  *
- * The station declares `worker.idle_timeout_seconds: 1`. On every call
+ * The station declares `worker.idle_timeout_seconds: 2`, which a slow
+ * host needs to start the stub and its sleeper. On every call
  * fake-claude prints its system/init line, spawns a `setsid` sleeper (a new
  * session, so it leaves the stub's process group, as every Claude Code
  * Bash-tool command does), then writes nothing more and never exits.
@@ -55,7 +56,7 @@ stations:
       prompt_file: prompts/maker.md
       prompt_version: "1"
       timeout_seconds: 30
-      idle_timeout_seconds: 1
+      idle_timeout_seconds: 2
       output_schema:
         fields:
           - { name: summary, type: string, required: true }
@@ -144,7 +145,7 @@ describe("harness journey: idle timeout kills and retries a silent harness call"
     // Every attempt's span records why it failed.
     const outcomes = f.journalSpans().filter((s) => s.name === "research.harness").map((s) => s.attributes.outcome);
     expect(outcomes).toEqual(Array.from({ length: ATTEMPTS }, () => "harness-idle-timeout"));
-    // Each call idled out at ~1s. The span's own duration pins that the idle
+    // Each call idled out at ~2s. The span's own duration pins that the idle
     // timer fired, not the 30s wall-clock bound, without timing the whole run.
     const durations = f.journalSpans().filter((s) => s.name === "research.harness").map((s) => s.duration_ms);
     expect(durations).toHaveLength(ATTEMPTS);

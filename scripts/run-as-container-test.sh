@@ -68,5 +68,5 @@ docker run --rm --init --privileged --cgroupns=private --user root --entrypoint 
     exec setpriv --reuid=conduit --regid=conduit --init-groups \
       --inh-caps=-all,+setuid,+setgid --ambient-caps=-all,+setuid,+setgid \
       --bounding-set=-all,+setuid,+setgid \
-      env HOME=/tmp/conduit-home bun test "$@"
+      env HOME=/tmp/conduit-home bun scripts/test-parallel.ts "$@"
   ' sh $tests
