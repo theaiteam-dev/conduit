@@ -182,6 +182,9 @@ interface RawOutputField {
 
 /** Parsed critic block inside a station's check config. */
 interface RawCritic {
+  params?: RawWorker['params'];
+  /** Per-attempt timeout for a model gate critic. */
+  timeout_ms?: unknown;
   role?: string;
   model?: string;
   prompt_file?: string;
@@ -598,6 +601,8 @@ function buildStationConfig(
       reworkCap: (chk.rework_cap as number | undefined) ?? 0,
       criticInputScope: [...(raw.inputs ?? []), ...(raw.outputs ?? [])],
     };
+    if (chk.critic.params !== undefined) gateCheck.criticParams = chk.critic.params;
+    if (chk.critic.timeout_ms !== undefined) gateCheck.criticTimeoutMs = chk.critic.timeout_ms as number;
     // WI-442: preserve the critic's human-readable role label (omit when absent).
     if (chk.critic.role !== undefined) gateCheck.criticRole = chk.critic.role;
     // WI-570: an agentic (harness) critic (omit when absent, never a false '').
@@ -1020,6 +1025,14 @@ function collectErrors(
         });
       }
     }
+    const critic = station.check?.critic;
+    if (critic?.timeout_ms !== undefined &&
+        (!isIntInRange(critic.timeout_ms, 1) || critic.harness !== undefined || station.check?.kind === 'rank')) {
+      errors.push({
+        code: 'INVALID_CRITIC_TIMEOUT_MS',
+        message: `Station '${station.id}' check.critic.timeout_ms requires a positive integer and a model gate critic. Use timeout_seconds for a harness critic.`,
+      });
+    }
     // Same foot-gun guard for the harness critic's bound (mirrors the worker
     // timeout: 0 = "kill instantly" is rejected fail-closed at load).
     const criticTimeoutSeconds = station.check?.critic?.timeout_seconds;
@@ -1031,18 +1044,14 @@ function collectErrors(
           `'${String(criticTimeoutSeconds)}' — must be an integer >= 1`,
       });
     }
-    // The bound is consumed ONLY by a harness critic's invocation — a
-    // model-based critic call has no wall-clock surface, so a declared
-    // timeout would be silently dropped. Config is validated, not trusted:
-    // declared-but-ignored config is rejected at load (same posture as the
-    // image_inputs non-transform rejection below).
+    // Keep the existing seconds setting exclusive to harness invocations.
     if (criticTimeoutSeconds !== undefined && station.check?.critic?.harness === undefined) {
       errors.push({
         code: 'CRITIC_TIMEOUT_REQUIRES_HARNESS',
         message:
           `Station '${station.id}' sets check.critic.timeout_seconds but its critic ` +
           `declares no harness — the bound applies only to harness-critic invocations ` +
-          `and would be silently ignored; remove it or set check.critic.harness`,
+          `— use check.critic.timeout_ms for a model gate critic`,
       });
     }
   }

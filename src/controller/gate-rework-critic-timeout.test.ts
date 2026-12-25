@@ -22,7 +22,8 @@ import { join, dirname } from 'node:path';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
-import type { ModelAdapter } from '../worker/adapter';
+import type { ModelAdapter, ModelCall } from '../worker/adapter';
+import { createOpenAiAdapter } from '../worker/openai-adapter';
 import {
   createHarnessRegistry,
   type HarnessAdapter,
@@ -126,6 +127,47 @@ describe('runGateRework — criticTimeoutMs threads into the harness invocation'
       ownedDirInputs: [],
       validBackEdges: [{ from: 'ideate', to: 'ideate' }],
     };
+  }
+
+  for (const configured of [true, false]) {
+    it(`sends the loaded model critic settings through the gateway (configured=${configured})`, async () => {
+      const flow = gatedFlow(null, { harness: false });
+      const yaml = configured ? flow.replace('      on_reject:', [
+        '        params: { reasoning_effort: low, unsupported: ignored }',
+        '        timeout_ms: 1250',
+        '      on_reject:',
+      ].join('\n')) : flow;
+      mkdirSync(join(dir, 'prompts'));
+      for (const [file, text] of Object.entries(PROMPTS)) writeFileSync(join(dir, file), text);
+      writeFileSync(join(dir, 'flow.yaml'), yaml);
+      const loaded = loadFlow(join(dir, 'flow.yaml'));
+      if (!loaded.ok) throw new Error(JSON.stringify(loaded.errors));
+      const gateConfig = loaded.flow.stations.ideate!.gateCheck!;
+      seedCard(db!, 'card-1');
+      writeFileSync(join(dir, 'idea.json'), '{}');
+      const calls: ModelCall[] = [];
+      const bodies: Record<string, unknown>[] = [];
+      const gateway = createOpenAiAdapter({
+        env: { CONDUIT_API_KEY: 'test', CONDUIT_BASE_URL: 'https://example.invalid' },
+        fetchFn: (async (_url, init) => {
+          bodies.push(JSON.parse(String(init?.body)));
+          return Response.json({
+            choices: [{ message: { content: '{"verdict":"pass","findings":[]}' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 2, completion_tokens: 1 },
+          });
+        }) as typeof fetch,
+      });
+      const result = await runGateRework({
+        ...buildInput(recordingAdapter([])),
+        gateConfig,
+        adapter: { call(req) { calls.push(req); return gateway.call(req); } },
+      });
+      expect(result.action).toBe('pass');
+      expect(calls[0]?.params).toEqual(configured ? { reasoning_effort: 'low', unsupported: 'ignored' } : {});
+      expect(calls[0]?.timeoutMs).toBe(configured ? 1250 : undefined);
+      expect(bodies[0]?.reasoning_effort).toBe(configured ? 'low' : undefined);
+      expect(bodies[0]).not.toHaveProperty('unsupported');
+    });
   }
 
   it('passes gateConfig.criticTimeoutMs verbatim when set', async () => {
@@ -246,9 +288,20 @@ describe('loadFlow — check.critic.timeout_seconds', () => {
     });
   }
 
-  // Config is validated, not trusted: a bound on a critic with no harness
-  // has no consumer (model-critic calls carry no wall-clock surface) and
-  // would be silently dropped — rejected at load instead.
+  for (const value of ['0', '1.5', '-1', '"100"']) {
+    it(`refuses invalid model timeout_ms ${value}`, () => {
+      const result = loadInline(gatedFlow(value, { harness: false }).replace('timeout_seconds', 'timeout_ms'), PROMPTS);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.errors.map(e => e.code)).toContain('INVALID_CRITIC_TIMEOUT_MS');
+    });
+  }
+
+  it('refuses timeout_ms for a harness critic', () => {
+    const result = loadInline(gatedFlow('10').replace('timeout_seconds', 'timeout_ms'), PROMPTS);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.errors.map(e => e.code)).toContain('INVALID_CRITIC_TIMEOUT_MS');
+  });
+
   it('rejects timeout_seconds on a harness-less (model) critic with CRITIC_TIMEOUT_REQUIRES_HARNESS', () => {
     const result = loadInline(gatedFlow('1800', { harness: false }), PROMPTS);
     expect(result.ok).toBe(false);

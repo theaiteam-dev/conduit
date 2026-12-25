@@ -482,15 +482,9 @@ export interface StationGateConfig {
    * `criticModel`); the gate uses `criticAgent ?? adapter default`.
    */
   criticAgent?: string;
-  /**
-   * Wall-clock bound for an agentic (harness) critic's invocation, in ms
-   * (check.critic.timeout_seconds * 1000). Absent -> the engine default
-   * (DEFAULT_HARNESS_CRITIC_TIMEOUT_MS, 5 minutes). Mirrors the maker's
-   * worker.timeout_seconds: a critic that must re-read long-form inputs
-   * (full podcast transcript + draft + prior findings) cannot always fit
-   * the default — a killed critic invoke otherwise fail-closes the card
-   * to scrap (harness-critic-invoke-failed) on a healthy draft.
-   */
+  /** Inference settings sent through the transform adapter's allowlist. */
+  criticParams?: Record<string, unknown>;
+  /** Per gateway attempt (timeout_ms) or harness invocation (timeout_seconds converted to ms). */
   criticTimeoutMs?: number;
 }
 

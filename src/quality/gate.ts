@@ -53,6 +53,7 @@ export interface GateConfig {
   model: string;
   prompt: string;
   params: Record<string, unknown>;
+  timeoutMs?: number;
   adapter: ModelAdapter;
   db: ConduitDB;
   /** Default back-edge lane used when the critic omits return_to. */
@@ -269,6 +270,7 @@ export async function runGateCheck(config: GateConfig): Promise<GateDecision> {
     model: config.model,
     prompt: config.prompt,
     params: config.params,
+    timeoutMs: config.timeoutMs,
     schema: gateCriticSchema,
     adapter: config.adapter,
     db: config.db,

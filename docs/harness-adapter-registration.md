@@ -589,6 +589,11 @@ failure mode scraps under its own named reason
 `model-incompatible` label — each names the specific thing that went wrong
 in `gate_verdict` / journal output.
 
+A [model gate critic](../SPEC.md#check-archetypes-checkkind) accepts
+`check.critic.params` (for example `{ reasoning_effort: low }`) and
+`check.critic.timeout_ms` per gateway attempt. The adapter filters parameters
+exactly as it does for a transform worker.
+
 A transform critic (`check.critic.model`, no `harness`) returns the same
 verdict shape as its response text and is retried up to
 `max_execution_attempts`. When no attempt yields a valid verdict, it scraps

@@ -11,6 +11,11 @@ historical context, not public releases or public repository history.
 
 ## [Unreleased]
 
+### Added
+
+- Model gate critics accept `check.critic.params` and an optional per-attempt
+  `check.critic.timeout_ms` ([#170](https://github.com/theaiteam-dev/conduit/issues/170)).
+
 ## [2.2.0] - 2026-12-25
 
 **Before upgrading:** stop every process that uses the state DB, back it up, and

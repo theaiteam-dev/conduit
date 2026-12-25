@@ -904,6 +904,23 @@ strictly separate (rev-1 H7):
 - **`market`** — the real grader is external (clicks, signups, watch-time). Internal
   critics become a cheap **pre-filter**; the fitness function lives downstream (§13).
 
+**Model gate critics.** Set `check.critic.params` to pass inference settings
+through the same adapter allowlist as `worker.params`. The default is an empty
+mapping. Set `check.critic.timeout_ms` to a positive integer to bound each
+gateway attempt. Omit it to use the gateway default. A harness gate critic
+uses `check.critic.timeout_seconds` for the whole invocation.
+
+```yaml
+check:
+  kind: gate
+  on_reject: draft
+  critic:
+    model: reviewer
+    prompt_file: prompts/review.md
+    params: { reasoning_effort: low }
+    timeout_ms: 30000
+```
+
 ### Check classes (`check.class`)
 - **`taste`** — market-replaceable; thin as the external signal cheapens.
 - **`risk`** — brand / safety / legal / compliance. **Mandatory regardless of signal
