@@ -892,7 +892,6 @@ function collectErrors(
   const stationIds = new Set(stations.map((s) => s.id));
   const terminalLanes = new Set(yaml.terminal_lanes ?? []);
 
-  validateKeys(yaml, errors);
   validateProtections(yaml, errors);
 
   // terminal_lanes, when explicitly declared, must be non-empty. A flow with no
@@ -2935,9 +2934,9 @@ export function loadFlow(
   }
 
   // ── Parse ─────────────────────────────────────────────────────────────────
-  let yaml: RawYaml;
+  let parsed: unknown;
   try {
-    yaml = parse(content) as RawYaml;
+    parsed = parse(content);
   } catch (err) {
     return {
       ok: false,
@@ -2950,6 +2949,28 @@ export function loadFlow(
     };
   }
 
+  if (!isMapping(parsed)) {
+    return { ok: false, errors: [{ code: 'INVALID_FLOW', message: 'flow.yaml must be a mapping.' }] };
+  }
+  const yaml = parsed as RawYaml;
+
+  // Check keys against the original indices. All subsequent passes, including
+  // subflow resolution, need a list of mappings even when collecting errors.
+  const errors: FlowValidationError[] = [];
+  validateKeys(yaml, errors);
+  if (yaml.stations !== undefined) {
+    if (!Array.isArray(yaml.stations)) {
+      errors.push({ code: 'INVALID_STATIONS', message: 'stations must be a list of mappings.' });
+      yaml.stations = [];
+    } else {
+      yaml.stations = yaml.stations.filter((station, index) => {
+        if (isMapping(station)) return true;
+        errors.push({ code: 'INVALID_STATION', message: `stations[${index}] must be a mapping.` });
+        return false;
+      });
+    }
+  }
+
   // Resolved once per loadFlow call and threaded through validation,
   // composition, and the execution-surface warnings pass below — see
   // resolveSkillCached's doc comment for why this is sound (flowDir and
@@ -2957,7 +2978,7 @@ export function loadFlow(
   const skillCache: SkillResolutionCache = new Map();
 
   // ── Validate ──────────────────────────────────────────────────────────────
-  const errors = collectErrors(yaml, flowDir, skillCache, options);
+  errors.push(...collectErrors(yaml, flowDir, skillCache, options));
 
   // ── Subflow references (the original multi-flow engine work): resolve transitively, fail-closed ─────
   // Runs after collectErrors (which owns per-field shape checks) but folds its

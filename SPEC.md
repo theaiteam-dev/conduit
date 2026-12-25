@@ -279,7 +279,7 @@ against the matrix.
 | A card's dependency lands in `scrap` | dependent → `scrap` or `hold` per `on_dep_scrap` policy (default `hold` — escalate). |
 | Station has no idle worker indefinitely | stays `ready`; the **liveness watchdog** (§8) alerts on no-progress, distinct from the consumption andon. |
 | Card created (parent or child) | Starts as `(lane=intake, status=waiting)`. On the first tick the kernel evaluates deps; if satisfied, transitions to `(lane=<first_station>, status=ready)`; otherwise stays `status=waiting` until deps clear. `intake` is transient — no card lingers there. |
-| `hold` with no human | does **not** consume budget; if `hold_timeout` is set, the kernel applies the card's `on_timeout` action — `scrap`, `proceed_with_findings`, or `escalate` (§4A). If `hold_timeout` is omitted, the card holds indefinitely. `on_timeout` is **required** when `hold_timeout` is set; the kernel rejects the config at load otherwise. |
+| `hold` with no human | A hold consumes no budget and lasts indefinitely by default. Setting `hold_timeout_seconds` requires an `on_timeout` action of `scrap`, `proceed_with_findings` or `escalate` (§4A). The loader rejects a timeout without an action. |
 | Andon trips mid-flight | new claims blocked; in-flight workers **drain-and-checkpoint** (§8). |
 | Parent fanned-out, child scraps | fan-in policy decides (§6): `all` → parent holds/scraps; `quorum(k)`/`best_effort` → proceed with the child dropped. |
 | Parent fanned-out, child lands in `hold` | the child is not a survivor (§6): the parent holds (`child_held`) under every policy, `quorum(k)` and `best_effort` included. |
@@ -289,7 +289,8 @@ against the matrix.
 ## 4. The Routing — `flow.yaml` (the engine/config seam)
 
 A flow is **data**, not code. The same Kernel runs any flow by loading and validating
-its routing.
+its routing. The document must be a mapping. When present, `stations` must be a
+list of mappings.
 
 **Unknown keys fail at load.** Run `conduit explain <flow.yaml>` with the new
 binary before upgrading. The loader reports every unknown key (`UNKNOWN_KEY`)
@@ -591,9 +592,9 @@ override); a confirmed reply spawns `conduit resume` for the parked run.
 **HITL over a channel = the `hold` lane wired to a channel.** The outbound message carries
 a **correlation ID** (card/asset id). The human's reaction (emoji, button, reply) arrives
 asynchronously, is mapped back to the card, and is injected as the selection / managerial
-note (§3). It honors `hold_timeout`; when the timeout fires, the kernel applies the card's `on_timeout`
+note (§3). After `hold_timeout_seconds`, the kernel applies the card's `on_timeout`
 action (`scrap` | `proceed_with_findings` | `escalate`). `on_timeout` is **required** in
-config whenever `hold_timeout` is set — the kernel rejects the config at load otherwise.
+config whenever `hold_timeout_seconds` is set — the kernel rejects the config at load otherwise.
 The safe default is `scrap` (fail closed); `proceed_with_findings` attaches "no selection
 made" and continues; `escalate` re-posts the HITL prompt to an alert channel. For `rank`
 selections, never silently auto-pick — use `proceed_with_findings` or `scrap`. Per §3,
@@ -789,7 +790,7 @@ channels:
       target: "#campaigns"
       uses: [status, hitl, alerts, delivery]  # any subset
       hold_timeout_seconds: 1800
-      on_timeout: scrap                        # scrap | proceed_with_findings | escalate; required when hold_timeout is set
+      on_timeout: scrap                        # required when hold_timeout_seconds is set
 
 stations:
   - id: deliver-photo

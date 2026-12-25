@@ -33,6 +33,35 @@ stations:
 `;
 }
 
+describe('malformed station lists', () => {
+  it('requires a flow mapping before inspecting stations', () => {
+    expect(errors('null')).toEqual([{ code: 'INVALID_FLOW', message: 'flow.yaml must be a mapping.' }]);
+  });
+
+  it.each(['null', '3', 'make', '{ id: make }'])('rejects stations: %s without throwing', value => {
+    expect(errors(`stations: ${value}`)).toContainEqual({
+      code: 'INVALID_STATIONS', message: 'stations must be a list of mappings.',
+    });
+  });
+
+  it('reports malformed entries by index alongside other station and subflow errors', () => {
+    const result = errors(`stations:
+  - null
+  - make
+  - []
+  - id: parent
+    worker: { kind: subflow, flow: missing.yaml }
+    timeout_seconds: 2
+    effectful: "yes"`);
+    expect(result.filter(e => e.code === 'INVALID_STATION').map(e => e.message)).toEqual([
+      'stations[0] must be a mapping.',
+      'stations[1] must be a mapping.',
+      'stations[2] must be a mapping.',
+    ]);
+    expect(result.map(e => e.code)).toEqual(expect.arrayContaining(['UNKNOWN_KEY', 'INVALID_BOOLEAN', 'SUBFLOW_INVALID']));
+  });
+});
+
 describe('unknown flow keys', () => {
   it('collects typos, misplaced settings and independent validation errors together', () => {
     const result = errors(`
