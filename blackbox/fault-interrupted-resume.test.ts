@@ -82,6 +82,7 @@ const waitOnce = `
       try {
         if (readFileSync(events, "utf8").includes("populated 1")) writeFileSync("overlap", "yes");
       } catch (err) { if (err.code !== "ENOENT") throw err; }
+      writeFileSync("checked-group", "yes");
     }
   }
 `;
@@ -108,7 +109,7 @@ for (const both of [true, false]) {
     await h.waitFor(async () => (await status(id)).includes("outcome=complete"));
     expect(read("first.txt")).toBe("x");
     expect(read("calls")).toBe("xx");
-    if (process.env.CONDUIT_REQUIRE_CGROUP_CONTAINMENT) expect(read("group")).toMatch(/\/conduit-\d+-/);
+    if (process.env.CONDUIT_REQUIRE_CGROUP_CONTAINMENT) expect(read("checked-group")).toBe("yes");
     expect(read("overlap")).toBe("");
     expect(h.ingressEvent("first")).toMatchObject({ spawn_state: "spawned", spawn_attempts: 1 });
     expect(attempts()).toHaveLength(1);
@@ -199,7 +200,7 @@ channels:`;
   expect(alerts()).toEqual([]);
 }, 60_000);
 
-async function interruptSubflow(effectful = false) {
+async function interruptSubflow(fault?: "pending effect" | "version change") {
   const parentFlow = flow.replace(/stations:[\s\S]*channels:/, `stations:
   - id: child
     worker: { kind: subflow, flow: ./child.yaml }
@@ -210,18 +211,23 @@ channels:`);
   const childFlow = flow.replace("flow: interrupted", "flow: nested")
     .replace(/channels:[\s\S]*security:/, "security:").replace("inputs: []", "inputs: [input.txt]");
   const { id } = await launch(waitOnce, parentFlow,
-    effectful ? childFlow.replace("id: second", "id: second\n    effectful: true") : childFlow);
+    fault === "pending effect" ? childFlow.replace("id: second", "id: second\n    effectful: true") : childFlow);
   await h.waitFor(() => !!read("driver") && h.spawns.runInvocations().length >= 2);
   const parent = h.spawns.runInvocations().find(r => r.args.includes(id))!;
+  const child = h.spawns.runInvocations().find(r => r.pid === Number(read("driver")))!;
+  const childId = child.args[child.args.indexOf("--run-id") + 1]!;
   await h.killListener();
   process.kill(parent.pid, "SIGKILL");
   process.kill(Number(read("driver")), "SIGKILL");
+  if (fault === "version change") {
+    writeFileSync(file("../child.yaml"), childFlow.replace("flow_version: 1", "flow_version: 2"));
+  }
   await h.restartListener();
-  return id;
+  return { id, childId };
 }
 
 test("only the parent gets an ingress resume and it recovers its interrupted child", async () => {
-  const id = await interruptSubflow();
+  const { id } = await interruptSubflow();
   await h.waitFor(async () => (await status(id)).includes("outcome=complete"));
   expect(read("first.txt")).toBe("x");
   expect(read("calls")).toBe("xx");
@@ -230,12 +236,29 @@ test("only the parent gets an ingress resume and it recovers its interrupted chi
   expect(alerts()).toEqual([]);
 }, 60_000);
 
-test("a child with a pending effect holds its parent instead of starting a new attempt", async () => {
-  const id = await interruptSubflow(true);
-  await h.waitFor(async () => (await status(id)).includes("held (1 held card") || read("calls") === "xx");
-  expect(read("calls")).toBe("x");
-  expect(read("first.txt")).toBe("x");
-  await h.waitFor(() => alerts().length === 1);
-  expect(attempts()).toHaveLength(1);
-  expect(alerts()[0]).toContain(id);
-}, 60_000);
+for (const fault of ["pending effect", "version change"] as const) {
+  test(`a child with a ${fault} holds its parent and alerts once across restarts`, async () => {
+    const { id, childId } = await interruptSubflow(fault);
+    await h.waitFor(() => alerts().length > 0);
+    expect(await status(id)).toContain("held (1 held card");
+    await h.killListener();
+    await h.restartListener();
+    expect(await status(id)).toContain("held (1 held card");
+    expect(read("calls")).toBe("x");
+    expect(read("first.txt")).toBe("x");
+    expect(attempts()).toHaveLength(1);
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()[0]).toContain(id);
+    if (fault === "version change") {
+      const resumeParent = () => h.runConduit(["resume", file("../http-anchor.yaml"), "--run", id]);
+      await resumeParent();
+      expect(await status(id)).toContain("held (1 held card");
+      expect((await h.runConduit(["resume", file("../child.yaml"), "--run", childId, "--rebind"])).exitCode).toBe(0);
+      expect(await status(childId)).toContain("outcome=complete");
+      expect((await resumeParent()).exitCode).toBe(0);
+      expect(await status(id)).toContain("outcome=complete");
+      expect(read("first.txt")).toBe("x");
+      expect(read("calls")).toBe("xx");
+    }
+  }, 60_000);
+}

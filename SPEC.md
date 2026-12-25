@@ -688,17 +688,28 @@ no held card and no recorded park. If all work waits on rate limits, wait
 until the first release. A launch that seeded no card stays under the
 launch retry cap. Only the parent drives a subflow child. If child recovery
 is refused or leaves a pending effect on hold, hold the parent too. A new
-child attempt would lose the original child's outbox protection.
+child attempt would lose the original child's outbox protection. Wait for a
+surviving driver only within the parent's remaining time. If the child
+committed all its cards to done before dying, keep that result. Record
+the exact child when holding a parent. A manual parent resume may release
+that hold once the child has completed.
 
 Start `conduit resume <flow> --run <id>` in event order, without waiting for
 exit. Require a free run slot and suppress concurrent launches or resumes
 for that event or run. Reserve the attempt durably before spawning. The
-child must still own the reservation when it acquires the lease. Preserve
+child must still own the reservation when it acquires the lease. Parked
+runs and human replies also reserve their resumes. Charge a parked
+preflight against the interruption limit and return the attempt on lease
+acquisition. A shared version pin alone cannot authorize automatic
+recovery. Check every selected flow version
+before driving a bare resume. Appending a pass must preserve the version
+pin and refuse a mismatch until explicit rebind. Preserve
 the pass budget, checkpoint and pending outbox rules (§5). Never rebind
 automatically. Log each attempt as `interrupted-resume`. Stop and alert once
 with the manual command on refusal or after three interrupted resumes
 without a completed station. Persist the count and stop decision across
-restarts. A station commit resets the count. A manual resume clears both.
+restarts. Record the pending notice with the stop so a restart can
+dispatch it. A station commit resets the count. A manual resume clears both.
 Run status reports pending recovery or the stop and manual command.
 
 ```yaml
@@ -1367,6 +1378,8 @@ write-lock contention at batch scale (rev-1 M1).
 | `outbox` | effectful-side-effect intent log + idempotency keys (§5) |
 | `active_workers` | claimed slots + **heartbeat lease** (`lease_until`) (§9, rev-1 H8) |
 | `runs` | per-run lease, workspace, flow version, status, outcome and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
+| `resume_notices` | pending operator notifications for stopped recoveries |
+| `subflow_holds` | child run and attempt that a held parent must recheck |
 | `ingress_events` | ingress dedup log and launch ledger, keyed on `event_id` — prevents a listener restart from re-triggering billed runs (§4A). Each row also carries `spawn_state` (`accepted`, `spawned`, `failed`; for keyed runs, `coalesced` into a pending pass or `refused`), `spawn_attempts`, and the attribution the re-drive relaunches from (`flow_id`, `flow_path`, `run_id`, `substrate_json`). Only `accepted` and `failed` rows under the attempt cap are re-driven |
 | `ingress_keyed_runs` | per-run state for a `run_key` ingress binding: the subject key, `max_passes`, the pending event, and the alert-once flag, so a pending pass survives a listener restart (§4A) |
 | `run_pass_events` | which pass of a run consumed each ingress event, written by the kernel with the pass's entry card, so no event is launched twice and a pass lists every event it covers (§4A) |

@@ -1,9 +1,19 @@
 import type { Database } from 'bun:sqlite';
 import type { ConduitDB } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
-import { acquireRunLease, isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness } from './run-lock';
+import { acquireRunLease, isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness, type RunLeaseHolder } from './run-lock';
 
 export const RESUME_LIMIT = 3;
+
+export function claimIsLive(claim: string | null): boolean {
+  return claim !== null && isLeaseHolderAlive(JSON.parse(claim) as RunLeaseHolder);
+}
+
+export function runFlowVersion(db: ConduitDB, runId: string): number | null {
+  const row = db.getStateDb().query('SELECT flow_version FROM runs WHERE run_id = ?')
+    .get(runId) as { flow_version: number | null } | null;
+  return row?.flow_version ?? null;
+}
 
 /** Called in the transaction that commits the station's result. */
 export function resetResumeAttempts(state: Database, runId: string): void {
@@ -15,18 +25,29 @@ export function resetResumeAttempts(state: Database, runId: string): void {
  * its flow. Check the reservation and take the lease under one write lock.
  * A manual resume clears the limit only once it owns the run.
  */
-export function acquireResumeLease(db: ConduitDB, runId: string, now: number, version: number, claim?: string) {
+export function acquireResumeLease(db: ConduitDB, runId: string, now: number, version: number, claim?: string, rebind = false) {
   const state = db.getStateDb();
   return withBusyRetry(() => state.transaction(() => {
-    if (claim && claim !== 'listener' &&
+    if (claim !== undefined &&
         !state.query('SELECT 1 FROM runs WHERE run_id = ? AND resume_claim = ?').get(runId, claim)) {
       return null;
     }
+    // Recheck after the CLI preflight in case a concurrent rebind won.
+    const pinned = runFlowVersion(db, runId);
+    if (!rebind && pinned !== null && pinned !== version) return { acquired: false as const, pinned };
+    // bun:sqlite uses a savepoint inside an existing transaction. A failed
+    // write below rolls the lease back with the reservation and version.
     const lease = acquireRunLease(db, runId, process.pid, now);
     if (!lease.acquired) return lease;
     if (!claim) {
+      state.query('DELETE FROM resume_notices WHERE run_id = ?').run(runId);
       state.query('UPDATE runs SET resume_attempts = 0, resume_stopped = 0, resume_claim = NULL WHERE run_id = ?')
         .run(runId);
+    }
+    // A parked child now owns the lease. Only a death before this point
+    // spends its provisional attempt. Later deaths leave a dead holder.
+    if (claim && JSON.parse(claim).parked) {
+      state.query('UPDATE runs SET resume_attempts = MAX(0, resume_attempts - 1) WHERE run_id = ?').run(runId);
     }
     // A crash while driving a previously parked run is an interruption.
     state.query(`UPDATE runs SET flow_version = ?, outcome = CASE WHEN outcome = 'parked' THEN NULL ELSE outcome END

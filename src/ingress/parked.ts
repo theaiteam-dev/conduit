@@ -23,30 +23,20 @@
  *     (resumeDueParkedRuns), slot-gated WITHOUT the HITL bypass: a rate limit is
  *     precisely the wrong moment to let N parked runs stampede a saturated box.
  *
- * Attempts are never spent here: `spawn_attempts` bounds LAUNCH failures, and
- * neither a park nor its resume is one. Only a resume that ends with the run
- * neither complete nor parked is a failure, and it is reported exactly as a
- * dead re-driven child is: the row goes 'failed' and this sweep stops looking
- * at it — only 'spawned' events are resume candidates. That hand-off is what
- * bounds the loop: a resume can fail BEFORE it drives the run at all (a lease
- * conflict, a preflight failure, a missing flow file), leaving the run parked
- * with its gate in the past; re-resuming it every tick would spend nothing
- * and never end. A 'failed' row is the re-drive sweep's business, and that
- * sweep is attempt-capped — its `conduit run --run-id` re-drive of an
- * existing run is a no-op that flips the row back to 'spawned' while counting
- * an attempt, so the whole resume/fail/re-drive cycle is bounded by
- * `redriveCap`.
+ * A park preflight reserves one attempt. The lease transaction refunds it.
+ * Repeated deaths before taking the lease therefore reach the same limit
+ * as interrupted runs. Refusals stop recovery and leave a manual command.
  */
 import type { ConduitDB } from '../persistence/db';
-import { hasLiveDriver } from '../run/interruption';
-import { formatReleaseAt, getRunParkedRelease } from '../run/run-state';
+import { hasLiveDriver, RESUME_LIMIT } from '../run/interruption';
+import { formatReleaseAt, getRunParkedRelease, resumeCommand } from '../run/run-state';
 import type { HitlResumeSpawn } from './adapters/slack-events';
 import {
   resolveAlertChannel,
   UNATTRIBUTED_FLOW_ID,
   type RedriveAlerting,
 } from './alert-channel';
-import { startGatedResume } from './gated-resume';
+import { hasResumeReservation, releaseResume, reserveResume, resumeInFlight, startGatedResume } from './gated-resume';
 import { keyedRunSlotId, type RunSlots } from './run-slots';
 import type { AlertSeam, SpawnFailedAlert } from './spawn';
 
@@ -190,7 +180,7 @@ export function listDueParkedRuns(db: ConduitDB, nowSeconds: number): DueParkedR
       `SELECT r.run_id, e.event_id, e.flow_id, e.flow_path, e.received_at
        FROM runs r
        JOIN ingress_events e ON e.run_id = r.run_id AND e.flow_path IS NOT NULL
-       WHERE r.status = 'halted' AND r.outcome = 'parked' AND e.spawn_state = 'spawned'
+       WHERE r.status = 'halted' AND r.outcome = 'parked' AND r.resume_stopped = 0 AND e.spawn_state = 'spawned'
        ORDER BY e.received_at DESC`,
     )
     .all() as Array<{ run_id: string; event_id: string; flow_id: string | null; flow_path: string }>;
@@ -236,7 +226,18 @@ export interface ParkedResumeReport {
  * resumes the rest). Never rejects.
  */
 export async function resumeDueParkedRuns(deps: ParkedResumeDeps): Promise<ParkedResumeReport> {
-  const due = listDueParkedRuns(deps.db, Math.floor(deps.now() / 1000));
+  const due = listDueParkedRuns(deps.db, Math.floor(deps.now() / 1000))
+    .filter(run => {
+      if (resumeInFlight(deps.slots, run.runId)) return true;
+      if (hasResumeReservation(deps.db, run.runId)) return false;
+      const exhausted = deps.db.getStateDb().query(
+        'SELECT resume_claim FROM runs WHERE run_id = ? AND resume_attempts >= ?',
+      ).get(run.runId, RESUME_LIMIT) as { resume_claim: string | null } | null;
+      if (!exhausted) return true;
+      stopRecovery(deps, run, PARKED_RESUME_SOURCE, exhausted.resume_claim, 'limit',
+        'Automatic recovery reached its interruption limit before the parked run could start.');
+      return false;
+    });
   return launchResumes(deps, due, PARKED_RESUME_SOURCE, run => superviseResume(deps, run));
 }
 
@@ -306,10 +307,12 @@ export function launchResumes<T extends ResumeTarget>(
 async function superviseResume(deps: ParkedResumeDeps, run: DueParkedRun): Promise<void> {
   const { db } = deps;
   const { runId, eventId, flowPath } = run;
+  const claim = reserveResume(db, runId, 'parked');
+  if (claim === null) return;
   try {
     let result: Awaited<ReturnType<HitlResumeSpawn>>;
     try {
-      result = await deps.resumeSpawn({ flowPath, runId });
+      result = await deps.resumeSpawn({ flowPath, runId, claim });
     } catch (err) {
       result = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -329,23 +332,13 @@ async function superviseResume(deps: ParkedResumeDeps, run: DueParkedRun): Promi
     if (hasLiveDriver(db, runId)) return;
     if (await reportPark(deps, run, PARKED_RESUME_SOURCE)) return;
 
-    // Neither complete nor parked: NOW it is a failure, reported exactly as a
-    // dead re-driven child is — mark, alert, log. Attempts stay untouched, and
-    // the 'failed' row drops out of this sweep's candidates (see the header).
-    const reason =
-      `conduit resume of run '${runId}' did not complete: ` +
+    const reason = `conduit resume of run '${runId}' did not complete: ` +
       (result.error ?? (result.ok ? 'the run halted' : 'unknown'));
-    // Mark -> start alert -> log, and the alert is NOT awaited — the same rule
-    // recordPark and the exit watchers follow (see recordPark's comment above
-    // for the never-settles-vs-throws distinction). At slot capacity 1, a
-    // stalled transport here would otherwise pin `parked-resume:<runId>`
-    // forever: startGatedResume's finalizer only releases the slot once this
-    // function returns, so no later parked run could ever resume, and the
-    // durable 'spawn_failed' log entry below would never land either.
-    db.markIngressFailed(eventId);
-    reportResumeFailure(deps, run, PARKED_RESUME_SOURCE, reason);
+    stopRecovery(deps, run, PARKED_RESUME_SOURCE, claim, 'refusal', reason);
   } catch {
     // Persistence failure in a detached supervisor — nothing left to report to.
+  } finally {
+    releaseResume(db, runId, claim);
   }
 }
 
@@ -360,9 +353,10 @@ export async function reportPark(deps: ParkedResumeDeps, run: ResumeTarget, sour
   return true;
 }
 
-export function reportResumeFailure(deps: Pick<ParkedResumeDeps, 'db' | 'alerts'>, run: ResumeTarget, source: string, reason: string): void {
+export function reportResumeFailure(deps: Pick<ParkedResumeDeps, 'db' | 'alerts'>, run: Pick<ResumeTarget, 'flowId' | 'eventId'>, source: string, reason: string): void {
   const { alerts, db } = deps;
   const { flowId, eventId } = run;
+  db.appendIngressLog({ source, eventId, outcome: 'spawn_failed', reason });
   if (alerts) {
     void fireAlert(alerts.alert, {
       flowId: flowId ?? UNATTRIBUTED_FLOW_ID,
@@ -371,5 +365,43 @@ export function reportResumeFailure(deps: Pick<ParkedResumeDeps, 'db' | 'alerts'
       reason,
     });
   }
-  db.appendIngressLog({ source, eventId, outcome: 'spawn_failed', reason });
+}
+
+/** Save the operator handoff with the decision, before touching the separate journal. */
+export function stopRecovery(
+  deps: ParkedResumeDeps, run: ResumeTarget, source: string, claim: string | null,
+  cause: 'limit' | 'refusal', detail: string,
+): void {
+  const state = deps.db.getStateDb();
+  const reason = `Listener stopped trying to resume run '${run.runId}'. ${detail} Check the run before running ${resumeCommand(run.runId, run.flowPath)}`;
+  state.transaction(() => {
+    if (hasLiveDriver(deps.db, run.runId)) return;
+    const changed = state.query(`
+      UPDATE runs SET resume_stopped = 1, resume_claim = NULL,
+        outcome = CASE WHEN outcome = 'parked' THEN 'halted' ELSE outcome END
+      WHERE run_id = ? AND resume_claim IS ? AND resume_stopped = 0
+        AND (? = 'refusal' OR resume_attempts >= ?)
+    `).run(run.runId, claim, cause, RESUME_LIMIT).changes;
+    if (changed) {
+      if (source === PARKED_RESUME_SOURCE && cause === 'refusal') deps.db.markIngressFailed(run.eventId);
+      state.query('INSERT OR REPLACE INTO resume_notices (run_id, source, event_id, flow_id, reason) VALUES (?, ?, ?, ?, ?)')
+        .run(run.runId, source, run.eventId, run.flowId, reason);
+    }
+  }).immediate();
+  flushResumeNotices(deps);
+}
+
+/** Replay a committed stop after a listener crash. Serialize dispatch across listeners. */
+export function flushResumeNotices(deps: ParkedResumeDeps): void {
+  const state = deps.db.getStateDb();
+  if (!state.query('SELECT 1 FROM resume_notices LIMIT 1').get()) return;
+  state.transaction(() => {
+    const notices = state.query(`
+      SELECT run_id AS runId, source, event_id AS eventId, flow_id AS flowId, reason FROM resume_notices
+    `).all() as Array<Pick<ResumeTarget, 'runId' | 'eventId' | 'flowId'> & { source: string; reason: string }>;
+    for (const notice of notices) {
+      reportResumeFailure(deps, notice, notice.source, notice.reason);
+      state.query('DELETE FROM resume_notices WHERE run_id = ?').run(notice.runId);
+    }
+  }).immediate();
 }

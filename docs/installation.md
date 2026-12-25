@@ -594,10 +594,18 @@ a resume holds it, it reports `running`. For an interrupted ingress run,
 status says the listener will resume it. If a resume is refused or three
 automatic resumes are interrupted without a completed station, status
 says the listener stopped trying and shows the manual command. Review
-the run before using it. A manual resume resets the count. If a resumed
-subflow cannot finish safely, check the held parent and its child before
-retrying. See
-[Crash recovery](./ingress-listener.md#crash-recovery) for containment
+the run before using it. A manual resume resets the count. Older databases
+may only have a shared version pin. Check the flow and resume those runs
+manually to establish their per-run versions.
+
+If a child needs review, the parent status reads `held`. Inspect both
+runs. Reconcile any uncertain effects and complete the original child.
+Then run `conduit resume <parent-flow> --run <parent-id>`. The parent
+rechecks that specific child before continuing. A bare resume checks all
+selected flow versions before driving the first run. A new pass also
+checks the version pinned to that run.
+Review a changed flow before using `conduit resume --rebind`.
+See [Crash recovery](./ingress-listener.md#crash-recovery) for containment
 requirements and rate limits.
 
 A `conduit run` that failed after

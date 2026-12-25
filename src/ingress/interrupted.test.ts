@@ -7,7 +7,7 @@ import { openConduitDB, type ConduitDB } from '../persistence/db';
 import { acquireResumeLease } from '../run/interruption';
 import { getRunState } from '../run/run-state';
 import { processStartTime } from '../worker/cgroup-containment';
-import { runGatedHitlResume } from './gated-resume';
+import { runGatedHitlResume, startGatedResume } from './gated-resume';
 import { resumeInterruptedRuns } from './interrupted';
 import type { ParkedResumeDeps } from './parked';
 import { redriveOnBoot } from './recovery';
@@ -69,10 +69,15 @@ test('v13 migration preserves a dead lease and starts the run with three resumes
     ALTER TABLE runs DROP COLUMN resume_claim;
     ALTER TABLE runs DROP COLUMN resume_stopped;
     ALTER TABLE runs DROP COLUMN flow_version;
+    DROP TABLE subflow_holds;
+    DROP TABLE resume_notices;
     PRAGMA user_version = 13;`);
   raw.close();
   deps.db = db = openConduitDB(paths());
   expect(db.getRun('a')?.holder_pid).toBe(2147483647);
+  for (const table of ['subflow_holds', 'resume_notices']) {
+    expect(db.getStateDb().query('SELECT 1 FROM sqlite_master WHERE name = ?').get(table)).toBeTruthy();
+  }
   expect(attempts('a')).toBe(0);
   resumeInterruptedRuns(deps);
   expect(calls).toEqual(['a']);
@@ -167,6 +172,7 @@ test('a second listener cannot reserve a run during preflight or declare a third
   db.getStateDb().exec('UPDATE runs SET resume_attempts = 2');
   resumeInterruptedRuns(deps);
   const other = { ...deps, slots: createRunSlots() };
+  expect(getRunState(db, 'r')).toMatchObject({ recovery: 'pending' });
   resumeInterruptedRuns(other);
   await runGatedHitlResume(deps.slots, db, 'r', async () => { calls.push('hitl'); });
   expect(calls).toEqual(['r']);
@@ -226,4 +232,81 @@ test('a manual resume invalidates an automatic child still loading its flow', ()
   db.getStateDb().exec('UPDATE runs SET holder_pid = NULL');
   expect(acquireResumeLease(db, 'r', now, 1, reservation)).toBeNull();
   expect(alerts).toEqual([]);
+});
+
+test('a literal listener marker cannot bypass another reservation', () => {
+  seed('r');
+  resumeInterruptedRuns(deps);
+  expect(acquireResumeLease(db, 'r', now, 1, 'listener')).toBeNull();
+  expect(db.getRun('r')?.holder_pid).toBe(2147483647);
+});
+
+test('a failed pin write rolls back the nested lease and the manual reset together', () => {
+  seed('r');
+  db.getStateDb().exec(`
+    UPDATE runs SET resume_attempts = 2;
+    CREATE TRIGGER fail_pin BEFORE UPDATE OF flow_version ON runs
+      BEGIN SELECT RAISE(ABORT, 'pin write failed'); END;
+  `);
+  expect(() => acquireResumeLease(db, 'r', now, 1)).toThrow('pin write failed');
+  expect(db.getRun('r')?.holder_pid).toBe(2147483647);
+  expect(attempts('r')).toBe(2);
+});
+
+test('every resume source excludes the others only for its own run', async () => {
+  const sources = ['parked-resume', 'hitl-resume', 'interrupted-resume'];
+  for (const source of sources) {
+    deps.slots.tryAcquire(source + ':r');
+    for (const other of sources.filter(s => s !== source)) {
+      const start = (runId: string) => startGatedResume(deps.slots, db, {
+        slotId: other + ':' + runId, runId, source: other, bypassWhenSaturated: false,
+      }, async () => { calls.push(runId); });
+      expect(start('r').outcome).toBe('duplicate');
+      const free = start('other');
+      expect(free.outcome).toBe('ran');
+      if (free.outcome === 'ran') await free.done;
+    }
+    deps.slots.release(source + ':r');
+  }
+  expect(calls).toEqual(Array(6).fill('other'));
+});
+
+test('a station commit between selection and stopping invalidates the stale limit decision', () => {
+  seed('r');
+  const state = db.getStateDb();
+  const stale = JSON.stringify({ holderPid: 2147483647, holderStartTime: null });
+  state.query('UPDATE runs SET resume_claim = ?, resume_attempts = 3').run(stale);
+  const slots = { ...deps.slots, inFlight: () => {
+    // The third child acquired its lease, committed and died after selection.
+    state.exec('UPDATE runs SET resume_attempts = 0');
+    return false;
+  } };
+  resumeInterruptedRuns({ ...deps, slots });
+  expect(alerts).toEqual([]);
+  resumeInterruptedRuns(deps);
+  expect(attempts('r')).toBe(1);
+});
+
+test('a legacy lease with a live PID and no start time stays protected even with an old timestamp', () => {
+  seed('r');
+  db.getStateDb().query('UPDATE runs SET holder_pid = ?, holder_start_time = NULL, lease_acquired_at = 1').run(process.pid);
+  resumeInterruptedRuns(deps);
+  expect(calls).toEqual([]);
+});
+
+test('a crash before the stop notice reaches the journal leaves it pending for restart', () => {
+  seed('r');
+  db.getStateDb().exec('UPDATE runs SET resume_attempts = 3');
+  const append = db.appendIngressLog;
+  db.appendIngressLog = () => { throw new Error('journal unavailable'); };
+  expect(() => resumeInterruptedRuns(deps)).toThrow('journal unavailable');
+  expect(alerts).toEqual([]);
+  db.appendIngressLog = append;
+  db.close();
+  deps.db = db = openConduitDB(paths());
+  resumeInterruptedRuns(deps);
+  resumeInterruptedRuns(deps);
+  expect(db.getIngressLog({ outcome: 'spawn_failed' })).toHaveLength(1);
+  expect(alerts).toHaveLength(1);
+  expect(calls).toEqual([]);
 });

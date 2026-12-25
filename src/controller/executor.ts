@@ -5426,7 +5426,8 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
         if (result.outcome === 'held') {
           // A new attempt would use a fresh child id and lose the original
           // child's pending intents and flow version guard.
-          escalateToHold(stateDb, db, cardId, stationId, card, scrapReason, err, runId, true);
+          escalateToHold(stateDb, db, cardId, stationId, card, scrapReason, err, runId, true,
+            { childRunId, attempt: attemptIndex });
           return false;
         }
         continue;
@@ -5631,6 +5632,7 @@ function escalateToHold(
    * parked at the station.
    */
   moveToHoldLane: boolean = false,
+  subflow?: { childRunId: string; attempt: number },
 ): void {
   const destLane = moveToHoldLane ? 'hold' : card.lane;
   db.appendCardLog({
@@ -5659,6 +5661,10 @@ function escalateToHold(
   // the run hung until the wall-clock andon instead of surfacing the hold.
   stateDb
     .transaction(() => {
+      if (subflow) {
+        stateDb.query(`INSERT OR REPLACE INTO subflow_holds (run_id, card_id, station, child_run_id, attempt)
+                       VALUES (?, ?, ?, ?, ?)`).run(runId, cardId, stationId, subflow.childRunId, subflow.attempt);
+      }
       if (moveToHoldLane) {
         stateDb.prepare("UPDATE cards SET lane = 'hold', status = 'held' WHERE run_id = $runId AND id = $id").run({ $runId: runId, $id: cardId });
       } else {

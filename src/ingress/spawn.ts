@@ -38,6 +38,7 @@
  * persistence and envelope logic uses the real modules (WI-401, WI-403, WI-404).
  */
 import { buildEnvelope, projectSubstrate } from './envelope';
+import { exitFailure } from './interrupted';
 import { interruptedRun, skipFailedRelaunch } from '../run/interruption';
 import { resumeInFlight } from './gated-resume';
 import { inspectParkedRun, recordPark } from './parked';
@@ -108,6 +109,7 @@ export interface SpawnFailedAlert {
 export type AlertSeam = (alert: SpawnFailedAlert) => Promise<void>;
 
 export interface SpawnPathDeps {
+  canResume?: boolean;
   db: ConduitDB;
   spawn: SpawnSeam;
   alert: AlertSeam;
@@ -381,7 +383,7 @@ export async function runSpawnPath(
       if (spawnResult.exited !== undefined) {
         slotHandedOff = true;
         void watchChildExit(
-          { db, alert, globalAlertChannel, now, ...(slots !== undefined && { slots }) },
+          { db, alert, globalAlertChannel, now, canResume: !!deps.canResume, ...(slots !== undefined && { slots }) },
           { source, eventId, runId, flowId, flow },
           spawnResult.exited,
         );
@@ -508,6 +510,7 @@ async function runKeyedSpawnPath(
 // ---------------------------------------------------------------------------
 
 interface ChildExitDeps {
+  canResume: boolean;
   db: ConduitDB;
   alert: AlertSeam;
   globalAlertChannel: string;
@@ -584,7 +587,8 @@ async function watchChildExit(
 
     const alertChannel = flow.channels?.egress?.[0]?.target ?? globalAlertChannel;
 
-    if (interruptedRun(db, runId)) return;
+    reason = exitFailure(reason, interruptedRun(db, runId), deps.canResume);
+    if (reason === null) return;
     const parked = inspectParkedRun(db, runId, Math.floor(now() / 1000));
     if (parked !== null) {
       await recordPark(db, alert, { source, eventId, flowId, channel: alertChannel, runId, releaseAt: parked.releaseAt });

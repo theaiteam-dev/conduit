@@ -435,7 +435,9 @@ export async function startListener(
   // Keyed-run routing (issue #36) is built once and shared by the hot path,
   // both re-drive paths, and the pending drain: one in-progress launch set,
   // one slot pool, and the per-flow alert channels resolved in phase 3.
+  const canResume = deps.resumeSpawn !== undefined;
   const keyedDeps: KeyedRunDeps = {
+    canResume,
     db: deps.db,
     spawn: deps.spawn,
     alerts: {
@@ -449,6 +451,7 @@ export async function startListener(
     launching: new Set<string>(),
   };
   const sharedSpawnDeps: SpawnPathDeps = {
+    canResume,
     db: deps.db,
     spawn: deps.spawn,
     alert: deps.alert,
@@ -599,6 +602,7 @@ export async function startListener(
   };
   if (!config.validateOnly) {
     await redriveOnBoot({
+      canResume,
       db: deps.db,
       respawn: deps.respawn,
       cap: deps.redriveCap,
@@ -682,6 +686,7 @@ export async function startListener(
       start: () => {
         if (periodicRedrive !== null) return; // idempotent — one schedule per listener
         periodicRedrive = startPeriodicRedrive({
+          canResume,
           db: deps.db,
           respawn: deps.respawn,
           cap: deps.redriveCap,

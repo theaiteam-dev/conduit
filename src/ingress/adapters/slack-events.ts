@@ -24,6 +24,7 @@
  * substrate field (NFR-5). It flows only into the injected verifyAuth seam.
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { releaseResume, reserveResume } from '../gated-resume';
 import { deriveEventId } from '../event-id';
 import { applyHitlReply } from '../../channels/slack';
 import { runSpawnPath, type SpawnPathDeps } from '../spawn';
@@ -557,7 +558,7 @@ export async function processSlackInteractive(
 /** Seam that spawns `conduit resume <flowPath> --run <runId>` (the original HITL reply-and-resume work). */
 export type HitlResumeSpawn = (req: {
   /** Listener reservation, checked when the child takes its lease. */
-  claim?: string;
+  claim: string;
   flowPath: string;
   runId: string;
 }) => Promise<{ ok: boolean; error?: string; interrupted?: boolean; superseded?: boolean }>;
@@ -588,7 +589,15 @@ export async function resumeAfterHitlReply(
     });
     return;
   }
-  const result = await spawnResume({ flowPath, runId });
+  const claim = reserveResume(db, runId, 'hitl');
+  if (claim === null) return;
+  let result;
+  try {
+    result = await spawnResume({ flowPath, runId, claim });
+  } finally {
+    releaseResume(db, runId, claim);
+  }
+  if (result.superseded || result.interrupted) return;
   db.appendIngressLog({
     source: 'slack-hitl-reply',
     eventId: null,

@@ -1272,3 +1272,19 @@ describe('conduit run --append-pass: the pre-staged-overwrite guard', () => {
     expect(io.errors.join('\n')).toContain('run-id conflict');
   });
 });
+
+it('refuses a changed flow before an append can replace the pin or seed', async () => {
+  const path = writeFlow();
+  const engine = completingEngine();
+  const deps = makeDeps({ runEngine: engine.runEngine });
+  expect(await runPass1(path, deps)).toBe(0);
+  writeFileSync(path, readFileSync(path, 'utf8').replace('flow_version: 1', 'flow_version: 2'));
+  expect(await appendPass(path, deps)).toBe(EXIT_PASS_REFUSED);
+  expect(io.errors.join(' ')).toContain('--rebind');
+  expect(readFileSync(join(flowRoot, 'in.json'), 'utf8')).toBe('{"n":1}');
+  expect(engine.calls).toHaveLength(1);
+  expect(peekRunLeaseHolder(db, RUN)).toBeNull();
+  expect(await main(['resume', path, '--run', RUN], deps)).toBe(1);
+  expect(await main(['resume', path, '--run', RUN, '--rebind'], deps)).toBe(0);
+  expect(await appendPass(path, deps)).toBe(0);
+});

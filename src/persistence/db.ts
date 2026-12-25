@@ -3192,7 +3192,7 @@ export function openConduitDB({
   }
 
   if (user_version >= 2 && user_version < 14) {
-    // v14 (#221). Older runs fall back to the original run_meta version pin.
+    // v14 (#221). Only manual resumes can use the old shared run_meta version pin.
     for (const column of [
       'flow_version INTEGER',
       'resume_attempts INTEGER NOT NULL DEFAULT 0',
@@ -3210,6 +3210,20 @@ export function openConduitDB({
     // never be retried.
     stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
+
+  // v14. Install these on both new and upgraded databases. A hold must
+  // remember the exact child attempt, and a stop must survive a journal outage.
+  stateDb.exec(`
+    CREATE TABLE IF NOT EXISTS subflow_holds (
+      run_id TEXT NOT NULL, card_id TEXT NOT NULL, station TEXT NOT NULL,
+      child_run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+      PRIMARY KEY (run_id, card_id)
+    );
+    CREATE TABLE IF NOT EXISTS resume_notices (
+      run_id TEXT PRIMARY KEY, source TEXT NOT NULL, event_id TEXT NOT NULL,
+      flow_id TEXT, reason TEXT NOT NULL
+    );
+  `);
 
   // Hot-path partial index (the pre-public ingress-deduplication review), run UNCONDITIONALLY: STATE_DDL only
   // executes on a fresh DB (v0), so an index added there never reaches an

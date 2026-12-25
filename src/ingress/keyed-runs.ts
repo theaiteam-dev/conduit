@@ -62,6 +62,7 @@ import {
 } from '../run/run-passes';
 import { resolveAlertChannel, type RedriveAlerting } from './alert-channel';
 import { stampKeyedPass, type PassEventInput } from './envelope';
+import { exitFailure } from './interrupted';
 import { interruptedRun } from '../run/interruption';
 import { resumeInFlight } from './gated-resume';
 import { inspectParkedRun, recordPark } from './parked';
@@ -73,6 +74,7 @@ import type { SpawnExit, SpawnFailedAlert, SpawnSeam } from './spawn';
 // ---------------------------------------------------------------------------
 
 export interface KeyedRunDeps {
+  canResume?: boolean;
   db: ConduitDB;
   /** The listener's launch seam; a pass N > 1 is launched with `appendPass`. */
   spawn: SpawnSeam;
@@ -516,7 +518,8 @@ async function watchPassExit(
       } else if (code === EXIT_PASS_REFUSED) {
         refusePass(deps, fresh, event, 'run_not_appendable', 'the kernel refused the pass (see the run state)');
       } else {
-        if (interruptedRun(db, keyed.run_id, deps)) return;
+        reason = exitFailure(reason, interruptedRun(db, keyed.run_id, deps), deps.canResume);
+        if (reason === null) return;
         const parked = inspectParkedRun(db, keyed.run_id, Math.floor(deps.now() / 1000));
         if (parked !== null) {
           await recordPark(db, alerts.alert, {

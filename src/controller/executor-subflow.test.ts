@@ -500,3 +500,27 @@ stations:
     expect(span?.cacheCreationInputTokens).toBeNull();
   });
 });
+
+describe('subflow progress after a listener interruption', () => {
+  for (const outcome of ['done', 'held', 'scrap'] as const) {
+    it(`child ${outcome} records the correct attempt count and crash streak`, async () => {
+      const flow = setupFlow();
+      db.insertRun({ run_id: DEFAULT_RUN_ID, flow: 'parent', input_fingerprint: 'fp', status: 'running' });
+      db.getStateDb().exec('UPDATE runs SET resume_attempts = 2');
+      seedEntryCard();
+      const { seam, invocations } = makeSeam(() => {
+        if (outcome === 'done') {
+          writeFileSync(join(dir, 'work', 'out.json'), '{}');
+          return { outcome };
+        }
+        return { outcome, reason: 'child needs review' };
+      });
+      await runExecutor({ db, flow, now: () => 1000, adapter: stubAdapter, io, runSubflow: seam });
+      expect(db.getCard(DEFAULT_RUN_ID, 'card-1')?.lane).toBe(outcome === 'held' ? 'hold' : outcome);
+      expect(invocations).toHaveLength(outcome === 'scrap' ? 3 : 1);
+      expect(db.getStateDb().query('SELECT resume_attempts FROM runs').get()).toEqual({
+        resume_attempts: outcome === 'done' ? 0 : 2,
+      });
+    });
+  }
+});

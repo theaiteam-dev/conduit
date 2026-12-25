@@ -645,19 +645,12 @@ from the run-slot pool **without** the HITL bypass: a rate limit is exactly
 the wrong moment to let N parked runs stampede a saturated model box, so the
 first run to find no free slot ends the sweep and the rest wait for the kick.
 A resume already in flight for the same run is suppressed (`'duplicate'`).
-When the resumed child exits the run is re-inspected: complete → an
-`'accepted'` entry; parked again (the per-park cap chunks a long reset into
-several cycles) → another `'parked'` entry, no new alert, and the next due
-sweep picks it up; neither → **now** it is a failure: `'failed'` + alert +
-`'spawn_failed'`, exactly as a dead re-driven child — and the parked sweep then
-leaves it to the attempt-capped re-drive sweep, since only `spawned` events are
-resume candidates. That hand-off bounds the loop: a resume that fails before it
-drives the run (lease conflict, preflight, missing flow file) leaves the run
-parked with its gate in the past, and re-resuming it every tick would never
-end; instead the re-drive sweep's `conduit run --run-id` no-op flips the row
-back to `spawned` while counting an attempt, so the cycle is bounded by the
-cap. A parked run with no ingress attribution (a CLI-triggered run) is not the
-listener's to resume.
+A completed resume logs `accepted`. Another park records its new gate
+without a second alert. If the resume is refused, the listener records
+the failure and sends one alert with the manual command. Each parked
+resume provisionally reserves an attempt. Taking the lease returns it.
+Three deaths before lease acquisition stop the loop, even across restarts.
+A crash after acquisition leaves a dead lease for interrupted recovery.
 
 A resume is also skipped for any event whose launch is already in flight in
 this process: the boot re-drive resolves on **launch** and marks the row
@@ -765,6 +758,9 @@ listener retries the launch under the usual cap. After launch it checks
 the run lease at startup and on every sweep. A driver can outlive the
 listener. The listener compares both PID and process start time where
 available, so it can distinguish a surviving driver from a reused PID.
+Older leases can lack a start time. A live PID still protects such a
+lease. A wall clock adjustment can make the lease look older than the
+current boot, so its timestamp alone cannot establish a crash.
 
 A `spawned` event needs a flow path, a dead recorded holder and unfinished
 cards. The stored run status can still be `running` or `halted`. Older
@@ -776,20 +772,32 @@ during a rate limit wait, recovery waits until the first `release_at`
 when all remaining work depends on a gate. CLI runs and subflow children
 have no ingress event. The resumed parent drives its child. If the
 child needs review or its resume is refused, the parent also goes on hold.
-A fresh child could repeat an effect.
+A fresh child could repeat an effect. A parent waits for a surviving
+child only within its remaining time budget. If every child card reached
+done before the crash, the parent uses that result. A parked child keeps
+its own gate. Check any held child, finish it, then resume the parent by
+hand. Only completion of that exact child releases the dependency.
 
 The listener reserves each attempt in the state DB before spawning.
-The child verifies that reservation when it takes the run lease. The
+The child verifies that reservation when it takes the run lease. This
+also applies to parks and human replies. Human replies spend no attempt.
+The final attempt remains pending while the reservation is live. The
 `interrupted-resume` log names the run and attempt. A committed station
 or a manual resume resets the count. After three interrupted resumes
 without progress, or on a refusal, the listener stops and sends one alert
 with the manual command. Restarting the listener preserves that decision.
 `conduit run status --run <id>` shows whether the listener will resume
 or has stopped trying. A successful recovery sends no failure alert.
+A stop and its pending alert are committed together. A restarted listener
+can dispatch the notice if the previous listener died before logging it.
+The transport remains best effort. A crash during the send can leave
+delivery uncertain.
 
 Review the run before resuming by hand. A pending effectful outbox intent
 puts the card on hold for inspection. A changed `flow_version` requires
 an explicit decision to rebind. The listener never passes `--rebind`.
+An older run without its own flow version needs a manual resume because
+another flow could have written the shared pin.
 
 With delegated cgroup v2 containment, the new driver sweeps stale station
 cgroups before dispatch. It kills leftover processes from the dead driver.
@@ -852,6 +860,8 @@ The ingress listener adds:
   `refused`, neither of which is re-driven
 - `run_pass_events` table (schema v11): which pass of a run consumed each
   ingress event, written by the kernel with the pass's entry card
+- Schema v14 adds per-run flow versions and recovery state, `resume_notices`
+  for pending alerts and `subflow_holds` for parent recovery.
 
 Migrations are idempotent and additive:
 

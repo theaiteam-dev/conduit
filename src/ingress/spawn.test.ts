@@ -1025,3 +1025,34 @@ describe('a storage error after the child is launched', () => {
     expect(slots.inFlightCount()).toBe(0);
   });
 });
+
+it('reports an interrupted driver with a manual command when the listener has no resume seam', async () => {
+  const spawn = launchingSpawn();
+  const alert = recordingAlert();
+  await runSpawnPath({ db, spawn: spawn.seam, alert: alert.seam, globalAlertChannel: '#ops', redriveCap: 3 }, baseInput());
+  const runId = deriveIngressRunId('evt-1');
+  db.insertRun({ run_id: runId, flow: 'flow.yaml', status: 'running', input_fingerprint: 'fp', holder_pid: 2147483647 });
+  db.insertCard({ run_id: runId, id: 'c', lane: 'work', status: 'working', parent_id: null, wave: 0,
+    attempt: 0, owned_paths: [], rework_count: 0 });
+  spawn.exit(137);
+  await settleExitWatcher();
+  expect(alert.alerts).toHaveLength(1);
+  expect(alert.alerts[0]?.reason).toContain('conduit resume');
+  expect(db.getIngressLog({ outcome: 'spawn_failed' })[0]?.reason).toContain(runId);
+});
+
+it('a clean halt releases its lease and still gets the exit alert with recovery enabled', async () => {
+  const spawn = launchingSpawn();
+  const alert = recordingAlert();
+  await runSpawnPath({ db, spawn: spawn.seam, alert: alert.seam, globalAlertChannel: '#ops',
+    redriveCap: 3, canResume: true }, baseInput());
+  const runId = deriveIngressRunId('evt-1');
+  db.insertRun({ run_id: runId, flow: 'flow.yaml', status: 'halted', outcome: 'halted', input_fingerprint: 'fp' });
+  db.insertCard({ run_id: runId, id: 'c', lane: 'work', status: 'ready', parent_id: null, wave: 0,
+    attempt: 0, owned_paths: [], rework_count: 0 });
+  spawn.exit(1);
+  await settleExitWatcher();
+  expect(alert.alerts).toHaveLength(1);
+  expect(db.getIngressEvent('evt-1')?.spawn_state).toBe('failed');
+  expect(db.getIngressLog({ outcome: 'spawn_failed' })).toHaveLength(1);
+});

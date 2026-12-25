@@ -28,6 +28,7 @@ let db: ConduitDB;
 
 beforeEach(() => {
   db = openConduitDB({ stateDbPath: ':memory:', journalDbPath: ':memory:' });
+  db.insertRun({ run_id: RUN, flow: '/repo/flows/studio/flow.yaml', input_fingerprint: 'fp', status: 'halted' });
   // A held card at the rank station, exactly as executeRankStation parks it:
   db.insertCard({
     run_id: RUN,
@@ -358,12 +359,12 @@ describe('resume-after-reply (the original HITL reply-and-resume work — the lo
       substrateJson: '{}',
     });
 
-    const spawned: Array<{ flowPath: string; runId: string }> = [];
+    const spawned: Array<{ flowPath: string; runId: string; claim: string }> = [];
     await resumeAfterHitlReply(db, RUN, async (req) => {
       spawned.push(req);
       return { ok: true };
     });
-    expect(spawned).toEqual([{ flowPath: '/repo/flows/studio/flow.yaml', runId: RUN }]);
+    expect(spawned).toEqual([{ flowPath: '/repo/flows/studio/flow.yaml', runId: RUN, claim: expect.any(String) }]);
     expect(db.getIngressLog({ outcome: 'accepted' }).some((e) => e.reason?.includes('resume spawned'))).toBe(true);
   });
 

@@ -42,7 +42,7 @@ import {
   UNATTRIBUTED_FLOW_ID,
   type RedriveAlerting,
 } from './alert-channel';
-import { requeueFailedLaunches } from './interrupted';
+import { exitFailure, requeueFailedLaunches } from './interrupted';
 import { routeKeyedEvent, type KeyedRunDeps } from './keyed-runs';
 import { interruptedRun, skipFailedRelaunch } from '../run/interruption';
 import { resumeInFlight } from './gated-resume';
@@ -93,6 +93,7 @@ export type RespawnSeam = (event: IngressEventRecord) => Promise<RedriveResult |
 export type { RedriveAlerting } from './alert-channel';
 
 export interface RedriveDeps {
+  canResume?: boolean;
   db: ConduitDB;
   respawn: RespawnSeam;
   /**
@@ -297,7 +298,7 @@ async function redriveRow(
     if (launch.result === 'spawned' && launch.exited !== undefined) {
       slotHandedOff = true;
       void watchRedrivenChildExit(
-        { db, source, now, ...(alerts !== undefined && { alerts }), ...(slots !== undefined && { slots }) },
+        { db, source, now, canResume: !!deps.canResume, ...(alerts !== undefined && { alerts }), ...(slots !== undefined && { slots }) },
         event,
         launch.exited,
       );
@@ -387,7 +388,7 @@ function normalizeRedriveLaunch(value: RedriveResult | RedriveLaunch): RedriveLa
  * test in recovery.test.ts pins the order.
  */
 async function watchRedrivenChildExit(
-  deps: { db: ConduitDB; source: string; now: () => number; alerts?: RedriveAlerting; slots?: RunSlots },
+  deps: { db: ConduitDB; canResume: boolean; source: string; now: () => number; alerts?: RedriveAlerting; slots?: RunSlots },
   event: IngressEventRecord,
   exited: Promise<SpawnExit>,
 ): Promise<void> {
@@ -406,7 +407,8 @@ async function watchRedrivenChildExit(
     if (reason === null) return; // clean exit — the row stays 'spawned'
 
     if (event.run_id !== null) {
-      if (interruptedRun(db, event.run_id)) return;
+      reason = exitFailure(reason, interruptedRun(db, event.run_id), deps.canResume);
+      if (reason === null) return;
       const parked = inspectParkedRun(db, event.run_id, Math.floor(now() / 1000));
       if (parked !== null) {
         await recordPark(db, alerts?.alert, {
@@ -587,6 +589,7 @@ export function startPeriodicRedrive(deps: PeriodicRedriveDeps): PeriodicRedrive
     let report: RedriveReport | null = null;
     try {
       report = await redriveOnBoot({
+        canResume: !!deps.canResume,
         db,
         respawn,
         cap,

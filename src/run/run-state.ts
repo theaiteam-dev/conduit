@@ -1,5 +1,5 @@
 import type { ConduitDB, RunRecord } from '../persistence/db';
-import { interruptedRun, RESUME_LIMIT } from './interruption';
+import { claimIsLive, interruptedRun, RESUME_LIMIT } from './interruption';
 import type { Status } from '../types/kernel';
 import { isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness } from './run-lock';
 
@@ -295,7 +295,7 @@ export function getRunState(
   if (!driven) {
     const interrupted = interruptedRun(db, runId, liveness);
     if (interrupted) {
-      const stopped = interrupted.stopped || interrupted.attempts >= RESUME_LIMIT;
+      const stopped = interrupted.stopped || (interrupted.attempts >= RESUME_LIMIT && !claimIsLive(interrupted.claim));
       return { status: 'halted', unfinished, flow: run.flow, recovery: stopped ? 'stopped' : 'pending' };
     }
   }

@@ -31,7 +31,7 @@ import { openConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
 import { validateRunId } from '../run/run-id';
 import { registerRun, computeFingerprint } from '../run/run-registry';
 import { acquireRunLease, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive, leaseClaimFor } from '../run/run-lock';
-import { acquireResumeLease, hasLiveDriver } from '../run/interruption';
+import { acquireResumeLease, hasLiveDriver, runFlowVersion } from '../run/interruption';
 import { dropHarnessSession, harnessSessionKeyJson } from '../run/harness-sessions';
 import { harnessSessionDir, harnessSessionsRoot, removeHarnessSessionDir } from '../worker/harness-session-store';
 import {
@@ -1178,6 +1178,11 @@ function admitAppendPass(
     return { ok: false, code: passEventExit };
   }
 
+  const pinned = runFlowVersion(deps.db, runId) ?? getPinnedFlowVersion(deps.db);
+  if (pinned !== null && pinned !== flow.version) {
+    return refuse(`flow version mismatch (pinned=${pinned}, current=${flow.version}). Review the flow before using resume --rebind.`);
+  }
+
   const appendable = checkRunAppendable(deps.db, runId, deps.now());
   if (!appendable.ok) return refuse(appendable.detail);
 
@@ -1335,8 +1340,8 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     return 1;
   }
 
-  // Pin the flow version so resume can detect schema drift.
-  setPinnedFlowVersion(deps.db, flow.version);
+  // Append admission checks the existing pin before any version write.
+  if (!appendPass) setPinnedFlowVersion(deps.db, flow.version);
 
   // Ensure checkpoint schema exists before the engine loop uses it.
   ensureCheckpointSchema(deps.db.getStateDb());
@@ -1672,7 +1677,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       try {
         deps.db.getStateDb().transaction(() => {
           // A second flow in the same listener can change the legacy run_meta pin.
-          deps.db.getStateDb().query('UPDATE runs SET flow_version = ? WHERE run_id = ?').run(flow.version, effectiveRunId);
+          deps.db.getStateDb().query('UPDATE runs SET flow_version = ? WHERE run_id = ? AND flow_version IS NULL').run(flow.version, effectiveRunId);
           deps.db.insertCard(entryCard);
           if (passEvents.length > 0) deps.db.recordPassEvents(effectiveRunId, passNumber ?? 1, passEvents);
           // A pass reopens a finished run: 'running' until this process records how
@@ -1894,6 +1899,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
 
 // Specific to the listener. Manual resumes keep their usual exit codes.
 const EXIT_RESUME_VERSION_MISMATCH = 3;
+const EXIT_RESUME_VERSION_UNKNOWN = 4;
 
 /**
  * `conduit resume <flow.yaml>` — re-drive a run that stopped before its work
@@ -2018,17 +2024,26 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
   // fall back to the DEFAULT_RUN_ID sweep for back-compat.
   const effectiveRunIds = runIdsToResume.length > 0 ? runIdsToResume : [DEFAULT_RUN_ID];
 
-  for (const runId of effectiveRunIds) {
-    const pin = deps.db.getStateDb().query('SELECT flow_version FROM runs WHERE run_id = ?')
-      .get(runId) as { flow_version: number | null } | null;
-    const pinned = pin?.flow_version ?? legacyPin;
-    if (pinned !== null && pinned !== result.flow.version && !hasRebind) {
-      deps.io.err(
-        `flow version mismatch: pinned=${pinned}, current=${result.flow.version}. ` +
-          `Run with --rebind to re-validate binding stamps and update the pinned version.`,
-      );
-      return listenerClaim ? EXIT_RESUME_VERSION_MISMATCH : 1;
+  const versionMismatch = (pinned: number) => {
+    deps.io.err(
+      `flow version mismatch: pinned=${pinned}, current=${result.flow.version}. ` +
+        `Run with --rebind to re-validate binding stamps and update the pinned version.`,
+    );
+    return listenerClaim ? EXIT_RESUME_VERSION_MISMATCH : 1;
+  };
+  // A bare resume must reject a known mismatch before driving any run.
+  if (!hasRebind) {
+    for (const runId of effectiveRunIds) {
+      const runPin = runFlowVersion(deps.db, runId);
+      // A different flow may have written the shared pre-v14 pin. It
+      // cannot establish which version this run was approved to execute.
+      if (listenerClaim && runPin === null) return EXIT_RESUME_VERSION_UNKNOWN;
+      const pinned = runPin ?? legacyPin;
+      if (pinned !== null && pinned !== result.flow.version) return versionMismatch(pinned);
     }
+  }
+
+  for (const runId of effectiveRunIds) {
     const recordedRun = deps.db.getRun(runId);
     const resumeProjectRoot = projectRootOverride ?? recordedRun?.project_root ?? defaultResumeProjectRoot;
 
@@ -2066,7 +2081,8 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     // Before ANY mutation for this run — including the orphan reclaim below,
     // which would otherwise yank in-flight workers out from under a genuinely
     // live driving process. Fail fast (no wait/poll) on conflict.
-    const leaseResult = acquireResumeLease(deps.db, runId, deps.now(), result.flow.version, listenerClaim);
+    const leaseResult = acquireResumeLease(deps.db, runId, deps.now(), result.flow.version, listenerClaim, hasRebind);
+    if (leaseResult && 'pinned' in leaseResult) return versionMismatch(leaseResult.pinned);
     if (leaseResult === null || (listenerClaim && !leaseResult.acquired)) return EXIT_RUN_LEASE_CONFLICT;
     if (!leaseResult.acquired) {
       // An explicit --run request is entirely about this one run: the conflict
@@ -2105,6 +2121,27 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
         if (scopedRunId !== undefined) return 1;
         continue;
       }
+    }
+
+    // A manual parent resume may continue a held dependency only after
+    // that exact child has finished. Unrelated holds remain untouched.
+    if (!listenerClaim) {
+      const state = deps.db.getStateDb();
+      state.transaction(() => {
+        const repaired = state.query(`
+          SELECT h.card_id, h.station, h.attempt FROM subflow_holds h
+          JOIN runs r ON r.run_id = h.child_run_id
+          WHERE h.run_id = ? AND r.status = 'done' AND r.outcome = 'complete'
+            AND r.holder_pid IS NULL
+        `).all(runId) as Array<{ card_id: string; station: string; attempt: number }>;
+        for (const hold of repaired) {
+          if (result.flow.stations[hold.station]?.kind !== 'subflow') continue;
+          state.query(`UPDATE cards SET status = 'ready', lane = ?, attempt = ?
+                       WHERE run_id = ? AND id = ? AND lane = 'hold' AND status = 'held'`)
+            .run(hold.station, hold.attempt, runId, hold.card_id);
+          state.query('DELETE FROM subflow_holds WHERE run_id = ? AND card_id = ?').run(runId, hold.card_id);
+        }
+      }).immediate();
     }
 
     // Reclaim orphaned in-flight workers for this run → interrupted.
@@ -3304,13 +3341,51 @@ export function buildProductionDeps(): CliDeps {
     // Only the parent drives this child. Its old driver may have survived
     // the parent. Wait for it instead of dispatching another attempt.
     const { runId } = invocation;
-    while (hasLiveDriver(db, runId)) await Bun.sleep(250);
+    const deadline = performance.now() + (invocation.budgetWallClockSeconds ?? 600) * 1000;
+    let waited = false;
+    while (hasLiveDriver(db, runId)) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        return { ok: false, interrupted: true, error: 'parent deadline reached waiting for the child driver' };
+      }
+      waited = true;
+      await Bun.sleep(Math.min(250, remaining));
+    }
+    if (waited) {
+      const seconds = Math.floor((deadline - performance.now()) / 1000);
+      if (seconds <= 0) return { ok: false, interrupted: true, error: 'parent deadline reached' };
+      invocation = { ...invocation, budgetWallClockSeconds: seconds };
+    }
     const holder = peekRunLeaseHolder(db, runId);
     const input = invocation.seedPath === undefined ? {} : { file: invocation.seedPath };
     const fingerprint = computeFingerprint(resolve(invocation.flowPath), input, invocation.projectRoot);
+    const child = db.getRun(runId);
+    if (child && child.input_fingerprint !== fingerprint) {
+      return { ok: false, interrupted: true, error: 'child input or workspace changed' };
+    }
+    if (child?.status === 'done') return { ok: true, interrupted: false };
+    if (child?.outcome === 'parked') {
+      return { ok: false, interrupted: true, error: 'child is parked behind its release gate' };
+    }
+    // A crash can land between the last card commit and recordRunExit.
+    // Finish that verdict under the writer lock before considering a retry.
+    if (child) {
+      const state = db.getStateDb();
+      const completed = state.transaction(() => {
+        if (hasLiveDriver(db, runId)) return false;
+        return state.query(`
+          UPDATE runs SET status = 'done', outcome = 'complete',
+            holder_pid = NULL, holder_start_time = NULL, lease_acquired_at = NULL
+          WHERE run_id = ? AND input_fingerprint = ?
+            AND EXISTS (SELECT 1 FROM cards WHERE run_id = ?)
+            AND NOT EXISTS (SELECT 1 FROM cards WHERE run_id = ? AND (lane != 'done' OR status != 'complete'))
+        `).run(runId, fingerprint, runId, runId).changes > 0;
+      }).immediate();
+      if (completed) return { ok: true, interrupted: false };
+    }
     const interrupted = holder !== null && getRunState(db, runId).status === 'halted';
-    if (interrupted && db.getRun(runId)?.input_fingerprint !== fingerprint) {
-      return { ok: false, interrupted, error: 'child input or workspace changed' };
+    if (interrupted && runFlowVersion(db, runId) === null) {
+      return { ok: false, interrupted, error: 'child flow version is unknown' };
     }
     const command = interrupted ? 'resume' : 'run';
     const args = buildSubflowRunArgv(interrupted ? { ...invocation, seedPath: undefined } : invocation);
@@ -3328,11 +3403,14 @@ export function buildProductionDeps(): CliDeps {
         [process.execPath, import.meta.path, 'resume', req.flowPath, '--run', req.runId],
         {
           stdout: null, stderr: null,
-          env: { ...process.env, CONDUIT_RESUME_CLAIM: req.claim ?? 'listener' },
+          env: { ...process.env, CONDUIT_RESUME_CLAIM: req.claim },
         },
       ),
     );
     const exitCode = await proc.exited;
+    if (exitCode === EXIT_RESUME_VERSION_UNKNOWN) {
+      return { ok: false, error: 'This run predates per-run version pins. Verify its flow before resuming manually.' };
+    }
     if (exitCode === EXIT_RESUME_VERSION_MISMATCH) {
       return { ok: false, error: 'Flow version changed. Restore the original version or review the change before using --rebind.' };
     }

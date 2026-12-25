@@ -18,6 +18,41 @@
  */
 import type { ConduitDB } from '../persistence/db';
 import type { RunSlots } from './run-slots';
+import { leaseClaimFor } from '../run/run-lock';
+import { claimIsLive, hasLiveDriver, RESUME_LIMIT } from '../run/interruption';
+
+export function newResumeClaim(parked = false): string {
+  const owner = leaseClaimFor(process.pid, Date.now());
+  return JSON.stringify({ parked, holderPid: owner.pid, holderStartTime: owner.startTime, id: crypto.randomUUID() });
+}
+
+export function hasResumeReservation(db: ConduitDB, runId: string): boolean {
+  const row = db.getStateDb().query('SELECT resume_claim FROM runs WHERE run_id = ?')
+    .get(runId) as { resume_claim: string | null } | null;
+  return claimIsLive(row?.resume_claim ?? null);
+}
+
+/** A park reserves an attempt until the child takes the lease. A reply spends none. */
+export function reserveResume(db: ConduitDB, runId: string, source: 'parked' | 'hitl'): string | null {
+  const state = db.getStateDb();
+  return state.transaction(() => {
+    if (hasLiveDriver(db, runId) || hasResumeReservation(db, runId)) return null;
+    const run = db.getRun(runId);
+    if (!run || (source === 'parked' && (run.status !== 'halted' || run.outcome !== 'parked'))) return null;
+    const parked = source === 'parked';
+    const claim = newResumeClaim(parked);
+    const changed = state.query(`
+      UPDATE runs SET resume_claim = ?, resume_attempts = resume_attempts + ?,
+        resume_stopped = 0
+      WHERE run_id = ? AND (? = 0 OR (resume_stopped = 0 AND resume_attempts < ?))
+    `).run(claim, Number(parked), runId, Number(parked), RESUME_LIMIT).changes;
+    return changed ? claim : null;
+  }).immediate();
+}
+
+export function releaseResume(db: ConduitDB, runId: string, claim: string): void {
+  db.getStateDb().query('UPDATE runs SET resume_claim = NULL WHERE run_id = ? AND resume_claim = ?').run(runId, claim);
+}
 
 export function resumeInFlight(slots: RunSlots, runId: string): boolean {
   return ['hitl-resume', 'parked-resume', 'interrupted-resume'].some(source => slots.inFlight(`${source}:${runId}`));

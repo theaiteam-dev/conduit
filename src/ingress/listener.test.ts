@@ -1238,8 +1238,8 @@ describe('parked-run resume (issue #7)', () => {
     return runId;
   }
 
-  function recordingResume(): { seam: HitlResumeSpawn; calls: Array<{ flowPath: string; runId: string }> } {
-    const calls: Array<{ flowPath: string; runId: string }> = [];
+  function recordingResume(): { seam: HitlResumeSpawn; calls: Array<{ flowPath: string; runId: string; claim: string }> } {
+    const calls: Array<{ flowPath: string; runId: string; claim: string }> = [];
     // Never resolves: the resumed run is "still executing" for the whole test.
     return { calls, seam: (req) => { calls.push(req); return new Promise(() => {}); } };
   }
@@ -1259,7 +1259,7 @@ describe('parked-run resume (issue #7)', () => {
 
     // `conduit resume`, not a re-driven `conduit run --run-id` (which only
     // prints the run state and exits 0 for an existing run).
-    expect(resume.calls).toEqual([{ flowPath: '/flows/a.yaml', runId }]);
+    expect(resume.calls).toEqual([{ flowPath: '/flows/a.yaml', runId, claim: expect.any(String) }]);
     expect(respawned).toEqual([]);
     expect(spawnCalls).toEqual([]);
     expect(db.getIngressEvent('evt-parked')).toMatchObject({ spawn_state: 'spawned', spawn_attempts: 1 });
@@ -1288,7 +1288,7 @@ describe('parked-run resume (issue #7)', () => {
     clock = NOW + 601_000;
     tick!();
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    expect(resume.calls).toEqual([{ flowPath: '/flows/a.yaml', runId }]);
+    expect(resume.calls).toEqual([{ flowPath: '/flows/a.yaml', runId, claim: expect.any(String) }]);
     listener.redrive.stop();
   });
 

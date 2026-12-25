@@ -433,3 +433,35 @@ describe('conduit resume bare — back-compat with default run id (AC6)', () => 
     expect(isDefault).toBe(true);
   });
 });
+
+it('checks all selected version pins before reclaiming or driving the first run', async () => {
+  for (const id of ['first', 'second']) {
+    seedRun(id);
+    seedInFlightCard(id, id);
+  }
+  db.getStateDb().exec("UPDATE runs SET flow_version = 2 WHERE run_id = 'second'");
+  const calls: string[] = [];
+  const deps = makeDeps({ runEngine: async args => { calls.push(args.runId!); } });
+  expect(await main(['resume', flowPath], deps)).toBe(1);
+  expect(calls).toEqual([]);
+  expect(db.getCard('first', 'first')?.status).toBe('working');
+  expect(await main(['resume', flowPath, '--rebind'], deps)).toBe(0);
+  expect(calls.sort()).toEqual(['first', 'second']);
+});
+
+it('a shared version pin alone cannot approve an unattended resume of a migrated run', async () => {
+  seedRun('legacy');
+  seedInFlightCard('legacy', 'c');
+  const claim = JSON.stringify({ id: 'preflight' });
+  db.getStateDb().query('UPDATE runs SET resume_claim = ?').run(claim);
+  const prev = process.env.CONDUIT_RESUME_CLAIM;
+  process.env.CONDUIT_RESUME_CLAIM = claim;
+  try {
+    expect(await main(['resume', flowPath, '--run', 'legacy'], makeDeps())).not.toBe(0);
+    expect(db.getCard('legacy', 'c')?.status).toBe('working');
+    expect(await main(['resume', flowPath, '--run', 'legacy'], makeDeps())).toBe(0);
+  } finally {
+    if (prev === undefined) delete process.env.CONDUIT_RESUME_CLAIM;
+    else process.env.CONDUIT_RESUME_CLAIM = prev;
+  }
+});
