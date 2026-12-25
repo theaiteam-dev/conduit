@@ -15,8 +15,9 @@ historical context, not public releases or public repository history.
 
 - `conduit listen` resumes interrupted ingress runs at startup and on each
   sweep. This needs a matching flow name and path in the active allowlist
-  and either the same delegated cgroup parent, proof of a host reboot or
-  proof that PID 1 started after the dead driver. It alerts once on refusal or after three interrupted resumes
+  and evidence of cgroup cleanup, a host reboot or a newer PID 1. A
+  systemd restart can replace the old cgroup directory. The listener
+  alerts once on refusal or after three interrupted resumes
   without a completed station. `conduit run status` shows recovery progress
   and the manual command when needed (#221, #46, #49).
 

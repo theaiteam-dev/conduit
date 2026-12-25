@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { ConduitDB } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
-import { acquireRunLease, initStartedAfterHolder, isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness, type RunLeaseHolder } from './run-lock';
+import { acquireRunLease, cgroupCleared, initStartedAfterHolder, isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness, type RunLeaseHolder } from './run-lock';
 
 export const RESUME_LIMIT = 3;
 
@@ -57,7 +57,7 @@ export function acquireResumeLease(
       if (row.holderPid !== null) {
         if (isLeaseHolderAlive({ holderPid: row.holderPid, holderStartTime: row.holderStartTime, holderClock: row.clock })) return null;
         const sameGroup = cgroup !== null && cgroup === row.cgroup;
-        if (!sameGroup && !initStartedAfterHolder(row.holderStartTime, row.clock)) {
+        if (!sameGroup && !cgroupCleared(row.cgroup) && !initStartedAfterHolder(row.holderStartTime, row.clock)) {
           return { acquired: false as const, unsafe: true };
         }
       }

@@ -1003,6 +1003,8 @@ export async function startJourneyHarness(opts?: {
   /** Replace the HTTP anchor for signed webhook journeys. */
   webhookFlow?: string;
   childFlow?: string;
+  /** Enter a test-owned service cgroup before starting the real listener. */
+  listenerCgroup?: () => string;
 }): Promise<Harness> {
   // Spawn observation (SpawnObserver / descendantPids) reads /proc, which only
   // exists on Linux. On any other platform readdirSync('/proc') throws, is
@@ -1071,18 +1073,14 @@ export async function startJourneyHarness(opts?: {
     }),
   };
 
-  let listenerProc = Bun.spawn(
-    [
-      process.execPath,
-      CONDUIT_ENTRY,
-      "listen",
-      "--flows",
-      listenFlows,
-      "--port",
-      String(listenerPort),
-    ],
-    { env, stdout: "pipe", stderr: "pipe" },
-  );
+  const spawnListener = () => {
+    const args = [process.execPath, CONDUIT_ENTRY, "listen", "--flows", listenFlows, "--port", String(listenerPort)];
+    if (opts?.listenerCgroup) {
+      args.unshift("/bin/sh", "-ec", 'echo $$ > "$1/cgroup.procs"; shift; exec "$@"', "listener", opts.listenerCgroup());
+    }
+    return Bun.spawn(args, { env, stdout: "pipe", stderr: "pipe" });
+  };
+  let listenerProc = spawnListener();
 
   let spawnObserver = new SpawnObserver(listenerProc.pid);
   spawnObserver.start();
@@ -1230,18 +1228,7 @@ export async function startJourneyHarness(opts?: {
     },
 
     async restartListener() {
-      listenerProc = Bun.spawn(
-        [
-          process.execPath,
-          CONDUIT_ENTRY,
-          "listen",
-          "--flows",
-          listenFlows,
-          "--port",
-          String(listenerPort),
-        ],
-        { env, stdout: "pipe", stderr: "pipe" },
-      );
+      listenerProc = spawnListener();
       spawnObserver = new SpawnObserver(listenerProc.pid);
       spawnObserver.start();
 

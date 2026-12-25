@@ -825,12 +825,20 @@ another flow could have written the shared pin.
 
 Keep each state database on [one host with one active PID namespace](./single-host-concurrency.md#explicit-non-goals).
 Stop the old container before attaching its volume to a replacement.
-With delegated cgroup v2, the new driver sweeps stale station cgroups
-before dispatch. This requires the same cgroup parent directory. Gaining
-cgroup access cannot clean up a command started with process groups.
+With delegated cgroup v2, a replacement in the same parent sweeps stale
+station cgroups before dispatch. A service restart can remove the old
+parent and create another at the same path. Linux permits removal only
+after the entire subtree is empty. The listener can resume if that path
+is gone or has a new inode. If the old directory still exists and the
+driver moved elsewhere, its `cgroup.events` must report `populated 0`.
 
-With process groups or a changed or unknown cgroup parent, the driver
-checks for a restart. Two valid, different Linux boot IDs prove the host
+The driver checks the recorded path in the same cgroup and mount
+namespaces with the same cgroup v2 mount. A missing mount, an overlaid
+path or a failed read cannot establish cleanup. Gaining cgroup access
+cannot clean up a command started with process groups.
+
+When cgroup cleanup cannot be confirmed, the driver checks for a
+restart. Two valid, different Linux boot IDs prove the host
 rebooted. All earlier processes are gone, even if their PIDs were reused.
 On the same boot, PID 1 must have started strictly after the dead driver.
 Linux kills the remaining processes when the old PID namespace loses PID 1.

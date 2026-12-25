@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startJourneyHarness, type Harness } from "./harness/journey-harness";
 
@@ -43,8 +43,8 @@ const status = async (id: string) => (await h.runConduit(["run", "status", "--ru
 const attempts = () => h.ingressLog().filter(e => e.source === "interrupted-resume" && e.outcome === "accepted");
 const alerts = () => h.listenerStderr().split("\n").filter(line => line.includes("[ingress alert]"));
 
-async function launch(script: string, yaml = flow, childFlow?: string) {
-  h = await startJourneyHarness({ webhookFlow: yaml, ...(childFlow && { childFlow }), redriveIntervalMs: 200 });
+async function launch(script: string, yaml = flow, childFlow?: string, listenerCgroup?: () => string) {
+  h = await startJourneyHarness({ webhookFlow: yaml, ...(listenerCgroup && { listenerCgroup }), ...(childFlow && { childFlow }), redriveIntervalMs: 200 });
   writeFileSync(file("first.ts"), 'import { appendFileSync } from "node:fs"; appendFileSync("first.txt", "x");');
   writeFileSync(file("second.ts"), `
     import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -112,6 +112,65 @@ async function supportsRecovery() {
 
 const hasCgroups = await supportsRecovery();
 const recoveryTest = test.skipIf(!hasCgroups);
+
+// CI delegates a writable cgroup to the suite. Reproduce a service restart
+// inside it, without depending on a systemd user session on the runner.
+for (const previous of ["replaced", "removed", "empty", "populated", "unreadable"]) {
+  // Root bypasses directory permissions. CI runs as the delegated user.
+  if (previous === "unreadable" && process.getuid?.() === 0) continue;
+  recoveryTest(`service restart with ${previous} cgroup parent`, async () => {
+    const self = readFileSync("/proc/self/cgroup", "utf8").match(/^0::(.+)$/m)![1]!;
+    const root = join("/sys/fs/cgroup", self, "restart-" + crypto.randomUUID());
+    const old = join(root, "listener");
+    let service = old;
+    mkdirSync(root);
+    const empty = async (group: string) => {
+      writeFileSync(join(group, "cgroup.kill"), "1");
+      await h.waitFor(() => readFileSync(join(group, "cgroup.events"), "utf8").includes("populated 0"));
+    };
+    const remove = (group: string) => {
+      for (const entry of readdirSync(group, { withFileTypes: true })) {
+        if (entry.isDirectory()) remove(join(group, entry.name));
+      }
+      rmdirSync(group);
+    };
+    try {
+      mkdirSync(old);
+      const before = statSync(old, { bigint: true }).ino;
+      const { id } = await launch(waitOnce, flow, undefined, () => service);
+      await interrupt(true);
+      expect(read("group")).toContain(old.slice("/sys/fs/cgroup".length) + "/conduit-");
+      if (previous !== "populated") await empty(old);
+      if (previous === "removed" || previous === "replaced") remove(old);
+      if (previous === "unreadable") chmodSync(old, 0);
+      if (previous !== "replaced") service = join(root, "replacement");
+      mkdirSync(service);
+      expect(statSync(service, { bigint: true }).ino).not.toBe(before);
+
+      await h.restartListener();
+      await h.waitFor(async () => alerts().length > 0 || (await status(id)).includes("outcome=complete"));
+      if (previous === "populated" || previous === "unreadable") {
+        expect(alerts()[0]).toContain("Cannot confirm station cleanup");
+        await h.killListener();
+        await h.restartListener();
+        expect(alerts()).toHaveLength(1);
+        expect(await status(id)).toContain("stopped trying");
+        expect(read("calls")).toBe("x");
+      } else {
+        expect(alerts()).toEqual([]);
+        expect(read("first.txt")).toBe("x");
+        expect(read("calls")).toBe("xx");
+        expect(read("overlap")).toBe("");
+      }
+      expect(attempts()).toHaveLength(1);
+    } finally {
+      await h?.killListener();
+      if (previous === "unreadable") chmodSync(old, 0o755);
+      await empty(root);
+      remove(root);
+    }
+  }, 60_000);
+}
 
 for (const both of [true, false]) {
   test(both ? "SIGKILL listener and run, then recover at boot" : "SIGKILL only the run, then recover on sweep", async () => {

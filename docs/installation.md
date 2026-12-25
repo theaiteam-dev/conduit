@@ -601,11 +601,15 @@ manually to establish their per-run versions.
 For automatic interruption recovery, keep the recorded flow name and
 path in the listener allowlist. Keep each state database on
 [one host with one active PID namespace](./single-host-concurrency.md#explicit-non-goals).
-Check `conduit doctor` for delegated cgroup v2. Keep the driver in the same
-delegated cgroup parent across restarts. A changed or unknown parent
-requires the same restart evidence as process groups. With the default
-Docker or Podman process groups, stop the old container before starting
-another with its state volume.
+Check `conduit doctor` for delegated cgroup v2. A systemd unit can
+restart in a new cgroup. The listener checks the old directory in the
+same cgroup and mount namespaces with the same mount view. Recovery can
+proceed if the old directory was removed, replaced or left empty. A
+replacement in the same directory sweeps stale stations as usual.
+
+With process groups or inconclusive cgroup evidence, recovery needs
+proof of a restart. With the default Docker or Podman process groups,
+stop the old container before starting another with its state volume.
 
 The listener can recover after a host reboot if the saved and current
 Linux boot IDs are valid and different. On the same boot, the new PID 1

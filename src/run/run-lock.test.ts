@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
-import { acquireRunLease, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive, initStartedAfterHolder } from './run-lock';
+import { acquireRunLease, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive, initStartedAfterHolder, cgroupCleared, cgroupIdentity } from './run-lock';
 
 let dir: string;
 let db: ConduitDB;
@@ -38,6 +38,30 @@ afterEach(() => {
     /* ignore */
   }
   rmSync(dir, { recursive: true, force: true });
+});
+
+describe('cgroup restart evidence', () => {
+  it('refuses incomplete records and old inode-only leases', () => {
+    for (const previous of [null, '', '1:23', '{', '{}', '{"path":"/sys/fs/cgroup/gone"}']) {
+      expect(cgroupCleared(previous)).toBe(false);
+    }
+  });
+
+  const root = '/sys/fs/cgroup';
+  const record = cgroupIdentity({ mechanism: 'cgroup', parent: root });
+  it.skipIf(!record)('requires the same namespaces and mount before trusting a missing path', () => {
+    const prior = JSON.parse(record!);
+    prior.path = join(root, 'removed-' + crypto.randomUUID());
+    expect(cgroupCleared(JSON.stringify(prior))).toBe(true);
+    for (const key of ['cgroup:[', 'mnt:[', ' - cgroup2 ']) {
+      const view = prior.view.replace(key, 'changed');
+      expect(view).not.toBe(prior.view);
+      expect(cgroupCleared(JSON.stringify({ ...prior, view }))).toBe(false);
+    }
+    for (const override of [{ view: null }, { dev: '0' }, { ino: null }, { path: root + '/../gone' }]) {
+      expect(cgroupCleared(JSON.stringify({ ...prior, ...override }))).toBe(false);
+    }
+  });
 });
 
 describe('process-group recovery', () => {

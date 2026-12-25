@@ -689,15 +689,21 @@ a binding that passed validation at this boot. Refuse automatic recovery
 if the binding is missing.
 
 Keep each state database on [one host with one active PID namespace](docs/single-host-concurrency.md#explicit-non-goals).
-With delegated cgroup v2, sweep the dead driver's station cgroups before
-dispatch. This requires the same cgroup parent directory identity recorded
-on the lease. If the parent changed, either driver used process groups or
-the recorded identity is missing, require proof of a restart.
+For a driver using delegated cgroup v2, record the parent path, device,
+inode, cgroup and mount namespaces, and cgroup mount identity on its lease.
+A replacement in the same parent sweeps stale station cgroups before
+dispatch. Otherwise check the old path in the same namespaces and mount
+view. Allow recovery if the directory is gone or a new inode replaced it.
+Cgroup v2 forbids renames and removal of a populated subtree. If the same
+directory survives, require `populated 0` in its `cgroup.events`. Missing
+mounts, obscured paths, changed namespaces and unreadable evidence cannot
+prove cleanup. Require separate restart evidence when the cgroup check
+cannot prove cleanup or the old driver used process groups.
 
 Record the Linux boot ID on each lease and reservation. Two valid,
 different boot IDs prove the host rebooted. No process from the earlier
 boot can still hold the lease, own a reservation or run a station.
-On the same boot, require the current PID 1 to have started strictly after
+For restart evidence on the same boot, require PID 1 to have started after
 the dead driver. Linux ends all remaining processes when the namespace
 loses PID 1. Compare start ticks only in the same time namespace and with
 an unchanged boot epoch. Never infer ordering from wall time. Refuse and

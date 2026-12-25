@@ -42,6 +42,7 @@
  */
 
 import { readFileSync, readlinkSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { ConduitDB } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
 import { processStartTime as defaultProcessStartTime, type Containment } from '../worker/cgroup-containment';
@@ -109,15 +110,67 @@ export function isLeaseHolderAlive(
   return current === undefined || current === holder.holderStartTime;
 }
 
-// A replacement can sweep only the cgroup subtree it can see. Paths can
-// be identical across cgroup namespaces, so compare the directory itself.
+const CGROUP_ROOT = '/sys/fs/cgroup';
+
+// A bind mount can hide a live subtree even without a namespace change.
+// Only trust an unobstructed cgroup2 mount and the same root directory.
+function cgroupView(parent: string, device: string): string | null {
+  const cgroup = readlinkSync('/proc/self/ns/cgroup');
+  const mount = readlinkSync('/proc/self/ns/mnt');
+  if (!/^cgroup:\[\d+\]$/.test(cgroup) || !/^mnt:\[\d+\]$/.test(mount)) return null;
+  let entry: string | undefined;
+  for (const line of readFileSync('/proc/self/mountinfo', 'utf8').split('\n')) {
+    const path = line.split(' ')[4]?.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
+    if (path?.startsWith(CGROUP_ROOT + '/') &&
+        (path === parent || parent.startsWith(path + '/') || path.startsWith(parent + '/'))) return null;
+    if (path !== CGROUP_ROOT) continue;
+    if (entry || !line.includes(' - cgroup2 ')) return null;
+    entry = line;
+  }
+  if (!entry) return null;
+  const root = statSync(CGROUP_ROOT, { bigint: true });
+  if (String(root.dev) !== device) return null;
+  return [cgroup, mount, entry, root.dev, root.ino].join('\n');
+}
+
 export function cgroupIdentity(containment: Containment): string | null {
   if (containment.mechanism !== 'cgroup') return null;
   try {
-    const { dev, ino } = statSync(containment.parent, { bigint: true });
-    return `${dev}:${ino}`;
+    const path = containment.parent;
+    const { dev, ino } = statSync(path, { bigint: true });
+    const view = cgroupView(path, String(dev));
+    return view && JSON.stringify({ path, view, dev: String(dev), ino: String(ino) });
   } catch {
     return null;
+  }
+}
+
+// Run under the lease write lock. The same parent was swept at startup.
+// cgroup v2 forbids rename and removing a populated subtree. A systemd
+// restart can therefore remove or replace the old directory only after
+// the old stations have exited. Never infer removal from a failed read
+// of the mount, the namespace or cgroup.events.
+export function cgroupCleared(previous: string | null): boolean {
+  if (!previous) return false;
+  try {
+    const { path, view, dev, ino } = JSON.parse(previous);
+    if (typeof path !== 'string' || !path.startsWith(CGROUP_ROOT + '/') || path !== resolve(path) ||
+        typeof dev !== 'string' || !/^[1-9]\d*$/.test(dev) ||
+        typeof ino !== 'string' || !/^[1-9]\d*$/.test(ino) ||
+        typeof view !== 'string' || view !== cgroupView(path, dev)) return false;
+
+    let old;
+    try {
+      old = statSync(path, { bigint: true });
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'ENOENT' && view === cgroupView(path, dev);
+    }
+    if (!old.isDirectory() || String(old.dev) !== dev) return false;
+    const cleared = String(old.ino) !== ino ||
+      /^populated 0$/m.test(readFileSync(path + '/cgroup.events', 'utf8'));
+    return cleared && view === cgroupView(path, dev);
+  } catch {
+    return false;
   }
 }
 
