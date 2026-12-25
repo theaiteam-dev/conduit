@@ -27,6 +27,7 @@
  *   - halt/escalation reasons — io.out / io.err
  */
 
+import { resetResumeAttempts } from '../run/interruption';
 import { readFileSync, writeFileSync, existsSync, realpathSync, readdirSync, statSync, readlinkSync, mkdirSync, unlinkSync, rmSync, type Dirent } from 'node:fs';
 import { join, resolve, sep, dirname, relative } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -5247,7 +5248,7 @@ function subflowJournalBreakdown(result: SubflowSpend): UsageBreakdown | undefin
 
 export type SubflowOutcome =
   | ({ outcome: 'done' } & SubflowSpend)
-  | ({ outcome: 'scrap' | 'halted' | 'error'; reason: string } & SubflowSpend);
+  | ({ outcome: 'scrap' | 'halted' | 'held' | 'error'; reason: string } & SubflowSpend);
 
 export type SubflowSeam = (invocation: SubflowInvocation) => Promise<SubflowOutcome>;
 
@@ -5422,6 +5423,12 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
           adapter: `subflow:${childFlowPath}`, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
           attributes: { child_run_id: childRunId, outcome: scrapReason },
         });
+        if (result.outcome === 'held') {
+          // A new attempt would use a fresh child id and lose the original
+          // child's pending intents and flow version guard.
+          escalateToHold(stateDb, db, cardId, stationId, card, scrapReason, err, runId, true);
+          return false;
+        }
         continue;
       }
 
@@ -6123,6 +6130,9 @@ function advanceCard(
   // ── State-db commit ───────────────────────────────────────────────────────
   stateDb
     .transaction(() => {
+      // Only a committed station result breaks a crash streak. Reclaiming a
+      // worker, retrying an attempt or parking a card is not progress.
+      if (nextLane !== 'scrap') resetResumeAttempts(stateDb, runId);
       if (reworkDelta > 0) {
         // Bump attempt alongside rework_count so the next execution at this
         // station writes card_log entries and a checkpoint at a distinct
@@ -6916,6 +6926,7 @@ function handleFanOutComplete(args: FanOutCompleteArgs): boolean {
   // ── Persist parent: status → awaiting_children, lane unchanged; release slot ─
   stateDb
     .transaction(() => {
+      resetResumeAttempts(stateDb, runId);
       stateDb
         .prepare("UPDATE cards SET status = 'awaiting_children' WHERE run_id = $runId AND id = $id")
         .run({ $runId: runId, $id: cardId });

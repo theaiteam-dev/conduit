@@ -11,14 +11,14 @@ Conduit flows run in response to external triggers (a GitHub webhook, a Slack me
 1. **Receives events** from multiple sources (webhook, Slack)
 2. **Authenticates them** (signature verification, shared secret)
 3. **Deduplicates them** exactly-once—a retry of the same event never spawns two runs
-4. **Recovers from crashes** between acceptance and spawn—an unspawned event is not lost
+4. **Recovers from crashes** before launch and resumes interrupted runs after launch
 5. **Bounds recovery** by attempt cap—no unbounded retry loops
 6. **Fails loudly at boot**—invalid flow config, route collisions, missing bindings abort startup
 
 ### Key guarantees
 
 - **Deterministic dedup**: The same event_id always produces the same run (or none if duplicate)
-- **Bounded recovery**: Crashed-but-unspawned events are recovered on restart, capped by attempt limit
+- **Bounded recovery**: Launch retries and interrupted resumes have separate limits
 - **Fail-closed auth**: Invalid signature/secret rejected before any database write
 - **No model calls at rest**: Zero cost while idle
 - **One spawned run per distinct event**: No accidental double-billing
@@ -42,7 +42,8 @@ External Event (webhook/Slack)
 Conduit run launched OR logged as rejected/duplicate
     ↓
 [Child exit, asynchronously]
-  - Non-zero: spawn_state='failed' + alert + 'spawn_failed' log entry — unless
+  - Interrupted with unfinished work → stays 'spawned' for automatic resume
+  - Other non-zero: spawn_state='failed' + alert + 'spawn_failed' log entry — unless
     the run PARKED behind a provider rate limit (`runs.outcome='parked'`, exit
     code 1): then the row stays `'spawned'`, a `'parked'` log entry is written,
     and the listener resumes the run once its gate passes (see Re-drive logic)
@@ -456,11 +457,11 @@ an accepted keyed event does depends on its run:
 | Run state | What happens | Logged |
 |-----------|--------------|--------|
 | No run yet | Launch pass 1 (`conduit run --run-id <keyed id>`) | `accepted` |
-| A pass is in flight (launching, running, resuming, queued behind busy slots) or the run is parked | The event is folded into the run's **pending** pass | `coalesced` |
+| A pass is in flight (launching, running, resuming, queued behind busy slots) or the run is parked or interrupted | The event is folded into the run's **pending** pass | `coalesced` |
 | Holding a card for a human (HITL pick, integrity hard-pause) | The event becomes the pending pass; the channel is told once that events are waiting | `coalesced` |
 | Previous pass concluded: every card in `done` or `scrap`, none held | Launch the next pass (`conduit run --append-pass`) | `accepted` |
 | Concluded, `max_passes` reached | Nothing launched | `pass_limit` |
-| Stopped with unfinished cards (the andon halted it mid-pass) or crashed mid-pass | Nothing launched | `run_not_appendable` |
+| Stopped with unfinished cards (the andon halted it mid-pass) | Nothing launched | `run_not_appendable` |
 | A pass already consumed this event (a re-drive of a launch whose exit was lost) | Nothing launched; the event is marked `spawned` | `already_applied` |
 
 A pass that scrapped has concluded, so the subject keeps taking passes: an
@@ -495,15 +496,15 @@ restarted) and the sweep picks the event up again, the event is marked
 `spawned` and logged `already_applied` instead of running a second time.
 
 The periodic sweep also drains pending passes, which is how a pending
-pass survives a listener restart and follows a parked-run or HITL resume. A
+pass survives a listener restart and follows a park, interruption or HITL reply. A
 pass that loses the run lease to another driver (exit 75) becomes pending
 rather than failed.
 
 A `pass_limit` or `run_not_appendable` refusal, and events waiting on a held
 run, alert the channel **once per run**, not once per event; every event is
 still logged. The flag clears when a pass launches, so a run that is repaired
-and blocks again is reported again. Resume a run with unfinished cards, or a
-crashed one, with `conduit resume` to let it take passes again. A held run
+and blocks again is reported again. The listener resumes an interrupted pass before
+draining the pending pass. A manual resume is needed if recovery stops. A held run
 needs no such step: the human's reply resumes it, and its pending pass follows.
 
 Passes take a run slot like any launch and never bypass `max_concurrent_runs`.
@@ -532,9 +533,8 @@ Records every event ever seen. Columns:
 - `spawn_attempts` (INTEGER): Number of spawn attempts (bounded by cap)
 
 `spawned` means **launched**, not "ran to a clean exit." A run that
-dies after launch moves the row back to `failed` from the exit watcher, so the
-bounded re-drive still picks it up; a run that is still executing sits in
-`spawned` with its run slot held. A run that **parks** behind a provider rate
+loses its driver after seeding stays `spawned` for automatic resume. A
+launch failure moves the event to `failed` for bounded re-drive. A run that **parks** behind a provider rate
 limit (its own row says `status='halted', outcome='parked'`) also exits
 non-zero but is not a failure: it stays `spawned` and is **resumed**, never
 re-driven — a park is a run-level fact on the `runs` row, not a launch state.
@@ -558,6 +558,7 @@ re-driven — a park is a run-level fact on the `runs` row, not a launch state.
  [child exits] (try again, bounded)
    /      \
  code 0   code≠0 → 'failed' (+ alert, bounded re-drive)
+   ↓          ↳ interrupted with work left → stays 'spawned' for resume
    ↓          ↳ run parked (runs.outcome='parked') → stays 'spawned'
  (done)         (+ 'parked' log entry, one informational alert,
                  `conduit resume` from the sweep once the gate passes)
@@ -565,7 +566,14 @@ re-driven — a park is a run-level fact on the `runs` row, not a launch state.
 
 ### Re-drive logic
 
-On listener startup, `redriveOnBoot`:
+At startup and on each sweep, `redriveOnBoot` first checks for a dead
+driver that never seeded a card. It puts that event back in `failed` and
+keeps its launch count. A failed event with unfinished work and a recorded dead
+driver goes to the resume step below, even at the launch cap. Repeating
+`conduit run --run-id` for an existing run can print its state and exit
+zero without doing any work.
+
+For launches, the listener follows these steps.
 
 1. List all rows where `spawn_state IN ('accepted', 'failed')` AND `spawn_attempts < CAP`
 2. For each row:
@@ -578,7 +586,7 @@ On listener startup, `redriveOnBoot`:
      channel as `flow=unknown`
    - Log outcome as `'redriven'` to ingress_log
 
-   A re-driven child that later exits non-zero gets the same treatment from its
+   Unless it parked or was interrupted, a re-driven child that exits non-zero gets the same treatment from its
    exit watcher: `'failed'` + alert (`re-driven run exited with code N`) +
    a `'spawn_failed'` log entry. Alerting is best effort and fire-and-forget —
    the alert is started but never awaited, so neither a throwing alert seam nor
@@ -588,6 +596,15 @@ On listener startup, `redriveOnBoot`:
 3. Rows at-cap or with permanent failures are **not** re-driven. A permanent
    failure is the loudest case: the row is excluded from every future sweep, so
    its alert is the only thing that will surface the event again.
+
+**Interrupted runs.** After launch retries and due parks, the listener
+starts `conduit resume <flow> --run <id>` for interrupted runs, oldest
+event first. It then drains pending keyed passes. Each resume takes one
+run slot until the child exits. A full pool defers the rest. A launch or
+resume already in flight for this event or run also defers recovery,
+including a human reply that bypassed a full pool. The listener starts
+serving without waiting for the children to finish. `listen --validate`
+skips all these steps.
 
 **A sweep error does not stop the listener.** The periodic sweep and the sweep
 a freed run slot kicks run detached from any request, so each has an error
@@ -691,7 +708,7 @@ Append-only journal of all event outcomes. Columns:
   - `'rejected_run_key'`: The binding declares `run_key` and a part did not resolve; refused with 400
   - `'coalesced'`: A keyed event folded into its run's pending pass
   - `'pass_limit'`: A keyed run already had `max_passes` passes
-  - `'run_not_appendable'`: A keyed run stopped with unfinished cards, or crashed mid-pass
+  - `'run_not_appendable'`: A keyed run stopped with unfinished cards outside automatic recovery
   - `'pass_failed'`: A keyed pass ran and concluded unsuccessfully (its cards are in `done` or `scrap`); the event stays `spawned` and the run takes its next pass
   - `'already_applied'`: A re-drive found that a pass already consumed the event (`run_pass_events`); the event is marked `spawned` and not launched again
   - `'sweep_error'`: A re-drive sweep hit an error, usually a storage error such as `SQLITE_FULL`. With an event id, that row threw and the sweep went on to the next row; with a null event id, the sweep could not read its snapshot. Written only when the journal still accepts the write
@@ -743,20 +760,43 @@ resume that ends with the run neither complete nor parked alerts as a failure.
 
 ### Crash recovery
 
-1. Listener accepted event, marked `spawn_state='accepted'`, was about to spawn
-2. Listener crashes
-3. Event remains in DB with `spawn_state='accepted'`, `spawn_attempts=0`
-4. Listener restarts
-5. `redriveOnBoot` finds the row, increments attempts to 1, re-spawns
-6. Run now launches; row marked `'spawned'`
-7. No double-billing, no lost events
+If the listener dies before launching an accepted event, the next
+listener retries the launch under the usual cap. After launch it checks
+the run lease at startup and on every sweep. A driver can outlive the
+listener. The listener compares both PID and process start time where
+available, so it can distinguish a surviving driver from a reused PID.
 
-**What ingress re-drive does not cover:** a listener that dies
-*after* a child was launched leaves the row `'spawned'`, so the sweep will not
-re-drive it. Recovery from that point belongs to the run's own resume/journal
-machinery (`conduit resume --run <id>`), which is the only layer that knows how
-far the run got. This was already effectively true — a re-driven completed run
-deduplicates at the run layer — but it is now explicit in the state.
+A `spawned` event needs a flow path, a dead recorded holder and unfinished
+cards. The stored run status can still be `running` or `halted`. Older
+listeners may have marked the event `failed` when only the driver died.
+Those runs need the same evidence of a dead holder. A clean budget halt
+releases its lease and waits for manual review. A held card waits
+for a person. A recorded park follows the parked sweep. If the driver died
+during a rate limit wait, recovery waits until the first `release_at`
+when all remaining work depends on a gate. CLI runs and subflow children
+have no ingress event. The resumed parent drives its child. If the
+child needs review or its resume is refused, the parent also goes on hold.
+A fresh child could repeat an effect.
+
+The listener reserves each attempt in the state DB before spawning.
+The child verifies that reservation when it takes the run lease. The
+`interrupted-resume` log names the run and attempt. A committed station
+or a manual resume resets the count. After three interrupted resumes
+without progress, or on a refusal, the listener stops and sends one alert
+with the manual command. Restarting the listener preserves that decision.
+`conduit run status --run <id>` shows whether the listener will resume
+or has stopped trying. A successful recovery sends no failure alert.
+
+Review the run before resuming by hand. A pending effectful outbox intent
+puts the card on hold for inspection. A changed `flow_version` requires
+an explicit decision to rebind. The listener never passes `--rebind`.
+
+With delegated cgroup v2 containment, the new driver sweeps stale station
+cgroups before dispatch. It kills leftover processes from the dead driver.
+The process-group fallback cannot find a dead driver's surviving commands.
+An unfinished command can overlap its retry there. Use delegated cgroups
+for isolation and declare effectful stations so uncertain effects go to
+hold. See `conduit doctor` for the active containment mode.
 
 ## Testing
 
@@ -781,6 +821,7 @@ The ingress listener is tested at three levels:
    - Crash mid-accept (before spawn): event recovered on restart
    - Crash mid-spawn: attempt counting correct
    - Crash mid-re-drive: bounded by cap
+   - `fault-interrupted-resume.test.ts` kills real drivers and listeners and checks recovery, limits and cleanup
 
 ## Migration notes
 

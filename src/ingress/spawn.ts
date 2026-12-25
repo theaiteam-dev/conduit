@@ -19,8 +19,8 @@
  *      channel, fires the alert seam, and appends a 'spawn_failed' log entry.
  *   7. After a successful launch the child's EXIT is handled off the request
  *      path (watchChildExit): a non-zero exit gets the same FR-7 treatment as a
- *      failed launch — unless the run PARKED behind a provider rate limit
- *      (issue #7, ./parked.ts) — and the run slot is released there.
+ *      failed launch unless the run parked or was interrupted with work
+ *      left. In both cases the sweep resumes it. The watcher frees the slot.
  *
  * Launch vs exit (the original acknowledgement-on-accept work). The seam resolves when the child is LAUNCHED, not
  * when it finishes; it reports the child's terminal state through the optional
@@ -29,10 +29,8 @@
  * the entire run (hours, for a render). Consequently:
  *
  *   - spawn_state 'spawned' now means LAUNCHED, not "ran to a clean exit". A
- *     listener crash mid-run leaves the row 'spawned', so ingress re-drive no
- *     longer covers it; the run's own resume/journal machinery owns recovery
- *     from that point (and a re-driven completed run would dedupe at the run
- *     layer anyway, so the coverage was nominal).
+ *     listener crash mid-run leaves the row 'spawned'. The next listener
+ *     checks for a dead lease and starts `conduit resume` (interrupted.ts).
  *   - the run slot is held from launch to child exit, so max_concurrent_runs
  *     keeps meaning concurrent RUNS rather than concurrent webhook responses.
  *
@@ -40,6 +38,8 @@
  * persistence and envelope logic uses the real modules (WI-401, WI-403, WI-404).
  */
 import { buildEnvelope, projectSubstrate } from './envelope';
+import { interruptedRun, skipFailedRelaunch } from '../run/interruption';
+import { resumeInFlight } from './gated-resume';
 import { inspectParkedRun, recordPark } from './parked';
 import { routeKeyedEvent, type KeyedRunDeps } from './keyed-runs';
 import { deriveIngressRunId, deriveKeyedIngressRunId } from './run-id';
@@ -271,6 +271,13 @@ export async function runSpawnPath(
   // redriveOnBoot cap: if a previously-failed event has already reached
   // redriveCap attempts, suppress it here without accepting or spawning.
   const existing = db.getIngressEvent(eventId);
+  if (existing?.spawn_state === 'failed' && existing.run_id &&
+      ((slots && resumeInFlight(slots, existing.run_id)) ||
+        (!db.getKeyedRun(existing.run_id) && skipFailedRelaunch(db, existing.run_id)) ||
+        interruptedRun(db, existing.run_id)?.eventId === eventId)) {
+    db.appendIngressLog({ source, eventId, outcome: 'duplicate' });
+    return duplicateResult(db, eventId);
+  }
   if (
     existing !== null &&
     existing.spawn_state === 'failed' &&
@@ -577,6 +584,7 @@ async function watchChildExit(
 
     const alertChannel = flow.channels?.egress?.[0]?.target ?? globalAlertChannel;
 
+    if (interruptedRun(db, runId)) return;
     const parked = inspectParkedRun(db, runId, Math.floor(now() / 1000));
     if (parked !== null) {
       await recordPark(db, alert, { source, eventId, flowId, channel: alertChannel, runId, releaseAt: parked.releaseAt });

@@ -13,7 +13,12 @@ sig = "b93d3221a55a3426"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/persistence/db.ts#SCHEMA_VERSION"
-sig = "d51578253ab7b571"
+sig = "6fd09104272cb66a"
+
+[[bindings]]
+doc = "CLAUDE.md"
+target = "src/run/interruption.ts#acquireResumeLease"
+sig = "d42884a676fdade4"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -52,6 +57,11 @@ sig = "619f4e1b2b5dbf22"
 
 [[bindings]]
 doc = "SPEC.md"
+target = "src/ingress/interrupted.ts#resumeInterruptedRuns"
+sig = "9f1bb85f6b80a3a6"
+
+[[bindings]]
+doc = "SPEC.md"
 target = "src/ingress/keyed-runs.ts#routeKeyedEvent"
 sig = "692e844779431be5"
 
@@ -69,6 +79,11 @@ sig = "fd885d49d7e797aa"
 doc = "SPEC.md"
 target = "src/quality/rework.ts#decideQcReject"
 sig = "9e1b191a9ef4e321"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/run/interruption.ts#interruptedRun"
+sig = "6989069864457eb9"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -106,6 +121,11 @@ target = "src/ingress/binding.ts#parseIngressBinding"
 sig = "bd240b0922e20e22"
 
 [[bindings]]
+doc = "docs/ingress-listener.md"
+target = "src/ingress/interrupted.ts#supervise"
+sig = "d266d5dc83f478e2"
+
+[[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "bb5825fdc6152dcf"
+sig = "e9519f62e2cfbabf"

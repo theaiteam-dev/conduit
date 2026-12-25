@@ -21,10 +21,9 @@
  * in-flight ids, and a hot-path re-accept of an in-flight 'failed' row is
  * suppressed as a duplicate instead of double-spawning.
  *
- * Deliberately NOT persisted: in-flight state is a property of this process's
- * live children. On crash the children die with the listener; rows still
- * 'accepted'/'failed' are what boot re-drive recovers from (a row already
- * marked 'spawned' belongs to the run's own resume machinery — see spawn.ts).
+ * Children can outlive their listener. These registrations last for this
+ * process only. A new listener checks the durable run lease and any
+ * reservation before resuming an interrupted run.
  */
 
 // ---------------------------------------------------------------------------
@@ -46,7 +45,7 @@ export interface RunSlots {
    * Atomically (synchronously — no await between check and take) claim a slot
    * for eventId. Exactly one 'acquired' per id until the matching release().
    */
-  tryAcquire(eventId: string): SlotAcquisition;
+  tryAcquire(eventId: string, bypass?: boolean): SlotAcquisition;
   /**
    * Free eventId's slot. Idempotent — releasing an id that is not in flight is
    * a no-op (never releases someone else's slot). Fires onRelease AFTER the
@@ -92,9 +91,9 @@ export function createRunSlots(options: RunSlotsOptions = {}): RunSlots {
 
   return {
     capacity,
-    tryAcquire(eventId: string): SlotAcquisition {
+    tryAcquire(eventId: string, bypass = false): SlotAcquisition {
       if (inFlightIds.has(eventId)) return 'duplicate';
-      if (inFlightIds.size >= capacity) return 'full';
+      if (!bypass && inFlightIds.size >= capacity) return 'full';
       inFlightIds.add(eventId);
       return 'acquired';
     },

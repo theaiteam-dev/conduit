@@ -18,7 +18,8 @@
  *     channel ONCE per event that the run is waiting and will resume on its own
  *     (recordPark) — the MAX park cap chunks a long reset into several
  *     resume/park cycles, and the channel should not hear each chunk;
- *   - resuming what is due with `conduit resume` on every sweep
+ *   - sharing the slot gate and reporting with interrupted.ts (#221), and
+ *     resuming what is due with `conduit resume` on every sweep
  *     (resumeDueParkedRuns), slot-gated WITHOUT the HITL bypass: a rate limit is
  *     precisely the wrong moment to let N parked runs stampede a saturated box.
  *
@@ -37,6 +38,7 @@
  * `redriveCap`.
  */
 import type { ConduitDB } from '../persistence/db';
+import { hasLiveDriver } from '../run/interruption';
 import { formatReleaseAt, getRunParkedRelease } from '../run/run-state';
 import type { HitlResumeSpawn } from './adapters/slack-events';
 import {
@@ -58,8 +60,7 @@ export interface ParkedRunGate {
 
 /**
  * Is `runId` parked right now? The runs row must say so AND the cards must
- * still agree — the row keeps its stamp until the next exit, so a resume in
- * flight would otherwise still read as parked. `nowSeconds` is in the run
+ * still agree — an operator may have changed a card after the park. `nowSeconds` is in the run
  * clock's frame (epoch seconds), which is what `release_at` was stamped in.
  */
 export function inspectParkedRun(db: ConduitDB, runId: string, nowSeconds: number): ParkedRunGate | null {
@@ -201,6 +202,7 @@ export function listDueParkedRuns(db: ConduitDB, nowSeconds: number): DueParkedR
     // choice getFlowPathForRun makes).
     if (seen.has(row.run_id)) continue;
     seen.add(row.run_id);
+    if (hasLiveDriver(db, row.run_id)) continue;
     const releaseAt = parkedGateByShape(db, row.run_id);
     if (releaseAt === null || releaseAt > nowSeconds) continue;
     due.push({ runId: row.run_id, eventId: row.event_id, flowId: row.flow_id, flowPath: row.flow_path, releaseAt });
@@ -234,9 +236,21 @@ export interface ParkedResumeReport {
  * resumes the rest). Never rejects.
  */
 export async function resumeDueParkedRuns(deps: ParkedResumeDeps): Promise<ParkedResumeReport> {
+  const due = listDueParkedRuns(deps.db, Math.floor(deps.now() / 1000));
+  return launchResumes(deps, due, PARKED_RESUME_SOURCE, run => superviseResume(deps, run));
+}
+
+export type ResumeTarget = Omit<DueParkedRun, 'releaseAt'>;
+
+/** Shared ordered slot gate. No await between checking an event and registering its resume. */
+export function launchResumes<T extends ResumeTarget>(
+  deps: ParkedResumeDeps,
+  due: T[],
+  source: string,
+  supervise: (run: T) => Promise<void>,
+): ParkedResumeReport {
   const { db, slots } = deps;
   const report: ParkedResumeReport = { resumed: [], deferred: [] };
-  const due = listDueParkedRuns(db, Math.floor(deps.now() / 1000));
 
   for (const [index, run] of due.entries()) {
     // A launch for this EVENT may already be live in this process: redriveOnBoot
@@ -259,12 +273,12 @@ export async function resumeDueParkedRuns(deps: ParkedResumeDeps): Promise<Parke
       slots,
       db,
       {
-        slotId: `parked-resume:${run.runId}`,
+        slotId: `${source}:${run.runId}`,
         runId: run.runId,
-        source: PARKED_RESUME_SOURCE,
+        source,
         bypassWhenSaturated: false,
       },
-      () => superviseResume(deps, run),
+      () => supervise(run),
     );
     if (started.outcome === 'duplicate') {
       report.deferred.push(run.runId);
@@ -290,16 +304,17 @@ export async function resumeDueParkedRuns(deps: ParkedResumeDeps): Promise<Parke
  * exits 0 even for a halted run, so the runs row is the authority.
  */
 async function superviseResume(deps: ParkedResumeDeps, run: DueParkedRun): Promise<void> {
-  const { db, alerts } = deps;
-  const { runId, eventId, flowId, flowPath } = run;
+  const { db } = deps;
+  const { runId, eventId, flowPath } = run;
   try {
-    let result: { ok: boolean; error?: string };
+    let result: Awaited<ReturnType<HitlResumeSpawn>>;
     try {
       result = await deps.resumeSpawn({ flowPath, runId });
     } catch (err) {
       result = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
 
+    if (result.interrupted || result.superseded) return;
     const after = db.getRun(runId);
     if (after !== null && after.status === 'done') {
       db.appendIngressLog({
@@ -311,22 +326,8 @@ async function superviseResume(deps: ParkedResumeDeps, run: DueParkedRun): Promi
       return;
     }
 
-    const parkedAgain = inspectParkedRun(db, runId, Math.floor(deps.now() / 1000));
-    if (parkedAgain !== null) {
-      // The cap is still in force (or the MAX park cap split the wait). The
-      // next due sweep picks it up; the channel already heard about this park,
-      // but the log records every one — with or without an alert seam, as the
-      // exit watchers do.
-      await recordPark(db, alerts?.alert, {
-        source: PARKED_RESUME_SOURCE,
-        eventId,
-        flowId: flowId ?? UNATTRIBUTED_FLOW_ID,
-        channel: resolveAlertChannel(alerts, flowId),
-        runId,
-        releaseAt: parkedAgain.releaseAt,
-      });
-      return;
-    }
+    if (hasLiveDriver(db, runId)) return;
+    if (await reportPark(deps, run, PARKED_RESUME_SOURCE)) return;
 
     // Neither complete nor parked: NOW it is a failure, reported exactly as a
     // dead re-driven child is — mark, alert, log. Attempts stay untouched, and
@@ -342,16 +343,33 @@ async function superviseResume(deps: ParkedResumeDeps, run: DueParkedRun): Promi
     // function returns, so no later parked run could ever resume, and the
     // durable 'spawn_failed' log entry below would never land either.
     db.markIngressFailed(eventId);
-    if (alerts !== undefined) {
-      void fireAlert(alerts.alert, {
-        flowId: flowId ?? UNATTRIBUTED_FLOW_ID,
-        channel: resolveAlertChannel(alerts, flowId),
-        eventId,
-        reason,
-      });
-    }
-    db.appendIngressLog({ source: PARKED_RESUME_SOURCE, eventId, outcome: 'spawn_failed', reason });
+    reportResumeFailure(deps, run, PARKED_RESUME_SOURCE, reason);
   } catch {
     // Persistence failure in a detached supervisor — nothing left to report to.
   }
+}
+
+export async function reportPark(deps: ParkedResumeDeps, run: ResumeTarget, source: string): Promise<boolean> {
+  const parked = inspectParkedRun(deps.db, run.runId, Math.floor(deps.now() / 1000));
+  if (!parked) return false;
+  await recordPark(deps.db, deps.alerts?.alert, {
+    source, eventId: run.eventId, runId: run.runId, releaseAt: parked.releaseAt,
+    flowId: run.flowId ?? UNATTRIBUTED_FLOW_ID,
+    channel: resolveAlertChannel(deps.alerts, run.flowId),
+  });
+  return true;
+}
+
+export function reportResumeFailure(deps: Pick<ParkedResumeDeps, 'db' | 'alerts'>, run: ResumeTarget, source: string, reason: string): void {
+  const { alerts, db } = deps;
+  const { flowId, eventId } = run;
+  if (alerts) {
+    void fireAlert(alerts.alert, {
+      flowId: flowId ?? UNATTRIBUTED_FLOW_ID,
+      channel: resolveAlertChannel(alerts, flowId),
+      eventId,
+      reason,
+    });
+  }
+  db.appendIngressLog({ source, eventId, outcome: 'spawn_failed', reason });
 }

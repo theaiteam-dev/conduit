@@ -556,9 +556,11 @@ export async function processSlackInteractive(
 
 /** Seam that spawns `conduit resume <flowPath> --run <runId>` (the original HITL reply-and-resume work). */
 export type HitlResumeSpawn = (req: {
+  /** Listener reservation, checked when the child takes its lease. */
+  claim?: string;
   flowPath: string;
   runId: string;
-}) => Promise<{ ok: boolean; error?: string }>;
+}) => Promise<{ ok: boolean; error?: string; interrupted?: boolean; superseded?: boolean }>;
 
 /**
  * Resume the parked run after a successful HITL reply (the original HITL reply-and-resume work).

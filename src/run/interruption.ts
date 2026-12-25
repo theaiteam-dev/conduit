@@ -1,0 +1,105 @@
+import type { Database } from 'bun:sqlite';
+import type { ConduitDB } from '../persistence/db';
+import { withBusyRetry } from '../persistence/busy-retry';
+import { acquireRunLease, isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness } from './run-lock';
+
+export const RESUME_LIMIT = 3;
+
+/** Called in the transaction that commits the station's result. */
+export function resetResumeAttempts(state: Database, runId: string): void {
+  state.query('UPDATE runs SET resume_attempts = 0 WHERE run_id = ? AND resume_attempts > 0').run(runId);
+}
+
+/**
+ * A newer reservation or manual resume invalidates a child still loading
+ * its flow. Check the reservation and take the lease under one write lock.
+ * A manual resume clears the limit only once it owns the run.
+ */
+export function acquireResumeLease(db: ConduitDB, runId: string, now: number, version: number, claim?: string) {
+  const state = db.getStateDb();
+  return withBusyRetry(() => state.transaction(() => {
+    if (claim && claim !== 'listener' &&
+        !state.query('SELECT 1 FROM runs WHERE run_id = ? AND resume_claim = ?').get(runId, claim)) {
+      return null;
+    }
+    const lease = acquireRunLease(db, runId, process.pid, now);
+    if (!lease.acquired) return lease;
+    if (!claim) {
+      state.query('UPDATE runs SET resume_attempts = 0, resume_stopped = 0, resume_claim = NULL WHERE run_id = ?')
+        .run(runId);
+    }
+    // A crash while driving a previously parked run is an interruption.
+    state.query(`UPDATE runs SET flow_version = ?, outcome = CASE WHEN outcome = 'parked' THEN NULL ELSE outcome END
+                 WHERE run_id = ?`).run(version, runId);
+    return lease;
+  }).immediate());
+}
+
+/** A failed launch with a live driver must wait for that driver to exit. */
+export function hasLiveDriver(db: ConduitDB, runId: string, liveness: LeaseLiveness = {}): boolean {
+  const holder = peekRunLeaseHolder(db, runId);
+  return holder !== null && isLeaseHolderAlive(holder, liveness);
+}
+
+/**
+ * A failed launch can be retried until it seeds a card. A clean budget
+ * halt has work left but released its lease. Leave it for the operator.
+ * Parked resumes have their own bounded failure handling in parked.ts.
+ */
+export function skipFailedRelaunch(db: ConduitDB, runId: string): boolean {
+  if (hasLiveDriver(db, runId)) return true;
+  const run = db.getRun(runId);
+  if (!run || (run.status === 'halted' && run.outcome === 'parked')) return false;
+  return db.getStateDb().query('SELECT 1 FROM cards WHERE run_id = ? LIMIT 1').get(runId) !== null;
+}
+
+export interface InterruptedRun {
+  runId: string;
+  eventId: string;
+  flowId: string | null;
+  flowPath: string;
+  receivedAt: number;
+  attempts: number;
+  stopped: number;
+  claim: string | null;
+  releaseAt: number | null;
+}
+
+/**
+ * Shared by status, keyed routing and the sweep. Use the latest launch of a
+ * keyed run. A queued or folded event belongs to a future pass. A failed row
+ * can predate automatic recovery, when exit watchers marked crashes failed.
+ */
+export function interruptedRun(
+  db: ConduitDB,
+  runId: string,
+  liveness: LeaseLiveness = {},
+): InterruptedRun | null {
+  if (hasLiveDriver(db, runId, liveness)) return null;
+  const state = db.getStateDb();
+  const run = state.query(`
+    SELECT r.run_id AS runId, e.event_id AS eventId, e.flow_id AS flowId,
+           e.flow_path AS flowPath, e.received_at AS receivedAt,
+           r.resume_attempts AS attempts, r.resume_stopped AS stopped, r.resume_claim AS claim
+    FROM runs r JOIN ingress_events e ON e.run_id = r.run_id
+    WHERE r.run_id = ? AND e.flow_path IS NOT NULL
+      AND e.spawn_state IN ('spawned', 'failed')
+      AND (r.holder_pid IS NOT NULL OR r.resume_stopped = 1)
+      AND NOT (r.status = 'halted' AND r.outcome IS 'parked')
+    ORDER BY e.received_at DESC, e.event_id DESC LIMIT 1
+  `).get(runId) as Omit<InterruptedRun, 'releaseAt'> | null;
+  if (!run) return null;
+  // Only wait when all independent work is gated. A sibling working at
+  // the crash still needs reclaim even if another card has a future gate.
+  const cards = state.query(`
+    SELECT status, release_at FROM cards WHERE run_id = ? AND status NOT IN ('complete', 'scrapped')
+  `).all(runId) as Array<{ status: string; release_at: number | null }>;
+  if (!cards.length || cards.some(c => c.status === 'held')) return null;
+  let releaseAt: number | null = null;
+  for (const card of cards) {
+    if (card.status === 'waiting' || card.status === 'awaiting_children') continue;
+    if (card.status !== 'ready' || card.release_at === null) return { ...run, releaseAt: null };
+    releaseAt = Math.min(releaseAt ?? Infinity, card.release_at);
+  }
+  return { ...run, releaseAt };
+}

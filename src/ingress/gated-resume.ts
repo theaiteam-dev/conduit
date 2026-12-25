@@ -2,22 +2,26 @@
  * Slot-gated `conduit resume` (the pre-public run-slot and HITL review; issue #7).
  *
  * A resume is a real process against the same serial model box as a launch, so
- * it draws from the listener's run-slot pool — but two callers want different
+ * it draws from the listener's run-slot pool — but callers want different
  * behaviour when the pool is saturated:
  *
  *   - a HITL reply (runGatedHitlResume) BYPASSES the gate: a human's pick
  *     resumes work that was already admitted once, arrives at human latency,
  *     and queueing it behind a photo backlog reads as a broken reply loop.
- *   - a parked-run resume (ingress/parked.ts) must NOT bypass: a provider rate
+ *   - a parked or interrupted resume must NOT bypass: a provider rate
  *     limit is exactly the moment a stampede of resumes is wrong, and nothing
  *     is waiting on the other end.
  *
- * Both suppress a resume for a run whose resume is already in flight (the
+ * All suppress a resume for a run whose resume is already in flight (the
  * double-driver failure mode — the run lease would reject the loser anyway,
  * so suppression only saves the doomed spawn).
  */
 import type { ConduitDB } from '../persistence/db';
 import type { RunSlots } from './run-slots';
+
+export function resumeInFlight(slots: RunSlots, runId: string): boolean {
+  return ['hitl-resume', 'parked-resume', 'interrupted-resume'].some(source => slots.inFlight(`${source}:${runId}`));
+}
 
 export interface GatedResumeOptions {
   /** Slot registration id, e.g. `hitl-resume:<runId>`. */
@@ -25,7 +29,7 @@ export interface GatedResumeOptions {
   runId: string;
   /** ingress_log source for the suppression entry. */
   source: string;
-  /** Run anyway when every slot is busy (unregistered — see the header). */
+  /** Run even when every slot is busy. */
   bypassWhenSaturated: boolean;
 }
 
@@ -48,7 +52,9 @@ export function startGatedResume(
   opts: GatedResumeOptions,
   resume: () => Promise<void>,
 ): GatedResumeStart {
-  const acquisition = slots.tryAcquire(opts.slotId);
+  const acquisition = resumeInFlight(slots, opts.runId)
+    ? 'duplicate'
+    : slots.tryAcquire(opts.slotId, opts.bypassWhenSaturated);
   if (acquisition === 'duplicate') {
     db.appendIngressLog({
       source: opts.source,
@@ -75,7 +81,6 @@ export function startGatedResume(
     throw err;
   }
   const done = running.finally(() => {
-    // A bypassed resume was never registered, so there is nothing to free.
     if (acquisition === 'acquired') slots.release(opts.slotId);
   });
   return { outcome: 'ran', done };
@@ -89,9 +94,8 @@ export function startGatedResume(
  *     accounting stays honest in the common case.
  *   - Saturated   → the resume proceeds ANYWAY (bypass). Under saturation
  *     `max_concurrent_runs` can therefore be exceeded by in-flight resumes —
- *     bounded by the number of parked runs. (Bypassed resumes are not
- *     registered, so saturation-time duplicates still fall through to the run
- *     lease — same protection, one step later.)
+ *     bounded by the number of held runs. Keep the registration so sweeps
+ *     and other replies still see a bypassed resume.
  *   - A resume for the SAME run already in flight → suppressed (logged as
  *     'duplicate').
  */

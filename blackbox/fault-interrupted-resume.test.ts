@@ -1,0 +1,241 @@
+import { afterEach, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { startJourneyHarness, type Harness } from "./harness/journey-harness";
+
+let h: Harness;
+afterEach(async () => { await h?.cleanup(); });
+
+const flow = `flow: interrupted
+project_root: ./workspace
+flow_version: 1
+terminal_lanes: [done, scrap, hold]
+stations:
+  - id: first
+    next: second
+    worker: { kind: deterministic, role: write, command: bun, args: [first.ts] }
+    wip: 1
+    inputs: []
+    outputs: [first.txt]
+  - id: second
+    next: done
+    worker: { kind: deterministic, role: wait, command: bun, args: [second.ts] }
+    wip: 1
+    inputs: []
+    outputs: []
+channels:
+  ingress:
+    type: webhook
+    route: /fault
+    auth: { type: hmac, secret_env: CONDUIT_SLACK_SIGNING_SECRET }
+    event_id: { from: header, name: x-delivery }
+  egress:
+    - { type: slack, target: "#test", uses: [alerts] }
+security:
+  bash: { allow: [bun], deny_shell_metachars: true }
+  network_egress: deny
+`;
+
+const file = (name: string) => join(h.projectRoot, name);
+const read = (name: string) => existsSync(file(name)) ? readFileSync(file(name), "utf8") : "";
+const status = async (id: string) => (await h.runConduit(["run", "status", "--run", id])).stdout;
+const attempts = () => h.ingressLog().filter(e => e.source === "interrupted-resume" && e.outcome === "accepted");
+const alerts = () => h.listenerStderr().split("\n").filter(line => line.includes("[ingress alert]"));
+
+async function launch(script: string, yaml = flow, childFlow?: string) {
+  h = await startJourneyHarness({ webhookFlow: yaml, ...(childFlow && { childFlow }), redriveIntervalMs: 200 });
+  writeFileSync(file("first.ts"), 'import { appendFileSync } from "node:fs"; appendFileSync("first.txt", "x");');
+  writeFileSync(file("second.ts"), `
+    import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+    appendFileSync("calls", "x");
+    const count = readFileSync("calls", "utf8").length;
+    ${script}
+  `);
+  const body = '{"subject":"one"}';
+  const deliver = async (event: string) => {
+    const res = await fetch(h.listenerBaseUrl + "/fault", {
+      method: "POST", body,
+      headers: {
+        "content-type": "application/json", "x-delivery": event,
+        "X-Hub-Signature-256": "sha256=" + createHmac("sha256", h.signingSecret).update(body).digest("hex"),
+      },
+    });
+    return await res.json() as { outcome: string; run_id: string };
+  };
+  const first = await deliver("first");
+  expect(first.outcome).toBe("accepted");
+  return { id: first.run_id, deliver };
+}
+
+// The second invocation checks the *old* cgroup before doing any work.
+// A later sweep that eventually cleans it up cannot satisfy this assertion.
+const waitOnce = `
+  if (count === 1) {
+    writeFileSync("group", readFileSync("/proc/self/cgroup", "utf8"));
+    writeFileSync("driver", String(process.ppid));
+    await Bun.sleep(15000);
+  } else {
+    const old = readFileSync("group", "utf8").trim().split("::")[1];
+    if (old && /conduit-\\d+-\\d+-[^/]+$/.test(old)) {
+      const events = "/sys/fs/cgroup" + old + "/cgroup.events";
+      try {
+        if (readFileSync(events, "utf8").includes("populated 1")) writeFileSync("overlap", "yes");
+      } catch (err) { if (err.code !== "ENOENT") throw err; }
+    }
+  }
+`;
+
+async function interrupt(both: boolean) {
+  await h.waitFor(() => !!read("driver"));
+  const pid = Number(read("driver"));
+  await h.waitFor(() => h.spawns.runInvocations().some(r => r.pid === pid));
+  if (both) await h.killListener();
+  process.kill(pid, "SIGKILL");
+}
+
+for (const both of [true, false]) {
+  test(both ? "SIGKILL listener and run, then recover at boot" : "SIGKILL only the run, then recover on sweep", async () => {
+    const { id } = await launch(waitOnce);
+    await interrupt(both);
+    if (both) {
+      await h.waitFor(async () => (await status(id)).includes("listener will resume"));
+      const validation = await h.runConduit(["listen", "--flows", "httpanchor=" + file("../http-anchor.yaml"), "--validate"]);
+      expect(validation.exitCode).toBe(0);
+      expect(attempts()).toHaveLength(0);
+      await h.restartListener();
+    }
+    await h.waitFor(async () => (await status(id)).includes("outcome=complete"));
+    expect(read("first.txt")).toBe("x");
+    expect(read("calls")).toBe("xx");
+    if (process.env.CONDUIT_REQUIRE_CGROUP_CONTAINMENT) expect(read("group")).toMatch(/\/conduit-\d+-/);
+    expect(read("overlap")).toBe("");
+    expect(h.ingressEvent("first")).toMatchObject({ spawn_state: "spawned", spawn_attempts: 1 });
+    expect(attempts()).toHaveLength(1);
+    expect(alerts()).toEqual([]);
+  }, 60_000);
+}
+
+test("three interrupted resumes across restarts, one alert, then a manual reset", async () => {
+  const { id } = await launch(`
+    if (count === 2) {
+      writeFileSync("waiting", "yes");
+      while (!existsSync("continue")) await Bun.sleep(30);
+    }
+    if (count <= 5) process.kill(process.ppid, "SIGKILL");
+  `);
+  await h.waitFor(() => !!read("waiting"));
+  await h.killListener();
+  writeFileSync(file("continue"), "yes");
+  await h.waitFor(async () => (await status(id)).includes("listener will resume"));
+  await h.restartListener();
+  await h.waitFor(() => alerts().length > 0);
+  expect(alerts()[0]).toContain("conduit resume");
+  expect(await status(id)).toContain("stopped trying");
+  await h.killListener();
+  await h.restartListener();
+  expect(attempts().map(e => e.reason?.match(/attempt (\d+)/)?.[1])).toEqual(["1", "2", "3"]);
+  expect(read("calls")).toBe("xxxx");
+  expect(alerts()).toHaveLength(1);
+  // The fifth invocation is manual and dies before making progress. It
+  // must have reset the streak already, so the listener gets attempt 1.
+  await h.runConduit(["resume", file("../http-anchor.yaml"), "--run", id]);
+  await h.waitFor(async () => (await status(id)).includes("outcome=complete"));
+  expect(read("calls")).toBe("xxxxxx");
+  expect(attempts().at(-1)?.reason).toContain("attempt 1");
+  expect(alerts()).toHaveLength(1);
+}, 60_000);
+
+test("a pending outbox intent holds the interrupted card without a second effect", async () => {
+  const { id } = await launch(waitOnce, flow.replace("id: second", "id: second\n    effectful: true"));
+  await interrupt(false);
+  await h.waitFor(async () => (await status(id)).includes("held (1 held card"));
+  expect(read("calls")).toBe("x");
+  expect(attempts()).toHaveLength(1);
+}, 60_000);
+
+test("a changed flow version needs manual rebind and alerts once", async () => {
+  const { id } = await launch(waitOnce);
+  await interrupt(true);
+  writeFileSync(file("../http-anchor.yaml"), flow.replace("flow_version: 1", "flow_version: 2"));
+  await h.restartListener();
+  await h.waitFor(() => alerts().length > 0);
+  expect(alerts()[0]).toContain("--run " + id);
+  expect(alerts()[0]).toContain("Flow version changed");
+  await h.killListener();
+  await h.restartListener();
+  expect(read("calls")).toBe("x");
+  expect(attempts()).toHaveLength(1);
+  expect(alerts()).toHaveLength(1);
+}, 60_000);
+
+test("a keyed run finishes its interrupted pass before taking the pending pass", async () => {
+  const { id, deliver } = await launch(waitOnce, flow.replace("    route:", '    run_key: [{ json_path: "$.subject" }]\n    route:'));
+  await h.waitFor(() => !!read("driver"));
+  expect((await deliver("next")).outcome).toBe("coalesced");
+  await interrupt(true);
+  await h.restartListener();
+  await h.waitFor(async () => read("calls") === "xxx" && (await status(id)).includes("outcome=complete"));
+  expect(read("first.txt")).toBe("xx");
+  expect(h.ingressEvent("next")?.spawn_state).toBe("spawned");
+  expect(alerts()).toEqual([]);
+}, 60_000);
+
+test("committing a station resets the streak before the next crash", async () => {
+  const third = `  - id: third
+    next: done
+    worker: { kind: deterministic, role: wait, command: bun, args: [second.ts] }
+    wip: 1
+    inputs: []
+    outputs: []
+channels:`;
+  const { id } = await launch(
+    'if (count === 1 || count === 3) process.kill(process.ppid, "SIGKILL");',
+    flow.replace("next: done", "next: third").replace("channels:", third),
+  );
+  await h.waitFor(async () => (await status(id)).includes("outcome=complete"));
+  expect(read("calls")).toBe("xxxx");
+  expect(attempts().map(e => e.reason?.match(/attempt (\d+)/)?.[1])).toEqual(["1", "1"]);
+  expect(alerts()).toEqual([]);
+}, 60_000);
+
+async function interruptSubflow(effectful = false) {
+  const parentFlow = flow.replace(/stations:[\s\S]*channels:/, `stations:
+  - id: child
+    worker: { kind: subflow, flow: ./child.yaml }
+    inputs: [delivery.txt]
+    outputs: [first.txt]
+    next: done
+channels:`);
+  const childFlow = flow.replace("flow: interrupted", "flow: nested")
+    .replace(/channels:[\s\S]*security:/, "security:").replace("inputs: []", "inputs: [input.txt]");
+  const { id } = await launch(waitOnce, parentFlow,
+    effectful ? childFlow.replace("id: second", "id: second\n    effectful: true") : childFlow);
+  await h.waitFor(() => !!read("driver") && h.spawns.runInvocations().length >= 2);
+  const parent = h.spawns.runInvocations().find(r => r.args.includes(id))!;
+  await h.killListener();
+  process.kill(parent.pid, "SIGKILL");
+  process.kill(Number(read("driver")), "SIGKILL");
+  await h.restartListener();
+  return id;
+}
+
+test("only the parent gets an ingress resume and it recovers its interrupted child", async () => {
+  const id = await interruptSubflow();
+  await h.waitFor(async () => (await status(id)).includes("outcome=complete"));
+  expect(read("first.txt")).toBe("x");
+  expect(read("calls")).toBe("xx");
+  expect(attempts()).toHaveLength(1);
+  expect(attempts()[0]?.reason).toContain(id);
+  expect(alerts()).toEqual([]);
+}, 60_000);
+
+test("a child with a pending effect holds its parent instead of starting a new attempt", async () => {
+  const id = await interruptSubflow(true);
+  await h.waitFor(async () => (await status(id)).includes("held (1 held card") || read("calls") === "xx");
+  expect(read("calls")).toBe("x");
+  expect(read("first.txt")).toBe("x");
+  await h.waitFor(() => alerts().length === 1);
+  expect(attempts()).toHaveLength(1);
+  expect(alerts()[0]).toContain(id);
+}, 60_000);

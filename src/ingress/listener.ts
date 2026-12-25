@@ -15,9 +15,8 @@
  *      resolve app tokens for socket-transport slack flows (the original Slack Socket Mode work) — an
  *      unset app token or a missing socket seam is a boot error.
  *   5. Run redriveOnBoot (WI-407) — completes BEFORE the listener is returned —
- *      then resume any parked ingress run whose gate has passed (issue #7,
- *      ./parked.ts), then launch any keyed run's pending pass (issue #36,
- *      ./keyed-runs.ts); the periodic sweep repeats all three.
+ *      then resume due parked and interrupted runs and drain pending passes.
+ *      The periodic sweep repeats this sequence.
  *      Both re-drive paths (boot + periodic sweep) get the alert seam and the
  *      per-flow channels resolved in step 3, so a re-driven failure alerts the
  *      way a hot-path failure does (#8).
@@ -66,6 +65,7 @@ import {
 import type { SpawnPathDeps, SpawnSeam, AlertSeam } from './spawn';
 import { createRunSlots } from './run-slots';
 import { runGatedHitlResume } from './gated-resume';
+import { resumeInterruptedRuns } from './interrupted';
 import { resumeDueParkedRuns } from './parked';
 import { drainKeyedRuns, type KeyedRunDeps } from './keyed-runs';
 import type { ConduitDB } from '../persistence/db';
@@ -81,6 +81,8 @@ export { runGatedHitlResume } from './gated-resume';
 // ---------------------------------------------------------------------------
 
 export interface ListenerConfig {
+  /** Validate bindings without starting any recovery work. */
+  validateOnly?: boolean;
   /** Explicit per-flow allowlist: flowName → flow.yaml path (D4/FR-9, no auto-discovery). */
   allowlist: Record<string, string>;
   /** Listener-global fallback alert channel; required when any flow has no egress (Q1). */
@@ -585,44 +587,28 @@ export async function startListener(
   // ── Phase 5: Boot re-drive (WI-407) — must complete before serving ────────
   // Slot-gated (the original listener-backpressure work): a backlog of recoverable events re-drives at most
   // maxConcurrentRuns at a time instead of stampeding the model endpoint.
-  await redriveOnBoot({
-    db: deps.db,
-    respawn: deps.respawn,
-    cap: deps.redriveCap,
-    slots: runSlots,
-    alerts: redriveAlerts,
-    now: deps.now,
-    keyed: keyedDeps,
-  });
-
-  // Parked-run resume (issue #7): a run halted behind a provider rate limit is
-  // `conduit resume`d — never re-driven — once its gate passes. Runs here after
-  // the boot re-drive (a listener restarted mid-wait still resumes) and again
-  // after every periodic sweep. Launch-only, like the sweep: each resume is
-  // supervised detached, holding its run slot until the child exits.
-  const resumeSpawn = deps.resumeSpawn;
-  const resumeParked =
-    resumeSpawn !== undefined
-      ? () =>
-          resumeDueParkedRuns({
-            db: deps.db,
-            slots: runSlots,
-            resumeSpawn,
-            alerts: redriveAlerts,
-            now: deps.now,
-          })
-      : undefined;
-  await resumeParked?.();
-
-  // Keyed runs (issue #36): a pending pass recorded before a restart (or left
-  // by a resume this process did not launch) launches once its run is free.
-  // Repeated after every periodic sweep, after the parked resume.
-  const drainKeyed = () => drainKeyedRuns(keyedDeps);
-  await drainKeyed();
   const afterSweep = async () => {
-    await resumeParked?.();
-    await drainKeyed();
+    if (deps.resumeSpawn) {
+      const recovery = {
+        db: deps.db, slots: runSlots, resumeSpawn: deps.resumeSpawn, alerts: redriveAlerts, now: deps.now,
+      };
+      await resumeDueParkedRuns(recovery);
+      resumeInterruptedRuns(recovery);
+    }
+    await drainKeyedRuns(keyedDeps);
   };
+  if (!config.validateOnly) {
+    await redriveOnBoot({
+      db: deps.db,
+      respawn: deps.respawn,
+      cap: deps.redriveCap,
+      slots: runSlots,
+      alerts: redriveAlerts,
+      now: deps.now,
+      keyed: keyedDeps,
+    });
+    await afterSweep();
+  }
 
   // ── Phase 6: Build and return the wired listener ─────────────────────────
   const webhookAdapterDeps: WebhookAdapterDeps = {

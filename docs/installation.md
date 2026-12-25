@@ -590,7 +590,17 @@ failed before seeding). Check the
 run's own state with `conduit run status --run job-1` rather than the resume
 exit code. A run that stopped with unfinished cards and no process driving it
 reports `halted with N unfinished cards; resume with: conduit resume ...`; while
-a resume holds it, it reports `running`. A `conduit run` that failed after
+a resume holds it, it reports `running`. For an interrupted ingress run,
+status says the listener will resume it. If a resume is refused or three
+automatic resumes are interrupted without a completed station, status
+says the listener stopped trying and shows the manual command. Review
+the run before using it. A manual resume resets the count. If a resumed
+subflow cannot finish safely, check the held parent and its child before
+retrying. See
+[Crash recovery](./ingress-listener.md#crash-recovery) for containment
+requirements and rate limits.
+
+A `conduit run` that failed after
 registering the run but before seeding its entry card (or was killed during
 seeding) leaves the run on record with no cards, and `run status` reports
 `launch failed before any card was seeded; re-run the same conduit run command

@@ -1,4 +1,5 @@
 import type { ConduitDB, RunRecord } from '../persistence/db';
+import { interruptedRun, RESUME_LIMIT } from './interruption';
 import type { Status } from '../types/kernel';
 import { isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness } from './run-lock';
 
@@ -19,7 +20,7 @@ export type RunStateResult =
    * (andon, liveness stall), or the driver died without recording one (issue
    * #83). `flow` is for the resume command.
    */
-  | { status: 'halted'; unfinished: number; flow: string }
+  | { status: 'halted'; unfinished: number; flow: string; recovery?: 'pending' | 'stopped' }
   /**
    * A launch that failed before seeding any card (issue #83, `isFailedLaunch`):
    * the run has no cards and nothing drives it. Nothing ran, so there is
@@ -194,7 +195,7 @@ export function formatLaunchFailedRun(): string {
   return 'launch failed before any card was seeded; re-run the same conduit run command to retry';
 }
 
-function resumeCommand(runId: string, flow: string): string {
+export function resumeCommand(runId: string, flow: string): string {
   return `conduit resume ${shellQuote(flow)} --run ${shellQuote(runId)}`;
 }
 
@@ -291,6 +292,13 @@ export function getRunState(
   const unfinished = cards.filter((c) => !TERMINAL_STATUSES.has(c.status)).length;
   if (unfinished === 0) return { status: 'terminal', outcome: run.outcome ?? 'unknown' };
 
+  if (!driven) {
+    const interrupted = interruptedRun(db, runId, liveness);
+    if (interrupted) {
+      const stopped = interrupted.stopped || interrupted.attempts >= RESUME_LIMIT;
+      return { status: 'halted', unfinished, flow: run.flow, recovery: stopped ? 'stopped' : 'pending' };
+    }
+  }
   if (!driven && (run.status === 'halted' || holder !== null)) {
     return { status: 'halted', unfinished, flow: run.flow };
   }

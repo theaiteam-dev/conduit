@@ -82,7 +82,7 @@ export function parseColumn(cardId: string, column: string, raw: string): unknow
 // Schema version — stored as PRAGMA user_version on the state DB.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 export const DEFAULT_RUN_ID = 'default';
 
@@ -232,7 +232,11 @@ CREATE TABLE IF NOT EXISTS runs (
   lease_acquired_at INTEGER,
   -- v12 (issue #83): the lease holder's process start time, so a pid the
   -- kernel has handed to another process does not read as the holder.
-  holder_start_time INTEGER
+  holder_start_time INTEGER,
+  flow_version INTEGER,
+  resume_attempts INTEGER NOT NULL DEFAULT 0,
+  resume_stopped INTEGER NOT NULL DEFAULT 0,
+  resume_claim TEXT
 );
 
 CREATE TABLE IF NOT EXISTS ingress_events (
@@ -2884,7 +2888,7 @@ export function openConduitDB({
     needsV12ToV13Migration = true;
   } else if (user_version === 12) {
     needsV12ToV13Migration = true;
-  } else if (user_version !== SCHEMA_VERSION) {
+  } else if (user_version !== 13 && user_version !== SCHEMA_VERSION) {
     stateDb.close();
     throw new Error(stateSchemaMismatchMessage(stateDbPath, user_version));
   }
@@ -3185,6 +3189,22 @@ export function openConduitDB({
         PRIMARY KEY (flow, station, session_key)
       );
     `);
+  }
+
+  if (user_version >= 2 && user_version < 14) {
+    // v14 (#221). Older runs fall back to the original run_meta version pin.
+    for (const column of [
+      'flow_version INTEGER',
+      'resume_attempts INTEGER NOT NULL DEFAULT 0',
+      'resume_stopped INTEGER NOT NULL DEFAULT 0',
+      'resume_claim TEXT',
+    ]) {
+      try {
+        stateDb.exec(`ALTER TABLE runs ADD COLUMN ${column}`);
+      } catch (err) {
+        if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
+      }
+    }
     // The only stamp on the migration ladder. Every migratable DB passes through this branch, and stamping in an
     // earlier branch would mark the DB current before the later migrations ran, so an interrupted upgrade would
     // never be retried.

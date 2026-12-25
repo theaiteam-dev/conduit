@@ -13,6 +13,11 @@ historical context, not public releases or public repository history.
 
 ### Added
 
+- `conduit listen` resumes interrupted ingress runs at startup and on each
+  sweep. It alerts once on refusal or after three interrupted resumes
+  without a completed station. `conduit run status` shows recovery progress
+  and the manual command when needed (#221, #46, #49).
+
 - Harness stations can run their child as a second login, set per station
   with `worker.run_as` or for every station with `CONDUIT_HARNESS_USER`
   ([#181](https://github.com/theaiteam-dev/conduit/issues/181)). The child

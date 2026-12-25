@@ -992,6 +992,9 @@ export async function startJourneyHarness(opts?: {
   skipChild?: string;
   /** Periodic re-drive sweep interval for the listener (CONDUIT_REDRIVE_INTERVAL_MS); default 60s. */
   redriveIntervalMs?: number;
+  /** Replace the HTTP anchor for signed webhook journeys. */
+  webhookFlow?: string;
+  childFlow?: string;
 }): Promise<Harness> {
   // Spawn observation (SpawnObserver / descendantPids) reads /proc, which only
   // exists on Linux. On any other platform readdirSync('/proc') throws, is
@@ -1026,7 +1029,10 @@ export async function startJourneyHarness(opts?: {
   const ws = opts?.concurrentFanOut
     ? scaffoldConcurrentFanoutWorkspace(opts)
     : scaffoldWorkspace(opts);
-  const listenFlows = `journey=${ws.flowPath},httpanchor=${writeHttpAnchorFlow(ws.root)}`;
+  const httpFlow = writeHttpAnchorFlow(ws.root);
+  if (opts?.webhookFlow) writeFileSync(httpFlow, opts.webhookFlow);
+  if (opts?.childFlow) writeFileSync(join(ws.root, "child.yaml"), opts.childFlow);
+  const listenFlows = `journey=${ws.flowPath},httpanchor=${httpFlow}`;
   const fakeModel = startFakeModelGateway({
     projectRoot: ws.projectRoot,
     outsideRoot: outsideRootOf(ws.root),

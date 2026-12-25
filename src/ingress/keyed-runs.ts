@@ -16,14 +16,14 @@
  *     live process holds the run   latest is its top-level input, and all six
  *     lease, an older event for    are listed in its `events` field
  *     the run is still queued, the (stampKeyedPass).
- *     run is parked, or it holds
+ *     run is parked, interrupted or holds
  *     a card for a human)
  *   - previous pass concluded     → launch the next pass with
  *     (every card in done or       `conduit run --append-pass`, unless the
  *     scrap)                       binding's max_passes is reached
  *                                  ('pass_limit').
  *   - run stopped with unfinished → do not launch ('run_not_appendable').
- *     cards, or crashed mid-pass
+ *     cards outside recovery
  *
  * The channel hears ONCE per run (ingress_keyed_runs.blocked_alerted), not
  * once per event, about a pass_limit or run_not_appendable refusal and about
@@ -62,6 +62,8 @@ import {
 } from '../run/run-passes';
 import { resolveAlertChannel, type RedriveAlerting } from './alert-channel';
 import { stampKeyedPass, type PassEventInput } from './envelope';
+import { interruptedRun } from '../run/interruption';
+import { resumeInFlight } from './gated-resume';
 import { inspectParkedRun, recordPark } from './parked';
 import { keyedRunSlotId, type RunSlots } from './run-slots';
 import type { SpawnExit, SpawnFailedAlert, SpawnSeam } from './spawn';
@@ -137,13 +139,13 @@ type Decision =
 
 /**
  * Is a pass of runId running or about to run? A slot held for its launch, a
- * resume (HITL or parked) in flight here, a live lease holder anywhere, or an
+ * resume in flight here, a live lease holder anywhere, or an
  * older ingress row for the run that a sweep will still launch.
  */
 function passInFlight(deps: KeyedRunDeps, runId: string, beforeEventId: string | null): string | null {
   const { slots, db } = deps;
   if (slots.inFlight(keyedRunSlotId(runId))) return 'a pass launch for this run is in flight';
-  if (slots.inFlight(`hitl-resume:${runId}`) || slots.inFlight(`parked-resume:${runId}`)) {
+  if (resumeInFlight(slots, runId)) {
     return 'a resume of this run is in flight';
   }
   const holder = peekRunLeaseHolder(db, runId);
@@ -168,6 +170,10 @@ function decide(deps: KeyedRunDeps, keyed: KeyedRunRecord, beforeEventId: string
   // the same injected probes as passInFlight above.
   if (run === null || isFailedLaunch(db, run, deps)) return { kind: 'launch', pass: 1 };
   if (run.status === 'halted' && run.outcome === 'parked') return { kind: 'parked' };
+
+  if (interruptedRun(db, keyed.run_id, deps)) {
+    return { kind: 'in_flight', why: 'the interrupted pass still needs to resume' };
+  }
 
   const appendable = checkRunAppendable(db, keyed.run_id, Math.floor(deps.now() / 1000));
   if (!appendable.ok) {
@@ -510,6 +516,7 @@ async function watchPassExit(
       } else if (code === EXIT_PASS_REFUSED) {
         refusePass(deps, fresh, event, 'run_not_appendable', 'the kernel refused the pass (see the run state)');
       } else {
+        if (interruptedRun(db, keyed.run_id, deps)) return;
         const parked = inspectParkedRun(db, keyed.run_id, Math.floor(deps.now() / 1000));
         if (parked !== null) {
           await recordPark(db, alerts.alert, {
