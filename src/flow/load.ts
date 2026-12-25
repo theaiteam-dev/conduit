@@ -1259,7 +1259,8 @@ function collectErrors(
       });
     }
     const critic = station.check?.critic;
-    const modelGate = critic?.harness === undefined && station.check?.kind !== 'rank';
+    const isRank = station.check?.kind === 'rank';
+    const modelGate = critic?.harness === undefined && !isRank;
     if (critic?.params !== undefined && (!modelGate || !isMapping(critic.params))) {
       errors.push({
         code: 'INVALID_CRITIC_PARAMS',
@@ -1267,6 +1268,18 @@ function collectErrors(
           ? `Station '${station.id}' check.critic.params must be a mapping.`
           : `Station '${station.id}' check.critic.params applies to a model gate critic only.`,
       });
+    }
+    // runRankCheck uses the model gateway default. Neither gate timeout
+    // applies, even if the author also supplied a harness name.
+    if (isRank) {
+      for (const key of ['timeout_ms', 'timeout_seconds'] as const) {
+        if (critic?.[key] === undefined) continue;
+        errors.push({
+          code: 'UNSUPPORTED_RANK_CRITIC_TIMEOUT',
+          message: `Station '${station.id}' check.critic.${key} is unsupported for rank critics. Remove it. Rank critics use the gateway default.`,
+        });
+      }
+      continue;
     }
     if (critic?.timeout_ms !== undefined &&
         (!isIntInRange(critic.timeout_ms, 1) || !modelGate)) {

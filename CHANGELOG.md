@@ -19,19 +19,23 @@ historical context, not public releases or public repository history.
 ### Changed
 
 - **Before upgrading**, run `conduit explain <flow.yaml>` with the new binary
-  for each flow. Unknown keys and YAML merge keys now fail at load. Remove
-  unused keys, correct misspellings, and move station timeouts under
-  `worker.timeout_seconds`. Each `image_inputs` entry now accepts only
-  `path`. Remove previously tolerated fields such as `detail`. Use mappings
-  for `worker.params` and `check.critic.params`. Omit `check` on unchecked
-  stations instead of leaving it empty. A gate needs a critic and `on_reject`, a rank
-  check needs one source, and every critic needs `prompt_file`. Remove
-  `params` and `timeout_ms` from rank and harness critics. Use positive
-  finite budget limits and YAML booleans for `effectful` and
-  `defaults.enforce_owned_paths`. Only `findings_hash` is supported for
-  `progress_signal`, and `deny_shell_metachars` must be true if set.
-  `network_egress: deny` warns that denial is still unenforced (#173).
-  [#218](https://github.com/theaiteam-dev/conduit/issues/218)
+  for each flow. Unknown keys and incomplete checks now fail at load
+  ([#218](https://github.com/theaiteam-dev/conduit/issues/218)).
+  - Correct misspellings, move maker timeouts to `worker.timeout_seconds`
+    and expand YAML merge keys (`<<`) explicitly. Each `image_inputs` entry
+    now accepts only `path`. Remove extra fields such as `detail`.
+  - Remove unused keys copied from older examples, including station-level
+    `materialize` and `adapter`, and top-level `output` with `tag_assets`.
+    Use a gate before expensive work and format exports in the assembly worker.
+  - Omit empty `check:` blocks. A gate needs a critic and `on_reject`, a rank
+    check needs one source, and every critic needs `prompt_file`. Use mappings
+    for `worker.params` and `check.critic.params`. Only model gate critics
+    accept `params` and `timeout_ms`. Only harness gate critics accept
+    `timeout_seconds`. Remove both timeout keys from rank critics.
+  - Use positive finite budget limits and YAML booleans for `effectful` and
+    `defaults.enforce_owned_paths`. Only `findings_hash` is supported for
+    `progress_signal`, and `deny_shell_metachars` must be true if set.
+    `network_egress: deny` warns that denial is still unenforced (#173).
 
 ## [2.2.0] - 2026-12-25
 

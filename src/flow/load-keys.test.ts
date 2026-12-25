@@ -227,6 +227,21 @@ describe('checks and protections', () => {
     }]);
   });
 
+  it.each(['timeout_ms', 'timeout_seconds'])('explains why a rank critic cannot use %s', key => {
+    const result = errors(maker(`check: { kind: rank, critic: { model: m, prompt_file: review.md, ${key}: 5 } }`));
+    expect(result).toEqual([{
+      code: 'UNSUPPORTED_RANK_CRITIC_TIMEOUT',
+      message: `Station 'make' check.critic.${key} is unsupported for rank critics. Remove it. Rank critics use the gateway default.`,
+    }]);
+  });
+
+  it('rejects both rank timeout keys even when the critic declares a harness', () => {
+    const result = errors(maker('check: { kind: rank, critic: { harness: claude-headless, prompt_file: review.md, timeout_ms: 5, timeout_seconds: 2 } }'));
+    expect(result.map(e => e.code)).toEqual(['UNSUPPORTED_RANK_CRITIC_TIMEOUT', 'UNSUPPORTED_RANK_CRITIC_TIMEOUT']);
+    expect(result[0].message).toContain('check.critic.timeout_ms');
+    expect(result[1].message).toContain('check.critic.timeout_seconds');
+  });
+
   it.each([
     ['{ kind: gaet }', 'INVALID_CHECK_KIND', 'kind'],
     ['{ kind: market }', 'INVALID_CHECK_KIND', 'kind'],

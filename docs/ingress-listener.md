@@ -293,19 +293,26 @@ auth:
 
 Verification: HMAC request body signature (algorithm depends on provider; webhook.ts verifies the request matches expected signature).
 
-#### Slack (request signing)
+#### Slack Events API (request signing)
+
+Set `CONDUIT_SLACK_SIGNING_SECRET` in the environment of `conduit listen`
+before starting it. The listener reads this app-wide signing secret at
+startup and warns if it is missing. Slack signing uses no per-flow
+`secret_env`. Socket Mode uses an app token instead.
 
 ```yaml
 auth:
   type: signing
 ```
 
-Verification: HMAC-SHA256 of `timestamp + ':' + raw_body`, compared against `X-Slack-Request-Timestamp` and `X-Slack-Signature`. Replay window: ±5 minutes (configurable).
+The listener reads `X-Slack-Request-Timestamp` and rejects requests more than
+five minutes from its clock. It checks `X-Slack-Signature` against the Slack
+v0 signature computed over `v0:<timestamp>:<raw_body>` with HMAC-SHA256.
 
 #### Authentication failures
 
-- **Missing/invalid signature**: Reject with 401, log `rejected_auth`, **never** spawn or accept
-- **Fail-closed**: The request is denied before any database write
+For a missing or invalid signature, the listener returns 401 and logs
+`rejected_auth`. It does not accept the event or start a run.
 
 #### Slack Socket Mode (`transport: socket`)
 

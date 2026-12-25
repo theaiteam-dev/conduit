@@ -292,25 +292,25 @@ A flow is **data**, not code. The same Kernel runs any flow by loading and valid
 its routing. The document must be a mapping. When present, `stations` must be a
 list of mappings.
 
-**Unknown keys fail at load.** Run `conduit explain <flow.yaml>` with the new
-binary before upgrading. The loader reports every unknown key (`UNKNOWN_KEY`)
-with its path and the station name where applicable. For example, move a
-station's `timeout_seconds` under `worker`. Expand YAML merge keys (`<<`)
-explicitly. The [key table](src/flow/load.ts) covers every configuration
+**Unknown keys fail at load.** The loader reports every unknown key
+(`UNKNOWN_KEY`) with its path and the station name where applicable. This
+includes YAML merge keys (`<<`) and keys in the wrong block. For example,
+a maker's timeout belongs at `worker.timeout_seconds`.
+The [key table](src/flow/load.ts) covers every configuration
 mapping. Authors choose the names inside `worker.params`, `check.critic.params`
 and `channels.ingress.substrate`. The loader checks `skip_when.equals` as a
 scalar value. Child flow errors appear under `SUBFLOW_INVALID`.
 
 Each `image_inputs` entry accepts only `path`, for example
-`image_inputs: [{ path: frame.png }]`. Earlier releases tolerated extra
-fields such as `detail`. Remove them before upgrading.
+`image_inputs: [{ path: frame.png }]`.
 
 Use YAML booleans for `effectful` and `defaults.enforce_owned_paths`. Budget
 limits must be finite numbers greater than zero. Cache weights have their own
 ranges (§8). Deterministic commands always reject shell metacharacters, so
 omit `security.bash.deny_shell_metachars` or set it to `true`.
-`security.network_egress` accepts `allow` and `deny`. Setting `deny` warns at
-load because the engine does not enforce network denial yet (#173).
+`security.network_egress` accepts `allow` and `deny`. The engine currently
+imposes no network restrictions through this setting, including when it
+is omitted. Setting `deny` produces a warning at load (§7, #173).
 
 ### Station kinds (the two axes)
 
@@ -574,7 +574,7 @@ channels move it across the flow's boundary.
 **Formatting and delivery.** The assembly worker formats the result. For example,
 a deterministic station can run a CSV formatter through `worker.command`.
 The egress channel transports the file declared in `deliver.files` and handles
-any human interaction. There is no station-level `adapter` key.
+any human interaction.
 
 **Flow-computed rank candidates.** A rank check may present a
 shortlist the flow already produced instead of running a critic:
@@ -937,9 +937,10 @@ Both `check.critic.params` and `worker.params` must be mappings when present.
 The adapter filters both through the same allowlist. A model gate critic
 defaults to an empty params mapping. Set `check.critic.timeout_ms` to a
 positive integer to bound each gateway attempt. The default is 300,000 ms
-per attempt, with up to three retries after a timeout. The loader rejects
-`params` and `timeout_ms` on rank critics and harness gate critics. A harness
-gate critic uses `check.critic.timeout_seconds` for the whole invocation.
+per attempt, with up to three retries after a timeout. Only model gate
+critics accept `params` and `timeout_ms`. Only harness gate critics accept
+`check.critic.timeout_seconds`, which bounds the whole invocation. Rank
+critics use the gateway default and reject both timeout keys.
 
 ```yaml
 check:
@@ -1021,8 +1022,7 @@ Put a gate on the station that drafts the prompt or plan. Set its `next` to
 the expensive generation station and its `check.on_reject` back to the drafting
 station. In the §4 example, `direct` checks the prompt before `generate` spends
 money on an image. Use the default `scrap` cap policy to stop after exhausted
-rework. The loader rejects a station-level `materialize` key. A later `rank`
-check selects among candidates (§4A).
+rework. A later `rank` check selects among candidates (§4A).
 
 ---
 
@@ -1310,9 +1310,10 @@ split is harder and needs this in-transaction reservation.)*
     braces, `~`, control characters, and an assignment or quoted word in program position
     (`docs/harness-containment.md`). The approved string is the string that runs, with
     nothing expanded.
-  - **Network egress denied by default** for content-processing workers (injection
-    exfiltration defense). Required, and **not yet enforced** for harness stations: the
-    gate denies `WebFetch` and `WebSearch`, but an allowlisted Bash program and the CLI
+  - **Network egress denial is pending (#173).** The Law requires default
+    denial for content-processing workers to prevent data exfiltration.
+    The engine does not enforce it yet. The harness gate denies `WebFetch`
+    and `WebSearch`, but an allowlisted Bash program and the CLI
     process itself can reach the network, and the container's network policy is the only
     boundary today (`docs/harness-containment.md`, "Network posture"). A plain
     `unshare --net` cannot be used because the CLI calls its model provider itself; the
@@ -1625,7 +1626,7 @@ SHA-256.
 **Preserve attribution at export.** Have the assembly worker include a stable
 asset ID in the exported CSV or tracking parameters. Verify that the ID
 survives every downstream hop because attribution cannot be backfilled
-(rev-1 F3). Automatic tagging is planned. The loader rejects `output.tag_assets`.
+(rev-1 F3). Automatic tagging is planned.
 
 **Tune taste; tighten checks; never loosen risk.** Taste calibration adjusts market-replaceable
 `taste` gates; defect closure *tightens* a check of any class — tightening a risk check because a
