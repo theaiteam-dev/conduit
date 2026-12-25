@@ -921,8 +921,9 @@ strictly separate (rev-1 H7):
 **Model gate critics.** Set `check.critic.params` to pass inference settings
 through the same adapter allowlist as `worker.params`. The default is an empty
 mapping. Set `check.critic.timeout_ms` to a positive integer to bound each
-gateway attempt. Omit it to use the gateway default. A harness gate critic
-uses `check.critic.timeout_seconds` for the whole invocation.
+gateway attempt. Omit it to use the gateway default. The loader rejects
+`params` and `timeout_ms` on rank critics and harness gate critics. A harness
+gate critic uses `check.critic.timeout_seconds` for the whole invocation.
 
 ```yaml
 check:

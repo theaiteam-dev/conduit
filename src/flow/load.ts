@@ -1252,8 +1252,15 @@ function collectErrors(
       }
     }
     const critic = station.check?.critic;
+    const modelGate = critic?.harness === undefined && station.check?.kind !== 'rank';
+    if (critic?.params !== undefined && !modelGate) {
+      errors.push({
+        code: 'INVALID_CRITIC_PARAMS',
+        message: `Station '${station.id}' check.critic.params applies to a model gate critic only.`,
+      });
+    }
     if (critic?.timeout_ms !== undefined &&
-        (!isIntInRange(critic.timeout_ms, 1) || critic.harness !== undefined || station.check?.kind === 'rank')) {
+        (!isIntInRange(critic.timeout_ms, 1) || !modelGate)) {
       errors.push({
         code: 'INVALID_CRITIC_TIMEOUT_MS',
         message: `Station '${station.id}' check.critic.timeout_ms requires a positive integer and a model gate critic. Use timeout_seconds for a harness critic.`,

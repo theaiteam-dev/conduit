@@ -145,6 +145,16 @@ stations:
 
 describe('checks and protections', () => {
   it.each([
+    ['rank', 'kind: rank, critic: { model: reviewer, prompt_file: review.md, params: { reasoning_effort: low } }'],
+    ['harness gate', 'on_reject: make, critic: { harness: claude-headless, tools: [Read], prompt_file: review.md, params: { reasoning_effort: low } }'],
+  ])('refuses params on a %s critic', (_kind, check) => {
+    expect(errors(maker(`check: { ${check} }`))).toEqual([{
+      code: 'INVALID_CRITIC_PARAMS',
+      message: "Station 'make' check.critic.params applies to a model gate critic only.",
+    }]);
+  });
+
+  it.each([
     ['{ kind: gaet }', 'INVALID_CHECK_KIND', 'kind'],
     ['{ kind: market }', 'INVALID_CHECK_KIND', 'kind'],
     ['{ kind: gate, on_reject: make }', 'GATE_WITHOUT_CRITIC', 'critic'],

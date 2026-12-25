@@ -22,7 +22,8 @@ historical context, not public releases or public repository history.
   for each flow. Unknown keys and YAML merge keys now fail at load. Remove
   unused keys, correct misspellings, and move station timeouts under
   `worker.timeout_seconds`. A gate needs a critic and `on_reject`, a rank
-  check needs one source, and every critic needs `prompt_file`. Use positive
+  check needs one source, and every critic needs `prompt_file`. Remove
+  `params` and `timeout_ms` from rank and harness critics. Use positive
   finite budget limits and YAML booleans for `effectful` and
   `defaults.enforce_owned_paths`. Only `findings_hash` is supported for
   `progress_signal`, and `deny_shell_metachars` must be true if set.
