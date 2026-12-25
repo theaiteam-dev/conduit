@@ -14,9 +14,9 @@ accepted synonyms. Cross-references point at the SPEC section that owns the conc
 checks, budgets, terminal lanes). The flow is config, not code; the kernel validates it
 at load and refuses to run an illegal one. (SPEC §2, §4)
 
-**flow_version** — an integer bumped on any `flow.yaml` edit, pinned at the start of
-each pass. It is part of every checkpoint's binding stamp. Editing a flow during
-a pass invalidates checkpoints. (SPEC §5)
+**flow_version** — an integer the author bumps whenever the flow definition
+changes. The kernel pins it at the start of each pass and includes it in every
+checkpoint stamp. Deleting only ignored keys needs no bump. (SPEC §5)
 
 **card** — the unit of work moving through a flow; the kanban card. Carries `goal`,
 `outputs` (owned paths), `depends_on[]`, `attempt`, plus the kernel fields `lane`,
@@ -200,10 +200,8 @@ count, not a ratio.
 **no_selection_policy** — what a rank station does when no selection is recorded by
 timeout: e.g., `scrap`. (See the branching example.)
 
-**materialize: on_approval** — plan-first QC / just-in-time: produce the expensive
-artifact (image, render) only after its cheap proxy (the prompt) passes the check. A
-post-materialize reject routes back to the *proxy* station, not to re-materialization.
-(SPEC §6)
+**Plan-first QC** — gate a cheap proxy such as a prompt before routing
+to the station that renders the expensive artifact. (SPEC §6)
 
 ---
 
@@ -293,9 +291,8 @@ reason. Available for inspection today and intended as input to planned kaizen w
 inspect runs through the CLI and configured channels.
 
 **tagging** *(planned)* — stamping delivered assets with stable IDs so external
-outcomes can be joined to their production history. SPEC §13 specifies
-`output.tag_assets`; the runtime does not implement it yet, and the flow loader
-does not read it. (SPEC §13)
+outcomes can be joined to their production history. Today the assembly worker
+must supply those IDs. (SPEC §13)
 
 ---
 
@@ -334,7 +331,7 @@ The one-table version. (Full mapping: SPEC "Lean glossary".)
 | Poka-yoke | schema validation, path ownership, coercive parsing |
 | Jidoka | hard-pause on defect; escalate, don't guess |
 | Heijunka | token bucket / rate limiting across lanes |
-| Just-in-time | `materialize: on_approval` |
+| Just-in-time | Plan-first QC |
 | Standard work | skill |
 | Kaizen | the improvement loop |
 | Genba | the War Room |

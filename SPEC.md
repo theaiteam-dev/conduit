@@ -369,7 +369,7 @@ templates, schemas and the links between stations.
 ```yaml
 flow: studio-ad-factory
 project_root: ./campaign-2026
-flow_version: 7                # pinned at the start of each pass (§5)
+flow_version: 7                # bump on flow edits, pinned at the start of each pass (§5)
 
 budgets:
   run:                         # consumption andon (§8)
@@ -423,8 +423,6 @@ stations:
       kind: rank
       class: risk              # author label for brand safety
       critic: { role: visual-reviewer, model: gemini-2.5-pro, prompt_file: prompts/rank.md }
-      on_reject: direct        # re-do the prompt, NOT re-materialize (rev-1 L3)
-      rework_cap: 2
 
   - id: assemble
     worker: { kind: deterministic, role: assembler }
@@ -569,10 +567,10 @@ channels move it across the flow's boundary.
   3. **Alerts** — andon / liveness-watchdog / scrap notifications (§8).
   4. **Delivery** — the final artifact (or a link) handed off.
 
-**Adapter ≠ channel (keep two layers).** The **output adapter** *formats* the assembled
-result (→ Meta CSV, FCPXML, a git commit); the **egress channel** *transports* it and runs
-any human loop: `assemble → adapter (format) → egress channel (deliver)`. Format and
-transport are separate concerns.
+**Formatting and delivery.** The assembly worker formats the result. For example,
+a deterministic station can run a CSV formatter through `worker.command`.
+The egress channel transports the file declared in `deliver.files` and handles
+any human interaction. There is no station-level `adapter` key.
 
 **Flow-computed rank candidates.** A rank check may present a
 shortlist the flow already produced instead of running a critic:
@@ -850,6 +848,13 @@ locates in the adapter's configured plugin dirs. A station whose agent definitio
 located holds rather than stamping on the name alone. A gate critic writes no checkpoint and
 is never skipped, so each check renders the critic's current `prompt_file`.
 
+**Bump `flow_version` whenever you edit the flow definition.** The stamp
+includes this version. It does not hash the whole YAML file, so a change such
+as new command arguments could otherwise reuse a stale checkpoint. Deleting
+only keys that the previous loader ignored leaves the definition unchanged
+and needs no bump. Correcting a typo that activates a setting changes the
+definition and requires a bump.
+
 On resume, a completed station is skipped **only if its binding stamp matches the
 current config.** On mismatch the checkpoint is **invalidated and the invalidation
 cascades downstream** (any station whose `resolved_input_artifact_hashes` changed is
@@ -997,10 +1002,12 @@ that can never complete must not deadlock the parent — the liveness watchdog (
 backstop.
 
 ### Plan-first QC (Principle 4)
-`materialize: on_approval` produces the expensive artifact only after its cheap proxy
-passes. A post-materialize `rank` reject routes back to the *proxy* station by default
-(re-do the prompt), not to re-materialization (rev-1 L3) — re-materializing the
-expensive floor is capped separately if the flow allows it at all.
+Put a gate on the station that drafts the prompt or plan. Set its `next` to
+the expensive generation station and its `check.on_reject` back to the drafting
+station. In the §4 example, `direct` checks the prompt before `generate` spends
+money on an image. Use the default `scrap` cap policy to stop after exhausted
+rework. The loader rejects a station-level `materialize` key. A later `rank`
+check selects among candidates (§4A).
 
 ---
 
@@ -1315,8 +1322,8 @@ split is harder and needs this in-transaction reservation.)*
 - **Single-piece vs multi-piece.** Autocut = one piece + intra-station concurrency;
   A(i)-Team / Studio-at-scale = many pieces + per-station WIP. Same kernel.
 - **Fan-out / fan-in.** A parent explodes into N children (waves, §9); a deterministic
-  assembler ($0) fans them back in per the fan-in policy (§6) and emits the flow's
-  native artifact via an **output adapter**.
+  assembler ($0) fans them back in per the fan-in policy (§6) and formats the flow's
+  native artifact (§4A).
 - **Heijunka (load leveling).** A global **token bucket** paces LLM requests across all
   lanes. *Watch (rev-1 F2):* under throttle, idle workers holding slots while waiting on
   the bucket can drop effective WIP below configured caps — dispatch should be
@@ -1600,9 +1607,10 @@ per-run and deleted on invalidation: each span a stamped station execution write
 own binding stamp, effective `prompt_template_version`, and agent name and definition-file
 SHA-256.
 
-**Insurance to take now:** `output.tag_assets` stamps every asset with a stable ID
-(into the Meta CSV / UTMs). Attribution is the *only* loop piece that can't be backfilled
-(rev-1 F3) — verify the ID survives every downstream hop before relying on it.
+**Preserve attribution at export.** Have the assembly worker include a stable
+asset ID in the exported CSV or tracking parameters. Verify that the ID
+survives every downstream hop because attribution cannot be backfilled
+(rev-1 F3). Automatic tagging is planned. The loader rejects `output.tag_assets`.
 
 **Tune taste; tighten checks; never loosen risk.** Taste calibration adjusts market-replaceable
 `taste` gates; defect closure *tightens* a check of any class — tightening a risk check because a

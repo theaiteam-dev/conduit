@@ -83,6 +83,30 @@ ${maker('check: { kind: gate, critc: { model: m }, on_reject: make }')}`);
     }]);
   });
 
+  it('names the nested station block when listing its allowed keys', () => {
+    const result = errors(`stations:
+  - id: make
+    worker: { kind: deterministic, foo: 1 }
+    check:
+      critic: { prompt_file: review.md, bar: 2 }
+      on_reject: make`);
+    expect(result.map(e => e.code)).toEqual(['UNKNOWN_KEY', 'UNKNOWN_KEY']);
+    expect(result[0].message).toContain("station 'make' worker.foo");
+    expect(result[0].message).toContain("Allowed keys in 'worker':");
+    expect(result[1].message).toContain("station 'make' check.critic.bar");
+    expect(result[1].message).toContain("Allowed keys in 'check.critic':");
+  });
+
+  it('refuses the unsupported settings from the old routing example', () => {
+    const result = errors(`output: { tag_assets: true }
+stations:
+  - { id: generate, materialize: on_approval }
+  - { id: assemble, adapter: csv }`);
+    expect(result.filter(e => e.code === 'UNKNOWN_KEY').map(e => e.message.split(' is not')[0])).toEqual([
+      'output', "station 'generate' materialize", "station 'assemble' adapter",
+    ]);
+  });
+
   it('suggests effectful, explains merge keys and lists valid keys when no fix is close', () => {
     const result = errors(`defaults: &defaults { cap_policy: scrap }
 security: { bash: { constructor: 1 } }

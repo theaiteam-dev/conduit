@@ -755,17 +755,18 @@ function ownerOf(key: string, block: KeyBlock, path: string): string | undefined
   }
 }
 
-function keyHint(key: string, block: KeyBlock, inStation: boolean): string {
+function keyHint(key: string, block: KeyBlock, stationPath?: string): string {
   if (key === '<<') return 'YAML merge keys are not supported. Write the settings explicitly.';
   const keys = Object.keys(block);
   const match = closestKey(key, keys);
   if (match) return `Did you mean '${match}'?`;
-  const owner = (inStation ? ownerOf(key, FLOW_KEYS.stations, 'stations') : undefined)
+  const owner = (stationPath !== undefined ? ownerOf(key, FLOW_KEYS.stations, 'stations') : undefined)
     ?? ownerOf(key, FLOW_KEYS, '');
   if (owner === '') return 'It belongs at the top level.';
   if (owner === 'stations') return 'It belongs on the station.';
   if (owner) return `It belongs under '${owner.replace(/^stations\./, '')}'.`;
-  return `Allowed keys: ${keys.join(', ')}.`;
+  const scope = stationPath ? ` in '${stationPath}'` : '';
+  return `Allowed keys${scope}: ${keys.join(', ')}.`;
 }
 
 function isMapping(value: unknown): value is Record<string, unknown> {
@@ -778,10 +779,13 @@ function validateKeys(yaml: RawYaml, errors: FlowValidationError[]): void {
     for (const [key, field] of Object.entries(value)) {
       const fullPath = path ? `${path}.${key}` : key;
       if (!Object.hasOwn(block, key)) {
+        // Only direct station fields are station keys. A nested path such as
+        // check.critc names a flow.yaml key within the station (#218).
         const where = block === FLOW_KEYS.stations ? 'station' : 'flow.yaml';
+        const hint = keyHint(key, block, station ? path : undefined);
         errors.push({
           code: 'UNKNOWN_KEY',
-          message: `${station}${fullPath} is not a ${where} key. ${keyHint(key, block, !!station)}`,
+          message: `${station}${fullPath} is not a ${where} key. ${hint}`,
         });
         continue;
       }

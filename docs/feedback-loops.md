@@ -111,8 +111,8 @@ Learning needs to connect an *outcome* to the *decisions that caused it*. That's
 meeting on a stable asset ID:
 
 1. **Attribution — `outcome ↔ asset`.** Which asset earned which result. This is the **only
-   piece that can't be backfilled** (SPEC §17 F3): the stable ID stamped by
-   `output.tag_assets` must survive *every* downstream hop (asset → Meta CSV / UTM → ad
+   piece that can't be backfilled** (SPEC §13). The stable ID supplied by the
+   assembly worker must survive *every* downstream hop (asset → Meta CSV / UTM → ad
    platform → reporting export → back in). Lose it anywhere and you can join nothing — which
    is why tagging is "insurance to take now" even though the loop is deferred.
 2. **Provenance — `asset ↔ decisions`.** Which prompt version, rubric, model, and skill
@@ -151,7 +151,7 @@ to remove the feedback loop.
 
 - **Single-operator overfit — capture identity now.** One person's taste isn't ground truth;
   preference is noisy and drifts. Record *who* made each HITL decision (non-backfillable
-  insurance, like `tag_assets`); gate mutations on volume + consistency (reuse the
+  insurance, like asset IDs); gate mutations on volume + consistency (reuse the
   substitutability filter, §13) and recency-weight. Don't overfit a rubric to one operator's
   Tuesday.
 - **Taste only, never risk.** A human *rejecting* an off-brand asset is a hard-constraint
@@ -195,7 +195,7 @@ The cheapest useful slice, and the one to build first.
   **feedback flow** (eat the export → validate → join on asset ID → compute fitness → propose
   mutations → `hold` gate). The learning loop being "just another flow" holds (§7).
 - **The join is declared config.** The builder maps columns: *this* is the asset ID (joins to
-  `tag_assets`), *these* are the metrics. **Schema-on-read** — a malformed or short export
+  the exported asset ID), *these* are the metrics. **Schema-on-read** — a malformed or short export
   **fails loudly**, never silently mis-joins into the fitness store (poka-yoke).
 - **Re-imports are the norm.** People re-download reports that overlap prior periods. Reuse
   the `ingress_events` dedup pattern (SPEC §11): key on a row hash `(asset_id, period)` so an
@@ -286,7 +286,7 @@ Settled 2026-05-31, ahead of a producing flow — revisit when real data exists:
   no-migration path to trajectory-based learning later, and sidesteps append-and-sum
   over-counting.
 - **Operator overfit — capture + guardrails now, weighting math later.** Record **operator
-  identity** on every HITL decision (non-backfillable insurance, like `tag_assets`); gate
+  identity** on every HITL decision (non-backfillable insurance, like asset IDs); gate
   mutation proposals on **volume + consistency** (reuse the substitutability filter, §13); and
   **recency-weight** in principle (taste drifts).
 
@@ -305,7 +305,7 @@ Settled 2026-05-31, ahead of a producing flow — revisit when real data exists:
   market triggers), [§6 quality system](../SPEC.md#6-the-quality-system) (check kinds/classes,
   taste vs risk), [§4A channels](../SPEC.md#4a-channels--the-flows-edges-triggers-hitl-delivery)
   (ingress/egress adapters, HITL over a channel), [§11 persistence](../SPEC.md#11-persistence--the-journal-of-truth-conduitsqlite)
-  (`ingress_events` dedup, `tag_assets`, journal provenance), [§17 F3](../SPEC.md#17-future-watch-tracked-not-yet-designed)
+  (`ingress_events` dedup, journal provenance), [§17 F3](../SPEC.md#17-future-watch-tracked-not-yet-designed)
   (non-backfillable attribution), [Principle 3](../SPEC.md#2-design-principles).
 - ADRs: [ADR-0005](../adr/0005-station-taxonomy.md) (why CSV ingest is the cheap tier and
   agentic discovery is deferred), [ADR-0006](../adr/0006-telemetry-and-cost-attribution.md)
