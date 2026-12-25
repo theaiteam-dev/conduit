@@ -13,7 +13,8 @@ Conduit flows run in response to external triggers (a GitHub webhook, a Slack me
 3. **Deduplicates them** exactly-once—a retry of the same event never spawns two runs
 4. **Recovers from crashes** before launch and resumes interrupted runs after launch
 5. **Bounds recovery** by attempt cap—no unbounded retry loops
-6. **Fails loudly at boot**—invalid flow config, route collisions, missing bindings abort startup
+6. **Reports invalid flows at boot** and either stops or quarantines them
+   according to the [allowlist mode](#flow-allowlist)
 
 ### Key guarantees
 
@@ -95,7 +96,7 @@ accepted work as failed. Generic providers (GitHub, Stripe) time out after
   1. Load flow allowlist (explicit, not auto-discovery)
   2. Read channels.ingress from each flow
   3. Validate all bindings (malformed?, route collision?)
-  4. Resolve alert channels per flow (flow.egress || listener-global)
+  4. Resolve alert channels per flow (channels.egress or listener-global)
   5. Re-drive recoverable events (bounded by cap)
   6. Start HTTP server (webhook and Slack Events API adapters), only when a
      served binding needs one; 127.0.0.1 unless --bind names another address
@@ -116,21 +117,28 @@ accepted work as failed. Generic providers (GitHub, Stripe) time out after
 
 ### Flow allowlist
 
-Explicit, not auto-discovery. Only flows named in the allowlist are triggerable:
+The listener serves only the flows you name. For strict startup, pass
+comma-separated `name=path` entries. If any flow fails validation, the
+listener stops.
 
 ```bash
-conduit listen --flows flow1.yaml,flow2.yaml \
-  --global-alert-channel #conduit-alerts
+conduit listen --flows webhook=webhook.yaml,slack=slack.yaml \
+  --global-alert-channel '#conduit-alerts'
 ```
 
-Or via config file:
+To serve valid flows while quarantining invalid ones, save the same
+allowlist in `engine.yaml` and run `conduit listen --manifest engine.yaml`.
+Paths resolve relative to the manifest. Startup fails if no flow survives.
 
-```json
-{
-  "flows": ["flow1.yaml", "flow2.yaml"],
-  "globalAlertChannel": "#conduit-alerts"
-}
+```yaml
+flows:
+  webhook: ./webhook.yaml
+  slack: ./slack.yaml
+global_alert_channel: "#conduit-alerts"
 ```
+
+Run `conduit listen --manifest engine.yaml --validate` to check every flow
+strictly and exit without serving.
 
 ### Run backpressure (`max_concurrent_runs`)
 
@@ -233,8 +241,12 @@ CHANGELOG upgrade note.
 
 ### Per-flow binding declaration
 
-Declare one `channels.ingress` mapping per flow. Choose one of the following
-examples. The webhook flow reads a delivery ID from a request header.
+Declare one `channels.ingress` mapping per flow. The listener rejects a
+list at boot with `UNKNOWN_INGRESS_TYPE`, even if the file passes
+`conduit explain`. To serve both examples below, put each binding in its
+own flow file and list both flows in the [allowlist](#flow-allowlist).
+
+In `webhook.yaml`, the webhook reads a delivery ID from a request header.
 
 ```yaml
 channels:
@@ -245,7 +257,7 @@ channels:
     event_id: { from: header, name: X-GitHub-Delivery }
 ```
 
-For a flow using Slack Socket Mode, use this block instead. The app token
+In `slack.yaml`, use this block for Slack Socket Mode. The app token
 authenticates the outbound connection.
 
 ```yaml
@@ -907,16 +919,17 @@ The ingress listener is tested at three levels:
 
 ### From manual CLI to ingress listener
 
-Before step 8.2, flows were triggered via CLI:
+To start a run manually, supply an input file.
 
 ```bash
-conduit run --flow flow.yaml --input-file event.json
+conduit run flow.yaml --input event.json
 ```
 
-With step 8.2, flows can be triggered by external events:
+To start runs from external events, configure an ingress binding and serve
+the flow under a name.
 
 ```bash
-conduit listen --flows flow.yaml --global-alert-channel '#alerts'
+conduit listen --flows intake=flow.yaml --global-alert-channel '#alerts'
 ```
 
 The listener is **optional**—CLI seeding still works. A flow can be triggered either way.
