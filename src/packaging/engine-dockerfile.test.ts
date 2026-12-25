@@ -33,6 +33,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -42,8 +43,11 @@ import { join, resolve } from 'node:path';
 
 const REPO_ROOT = resolve(import.meta.dir, '..', '..');
 const DOCKERFILE_PATH = join(REPO_ROOT, 'Dockerfile');
-const IMAGE_TAG = 'conduit-engine-test:wi435';
-const STATE_VOLUME = 'conduit_engine_test_data_wi435';
+// Unique per run: afterAll deletes both, so a fixed name would let one suite
+// delete the image another suite on the same Docker host is using (issue #148).
+const RUN_TAG = `${process.pid}-${randomBytes(4).toString('hex')}`;
+const IMAGE_TAG = `conduit-engine-test:${RUN_TAG}`;
+const STATE_VOLUME = `conduit_engine_test_data_${RUN_TAG}`;
 
 function commandSucceeds(argv: string[]): boolean {
   try {
@@ -198,7 +202,8 @@ describe.skipIf(!dockerAvailable)('engine Dockerfile — build, run & inspect (d
       stdout: 'ignore',
       stderr: 'ignore',
     });
-  });
+    // Deleting an image is disk work, and other test files run at the same time.
+  }, 60_000);
 
   it('docker build succeeds on the host architecture (AC1)', () => {
     if (buildExit !== 0) {

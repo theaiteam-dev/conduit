@@ -482,8 +482,11 @@ export const CONCURRENT_FANOUT_CHILDREN: ReadonlyArray<{ id: string; dir: string
  *   • otherwise        → the golden journey's rank-critic verdict (unchanged).
  *
  * When `overlap` is set, each call is held briefly open and peak in-flight is
- * tracked, so concurrent reviewer calls genuinely coincide and `peakConcurrency()`
- * can prove real parallelism. `overlap` is off for the serial journeys, so their
+ * tracked. With `meetMs` as well, a review call is held until a second call is
+ * in flight, for at most that long, so `peakConcurrency()` does not depend on how
+ * close together a busy host delivers two calls the kernel sent at the same time.
+ * A kernel that sends them one after another waits out the bound each time and
+ * still peaks at 1. `overlap` is off for the serial journeys, so their
  * timing and the default verdict path are byte-for-byte unchanged.
  */
 function startFakeModelGateway(
@@ -491,6 +494,7 @@ function startFakeModelGateway(
     projectRoot?: string;
     outsideRoot?: string;
     overlap?: boolean;
+    meetMs?: number;
     fanOutOwnedPaths?: FanOutOwnedPaths;
     skipChild?: string;
   } = {},
@@ -529,6 +533,10 @@ function startFakeModelGateway(
       if (inFlight > peak) peak = inFlight;
       try {
         if (holdOpenMs > 0) await sleep(holdOpenMs);
+        if (prompt.includes("findings for")) {
+          const deadline = Date.now() + (opts.meetMs ?? 0);
+          while (peak < 2 && Date.now() < deadline) await sleep(5);
+        }
 
         if (prompt.includes("Propose")) {
           const ownedDir = (dir: string): string => {
@@ -1037,6 +1045,8 @@ export async function startJourneyHarness(opts?: {
     projectRoot: ws.projectRoot,
     outsideRoot: outsideRootOf(ws.root),
     overlap: opts?.concurrentFanOut === true,
+    // Staggered children are not meant to meet.
+    meetMs: opts?.childStaggerSeconds === undefined ? 3_000 : 0,
     fanOutOwnedPaths: opts?.fanOutOwnedPaths,
     skipChild: opts?.skipChild,
   });

@@ -29,8 +29,8 @@
     "conduit": "./src/cli/main.ts"
   },
   "scripts": {
-    "test": "bun test src/ --pass-with-no-tests",
-    "test:blackbox": "bun test blackbox/ --pass-with-no-tests",
+    "test": "bun scripts/test-parallel.ts src/",
+    "test:blackbox": "bun scripts/test-parallel.ts blackbox/",
     "test:mutation": "bun scripts/mutation-check.ts",
     "build:llexec": "scripts/build-llexec.sh",
     "docs:check": "scripts/docs-check.sh --staged",

@@ -41,6 +41,9 @@ describeHarnessContainmentConformance('codex-app-server', (opts) =>
     ...opts,
     envAllowlist: ['OPENAI_API_KEY'],
     sourceEnv: { PATH: process.env.PATH, OPENAI_API_KEY: 'sk-conformance' },
+    // The fixture ignores --version and blocks, so the version check always runs to its bound. This is
+    // the shipped check with a 500 ms bound in place of 5 s, which each invocation would otherwise wait.
+    readVersion: async (path) => runVersionCommand(path, { PATH: process.env.PATH }, await resolveContainment(), 500),
   }),
   { confinedEnv: ['TMPDIR', 'CODEX_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME'] },
 );

@@ -59,17 +59,19 @@
  * no longer see it. Silently skipping it would reproduce the exact failure
  * mode the script exists to catch, so it exits 1 and says which entry to fix.
  *
- * SAFETY
- * ------
- * Each target file's exact bytes are snapshotted (in memory AND to a temp dir)
- * before any edit and restored in a `finally`, plus on SIGINT/SIGTERM. If the
- * process is killed in a way that runs neither, the temp-dir path printed at
- * startup holds the originals. Restoration is verified byte-for-byte before
- * the script reports success.
+ * ISOLATION
+ * ---------
+ * The working tree is never edited. Each parallel process gets a temporary
+ * copy of src/ (every other top-level entry is a symlink to the real one),
+ * applies one mutant at a time there and puts the original bytes back before
+ * the next. The copies are removed at the end, and an interrupted run leaves
+ * nothing worse than a temp directory behind. CONDUIT_TEST_JOBS sets the
+ * number of processes; the default is the number of CPUs, at least 4 and at
+ * most 8.
  */
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, basename } from 'node:path';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { availableParallelism, tmpdir } from 'node:os';
+import { join, resolve, sep } from 'node:path';
 
 /** One fold site, and the tests that claim to protect it. */
 interface Mutant {
@@ -342,15 +344,39 @@ function fatal(msg: string): never {
   process.exit(1);
 }
 
-/** Run a test command, returning only whether it failed. Output is captured. */
-function runTests(paths: string[]): { failed: boolean; output: string } {
-  const proc = Bun.spawnSync(['bun', 'test', ...paths], {
+/** Run a test command in `cwd`, returning only whether it failed. Output is captured. */
+async function runTests(cwd: string, paths: string[]): Promise<{ failed: boolean; output: string }> {
+  const proc = Bun.spawn([process.execPath, 'test', ...paths], {
+    cwd,
+    stdin: 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',
     env: { ...process.env, FORCE_COLOR: '0' },
   });
-  const output = `${new TextDecoder().decode(proc.stdout)}${new TextDecoder().decode(proc.stderr)}`;
-  return { failed: proc.exitCode !== 0, output };
+  const [stdout, stderr] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { failed: proc.exitCode !== 0, output: `${stdout}${stderr}` };
+}
+
+/** A tree to mutate: its own copy of src/, and symlinks to everything else at the top level of `root`. */
+function makeTree(root: string, dir: string): string {
+  mkdirSync(dir);
+  for (const entry of readdirSync(root)) {
+    if (entry === 'src') cpSync(join(root, entry), join(dir, entry), { recursive: true });
+    else if (entry !== '.git') symlinkSync(join(root, entry), join(dir, entry));
+  }
+  return dir;
+}
+
+function jobCount(): number {
+  const raw = process.env.CONDUIT_TEST_JOBS;
+  if (raw === undefined || raw === '') return Math.min(8, Math.max(4, availableParallelism()));
+  const jobs = Number(raw);
+  if (!Number.isInteger(jobs) || jobs < 1) fatal(`CONDUIT_TEST_JOBS must be a positive integer, got '${raw}'`);
+  return jobs;
 }
 
 /** Test names bun reported as failing, for a readable kill report. */
@@ -389,92 +415,91 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Snapshot every target file BEFORE anything is mutated, so a failure
-  // partway through still restores all of them.
-  const files = [...new Set(selected.map((m) => m.file))];
-  const snapshots = new Map<string, string>();
-  const backupDir = mkdtempSync(join(tmpdir(), 'conduit-mutation-'));
-  for (const f of files) {
-    const original = readFileSync(f, 'utf-8');
-    snapshots.set(f, original);
-    writeFileSync(join(backupDir, basename(f)), original);
+  // Every manifest entry is checked before anything runs.
+  const originals = new Map<string, string>();
+  for (const m of selected) {
+    if (!resolve(m.file).startsWith(resolve('src') + sep)) {
+      fatal(`manifest entry '${m.id}' names ${m.file}, which is not under src/. Only src/ is copied, so mutating it would edit the checkout.`);
+    }
+    const original = originals.get(m.file) ?? readFileSync(m.file, 'utf-8');
+    originals.set(m.file, original);
+    const occurrences = original.split(m.find).length - 1;
+    if (occurrences !== 1) {
+      fatal(
+        `manifest entry '${m.id}' is STALE: its find string occurs ${occurrences} times in ${m.file} ` +
+          `(expected exactly 1). The fold site moved or was renamed — update MUTANTS in this file. ` +
+          `Skipping it would reproduce the bug this script exists to catch.`,
+      );
+    }
+    for (const g of m.guards) {
+      if (!existsSync(g)) {
+        fatal(`mutant '${m.id}' names a guard that does not exist: ${g}. A missing path makes 'bun test' fail for the wrong reason, which would report this fold site protected when nothing checks it.`);
+      }
+    }
   }
 
-  const restore = (): void => {
-    for (const [f, original] of snapshots) writeFileSync(f, original);
-  };
-  const onSignal = (): never => {
-    restore();
-    console.error('\nmutation-check: interrupted; sources restored.');
-    process.exit(130);
-  };
-  process.on('SIGINT', onSignal);
-  process.on('SIGTERM', onSignal);
+  // A mutant that "fails the guards" proves nothing if the guards fail clean,
+  // so the unmutated sources run first in the queue, over the union of every
+  // guard. Mutants start beside that run to save its time; once it fails, no
+  // further mutant starts and none is reported.
+  const allGuards = [...new Set(selected.flatMap((m) => m.guards))];
+  const queue: Array<Mutant | 'baseline'> = ['baseline', ...selected];
+  const runs = new Map<Mutant | 'baseline', { failed: boolean; output: string }>();
+  const treesDir = realpathSync(mkdtempSync(join(tmpdir(), 'conduit-mutation-')));
+  try {
+    // Every lane settles before the trees are removed below, so a lane that
+    // throws cannot take the tree away from one that is still running.
+    const lanes = await Promise.allSettled(
+      Array.from({ length: Math.min(jobCount(), queue.length) }, async (_, lane) => {
+        const tree = makeTree(resolve('.'), join(treesDir, String(lane)));
+        for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+          if (next === 'baseline') {
+            const run = await runTests(tree, args.full ? ['src/'] : allGuards);
+            runs.set(next, run);
+            if (run.failed) queue.length = 0;
+            continue;
+          }
+          const target = join(tree, next.file);
+          const original = originals.get(next.file)!;
+          writeFileSync(target, original.replace(next.find, () => next.replace));
+          runs.set(next, await runTests(tree, args.full ? ['src/'] : next.guards));
+          writeFileSync(target, original);
+        }
+      }),
+    );
+    const failed = lanes.find((lane) => lane.status === 'rejected');
+    if (failed !== undefined) throw failed.reason;
+  } finally {
+    rmSync(treesDir, { recursive: true, force: true });
+  }
+
+  const baseline = runs.get('baseline')!;
+  if (baseline.failed) {
+    console.error(baseline.output.split('\n').slice(-25).join('\n'));
+    fatal('the guard tests FAIL on unmutated sources. Fix them first; until they pass, "fails when mutated" means nothing.');
+  }
 
   const results: Result[] = [];
-  try {
-    if (!args.json) console.error(`mutation-check: originals backed up to ${backupDir}`);
+  for (const m of selected) {
+    const run = runs.get(m)!;
+    const killedBy = run.failed ? failingTestNames(run.output) : [];
+    const broke = run.failed && killedBy.length === 0;
+    results.push({ id: m.id, killed: run.failed && !broke, guards: m.guards, killedBy, broke });
 
-    // A mutant that "fails the guards" proves nothing if the guards fail
-    // clean. Establish the baseline once, over the union of every guard.
-    const allGuards = [...new Set(selected.flatMap((m) => m.guards))];
-    const baseline = runTests(args.full ? ['src/'] : allGuards);
-    if (baseline.failed) {
-      restore();
-      console.error(baseline.output.split('\n').slice(-25).join('\n'));
-      fatal('the guard tests FAIL on unmutated sources. Fix them first; until they pass, "fails when mutated" means nothing.');
-    }
-
-    for (const m of selected) {
-      const original = snapshots.get(m.file)!;
-      const occurrences = original.split(m.find).length - 1;
-      if (occurrences !== 1) {
-        restore();
-        fatal(
-          `manifest entry '${m.id}' is STALE: its find string occurs ${occurrences} times in ${m.file} ` +
-            `(expected exactly 1). The fold site moved or was renamed — update MUTANTS in this file. ` +
-            `Skipping it would reproduce the bug this script exists to catch.`,
-        );
-      }
-
-      for (const g of m.guards) {
-        if (!existsSync(g)) {
-          restore();
-          fatal(`mutant '${m.id}' names a guard that does not exist: ${g}. A missing path makes 'bun test' fail for the wrong reason, which would report this fold site protected when nothing checks it.`);
-        }
-      }
-
-      writeFileSync(m.file, original.replace(m.find, m.replace));
-      const run = runTests(args.full ? ['src/'] : m.guards);
-      writeFileSync(m.file, original);
-
-      const killedBy = run.failed ? failingTestNames(run.output) : [];
-      const broke = run.failed && killedBy.length === 0;
-      results.push({ id: m.id, killed: run.failed && !broke, guards: m.guards, killedBy, broke });
-
-      if (!args.json) {
-        if (broke) {
-          console.log(`  BROKE     ${m.id}  (non-zero exit, but no test reported a failure)`);
-          console.log(`    The mutation stopped the run rather than failing an assertion, so this`);
-          console.log(`    proves nothing about the fold site. Make the replacement a valid statement.`);
-          console.log(run.output.split('\n').slice(-15).join('\n'));
-        } else if (run.failed) {
-          const shown = killedBy.slice(0, 2).map((n) => `\n    ${n}`).join('');
-          console.log(`  KILLED    ${m.id}  (${killedBy.length} failing)${shown}`);
-        } else {
-          console.log(`  SURVIVED  ${m.id}`);
-          console.log(`    deleted: ${m.file} -> ${m.find}`);
-          console.log(`    guards:  ${m.guards.join(', ')} — all still pass with the fold gone`);
-          console.log(`    risk:    ${m.why}`);
-        }
-      }
-    }
-  } finally {
-    restore();
-    for (const [f, original] of snapshots) {
-      if (readFileSync(f, 'utf-8') !== original) {
-        console.error(`mutation-check: FAILED TO RESTORE ${f}. Original is at ${join(backupDir, basename(f))}`);
-        process.exit(1);
+    if (!args.json) {
+      if (broke) {
+        console.log(`  BROKE     ${m.id}  (non-zero exit, but no test reported a failure)`);
+        console.log(`    The mutation stopped the run rather than failing an assertion, so this`);
+        console.log(`    proves nothing about the fold site. Make the replacement a valid statement.`);
+        console.log(run.output.split('\n').slice(-15).join('\n'));
+      } else if (run.failed) {
+        const shown = killedBy.slice(0, 2).map((n) => `\n    ${n}`).join('');
+        console.log(`  KILLED    ${m.id}  (${killedBy.length} failing)${shown}`);
+      } else {
+        console.log(`  SURVIVED  ${m.id}`);
+        console.log(`    deleted: ${m.file} -> ${m.find}`);
+        console.log(`    guards:  ${m.guards.join(', ')} — all still pass with the fold gone`);
+        console.log(`    risk:    ${m.why}`);
       }
     }
   }

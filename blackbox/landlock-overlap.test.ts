@@ -285,7 +285,7 @@ if (!hostConfines && process.env.CONDUIT_REQUIRE_LANDLOCK === "1") {
           summary: `${child} was here`,
         });
       }
-    });
+    }, TIMEOUT_MS);
 
     test("c1 and c2 ran at the same time, as one write-confined batch", () => {
       const log = byRole(f);
@@ -406,7 +406,7 @@ describe("landlock journey: without write confinement, overlap falls back to ser
       const other = await f.journalInspect(child);
       expect(other.stdout).toContain(`[${child}] entered_lane: probe → done (forward)`);
     }
-  });
+  }, TIMEOUT_MS);
 
   test("fan_in: all holds the parent instead of merging past the held child", async () => {
     expect(run.exitCode).not.toBe(0);

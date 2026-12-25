@@ -13,6 +13,8 @@
     "docs-check.test.ts",
     "mutation-check.ts",
     "release.ts",
-    "release.test.ts"
+    "release.test.ts",
+    "test-parallel.ts",
+    "test-parallel.test.ts"
   ]
 }
