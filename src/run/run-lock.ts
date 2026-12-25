@@ -41,7 +41,7 @@
  * dead without proof.
  */
 
-import { readFileSync, readlinkSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ConduitDB } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
@@ -169,6 +169,21 @@ export function cgroupCleared(previous: string | null): boolean {
     const cleared = String(old.ino) !== ino ||
       /^populated 0$/m.test(readFileSync(path + '/cgroup.events', 'utf8'));
     return cleared && view === cgroupView(path, dev);
+  } catch {
+    return false;
+  }
+}
+
+// The stale sweep is best effort. A failed kill or cleanup timeout must
+// not authorize redispatch while a station still owns the workspace.
+export function stationGroupsEmpty(parent: string, owners: ReadonlySet<number>): boolean {
+  try {
+    for (const name of readdirSync(parent)) {
+      const match = /^conduit-(\d+)-/.exec(name);
+      if (!match || !owners.has(Number(match[1]))) continue;
+      if (!/^populated 0$/m.test(readFileSync(resolve(parent, name, 'cgroup.events'), 'utf8'))) return false;
+    }
+    return true;
   } catch {
     return false;
   }

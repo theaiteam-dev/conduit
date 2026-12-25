@@ -216,7 +216,8 @@ CREATE TABLE IF NOT EXISTS active_workers (
   worker_id   TEXT NOT NULL,
   started_at  INTEGER NOT NULL DEFAULT (unixepoch()),
   lease_until INTEGER NOT NULL,
-  pid         INTEGER,              -- nullable: populated after spawn; NULL rows are unconditionally reclaimed on resume
+  pid         INTEGER,              -- START_WORK follows the pid and start time write
+  pid_start_time INTEGER,
   PRIMARY KEY (run_id, card_id, station)
 );
 
@@ -234,6 +235,7 @@ CREATE TABLE IF NOT EXISTS runs (
   -- kernel has handed to another process does not read as the holder.
   holder_start_time INTEGER,
   holder_clock TEXT,
+  halt_cause TEXT,
   holder_cgroup TEXT,
   flow_version INTEGER,
   resume_attempts INTEGER NOT NULL DEFAULT 0,
@@ -3213,7 +3215,14 @@ export function openConduitDB({
   }
 
   // Early v14 databases can also lack this evidence. Never infer it for an old lease.
-  for (const column of ['holder_clock', 'holder_cgroup']) {
+  if (tableExists('active_workers') && !colExists('active_workers', 'pid_start_time')) {
+    try {
+      stateDb.exec('ALTER TABLE active_workers ADD COLUMN pid_start_time INTEGER');
+    } catch (err) {
+      if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
+    }
+  }
+  for (const column of ['holder_clock', 'holder_cgroup', 'halt_cause']) {
     if (colExists('runs', column)) continue;
     try {
       stateDb.exec(`ALTER TABLE runs ADD COLUMN ${column} TEXT`);

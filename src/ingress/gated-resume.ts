@@ -21,9 +21,9 @@ import type { RunSlots } from './run-slots';
 import { leaseClaimFor, leaseClock } from '../run/run-lock';
 import { claimIsLive, hasLiveDriver, RESUME_LIMIT } from '../run/interruption';
 
-export function newResumeClaim(parked = false): string {
+export function newResumeClaim(parked = false, selection = false): string {
   const owner = leaseClaimFor(process.pid, Date.now());
-  return JSON.stringify({ parked, holderPid: owner.pid, holderStartTime: owner.startTime, holderClock: leaseClock(), id: crypto.randomUUID() });
+  return JSON.stringify({ parked, selection, holderPid: owner.pid, holderStartTime: owner.startTime, holderClock: leaseClock(), id: crypto.randomUUID() });
 }
 
 export function hasResumeReservation(db: ConduitDB, runId: string): boolean {
@@ -40,11 +40,12 @@ export function hasPendingSelection(db: ConduitDB, runId: string): boolean {
   `).get(runId);
 }
 
-/** A park reserves an attempt until the child takes the lease. A reply spends none. */
+/** A park or queued selection reserves an attempt only until the child takes its lease. */
 export function reserveResume(
   db: ConduitDB, runId: string, source: 'parked' | 'hitl' | 'subflow',
   selection?: { allowedFlows: ReadonlyMap<string, string>; flowPath: string },
-): { claim: string } | { reason: 'busy' | 'stopped' | 'unavailable' | 'consumed' | 'unbound' } {
+): { claim: string } | { reason: 'busy' | 'stopped' | 'unavailable' | 'consumed' | 'unbound' }
+  | { reason: 'limit'; priorClaim: string | null; eventId: string; flowId: string } {
   const state = db.getStateDb();
   return state.transaction(() => {
     if (hasLiveDriver(db, runId) || hasResumeReservation(db, runId)) return { reason: 'busy' as const };
@@ -60,20 +61,30 @@ export function reserveResume(
       if (run.holder_pid != null) return { reason: 'busy' as const };
       const ready = hasPendingSelection(db, runId);
       const binding = state.query(`
-        SELECT flow_id, flow_path FROM ingress_events WHERE run_id = ? AND flow_path IS NOT NULL
+        SELECT event_id, flow_id, flow_path FROM ingress_events WHERE run_id = ? AND flow_path IS NOT NULL
         ORDER BY received_at DESC, rowid DESC LIMIT 1
-      `).get(runId) as { flow_id: string | null; flow_path: string } | null;
-      state.query('DELETE FROM pending_hitl_resumes WHERE run_id = ?').run(runId);
-      if (!ready || run.status === 'done') return { reason: 'consumed' as const };
-      if (!binding?.flow_id || binding.flow_path !== selection.flowPath ||
-          selection.allowedFlows.get(binding.flow_id) !== selection.flowPath) return { reason: 'unbound' as const };
+      `).get(runId) as { event_id: string; flow_id: string | null; flow_path: string } | null;
+      if (!ready || run.status === 'done' || !binding?.flow_id || binding.flow_path !== selection.flowPath ||
+          selection.allowedFlows.get(binding.flow_id) !== selection.flowPath) {
+        state.query('DELETE FROM pending_hitl_resumes WHERE run_id = ?').run(runId);
+        return { reason: !ready || run.status === 'done' ? 'consumed' as const : 'unbound' as const };
+      }
+      // Losing both processes before lease acquisition leaves the selection
+      // queued. Bound repeated preflight deaths across listener restarts.
+      const exhausted = state.query(`
+        SELECT resume_claim FROM runs WHERE run_id = ? AND resume_stopped = 0 AND resume_attempts >= ?
+      `).get(runId, RESUME_LIMIT) as { resume_claim: string | null } | null;
+      if (exhausted) return { reason: 'limit' as const, priorClaim: exhausted.resume_claim,
+        eventId: binding.event_id, flowId: binding.flow_id };
     }
     const parked = source === 'parked';
-    const claim = newResumeClaim(parked);
+    const claim = newResumeClaim(parked, !!selection);
     const changed = state.query(`
       UPDATE runs SET resume_claim = ?, resume_attempts = resume_attempts + ?
       WHERE run_id = ? AND resume_stopped = 0 AND resume_attempts < ?
-    `).run(claim, Number(parked), runId, RESUME_LIMIT).changes;
+        AND (? != 'hitl' OR halt_cause IS NOT 'budget')
+    `).run(claim, Number(parked || !!selection), runId, RESUME_LIMIT, source).changes;
+    if (!changed && selection) state.query('DELETE FROM pending_hitl_resumes WHERE run_id = ?').run(runId);
     return changed ? { claim } : { reason: 'stopped' as const };
   }).immediate();
 }

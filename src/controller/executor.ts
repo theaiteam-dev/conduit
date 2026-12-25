@@ -34,6 +34,7 @@ import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Database } from 'bun:sqlite';
 
+import { processStartTime } from '../worker/owner-tag';
 import { runBudgetTokens } from '../run/run-passes';
 import type { CallerBudget, RunEngineArgs, SpawnedWorker } from '../cli/main';
 import { deriveSubflowRunId } from '../run/run-id';
@@ -488,6 +489,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
     return { weights, deducted, left: limit - runBudgetTokens(db, runId, weights, deducted) };
   });
   if (callers.some(c => c.left <= 0)) {
+    args.onHalt?.('budget');
     io.err('andon: caller token budget exhausted');
     return;
   }
@@ -1117,6 +1119,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         if (gateAndon.tripped) {
           if (!andonTripped) {
             andonTripped = true;
+            args.onHalt?.('budget');
             io.err(consumptionHaltMessage(gateAndon.reason, soonestRateLimitGate(db, runId, currentNow)));
           }
           halted = true;
@@ -1147,6 +1150,9 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
             `Inspect each card with: conduit journal inspect <cardId>`,
         );
       }
+      // A late reply can already have changed the card to ready. Use the
+      // hold observed before the final poll, not the card state at exit.
+      if (hasHoldAwaitingHuman && !andonTripped) args.onHalt?.('hitl');
       // Exit the loop regardless: either all remaining cards are intentionally held
       // (clean exit) or we just surfaced the stall diagnostic (loud halt). There is
       // no next iteration that could make progress — breaking here avoids a busy-spin
@@ -1404,8 +1410,8 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
           // Persist the real pid into the active_workers row so dead-PID reclaim
           // (WI-467) can fire against this slot.
           stateDb
-            .prepare('UPDATE active_workers SET pid = $pid WHERE run_id = $runId AND card_id = $cardId AND station = $station')
-            .run({ $pid: worker.pid, $runId: runId, $cardId: action.cardId, $station: action.station });
+            .prepare('UPDATE active_workers SET pid = $pid, pid_start_time = $start WHERE run_id = $runId AND card_id = $cardId AND station = $station')
+            .run({ $pid: worker.pid, $start: processStartTime(worker.pid) ?? null, $runId: runId, $cardId: action.cardId, $station: action.station });
 
           // Send START_WORK with input references (paths/names), never artifact bytes.
           const inputRefs: string[] = stationConfig.inputs ?? [];
@@ -1661,6 +1667,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
     );
     if (consumptionAndon.tripped && !andonTripped) {
       andonTripped = true;
+      args.onHalt?.('budget');
       // This check follows the action batch, so it — not the release-gate
       // wait — is what usually fires when a card has JUST re-parked past the
       // budget. Both sites report through the same helper.

@@ -145,6 +145,8 @@ export interface WorkerPool {
 }
 
 export interface WorkerPoolArgs {
+  /** A pooled station must use the cgroup parent recorded on the run lease. */
+  cgroupParent?: string;
   /** Absolute flow path the worker subprocess re-loads to run its station. */
   flowPath: string;
   /** Project root the worker uses as cwd for deterministic commands. */
@@ -168,7 +170,7 @@ export function buildWorkerPool(args: WorkerPoolArgs, io: CliIO): WorkerPool {
     },
     spawn: ({ cardId, station }) => {
       const child = Bun.spawn(
-        [process.execPath, import.meta.path, '__worker', flowPath, projectRoot],
+        [process.execPath, import.meta.path, '__worker', flowPath, projectRoot, ...(args.cgroupParent ? [args.cgroupParent] : [])],
         {
           stdout: 'inherit',
           stderr: 'inherit',
@@ -229,7 +231,11 @@ function takeCallerBudgets(): CallerBudget[] {
   return budgets;
 }
 
+type HaltCause = 'budget' | 'hitl';
+
 export interface RunEngineArgs {
+  /** Preserve why a driver halted even if a reply changes a card during exit. */
+  onHalt?: (cause: HaltCause) => void;
   db: ConduitDB;
   flow: FlowConfig;
   projectRoot?: string;
@@ -777,26 +783,27 @@ export function updateRunStatus(
  * Returns whether the run parked, so cmdRun can keep its failure summary for
  * the halts that ARE failures.
  */
-function recordRunExit(deps: CliDeps, runId: string, completed: boolean, flowPath: string): { parked: boolean } {
+function recordRunExit(deps: CliDeps, runId: string, completed: boolean, flowPath: string, cause?: HaltCause): { parked: boolean } {
   const parked = completed ? null : getRunParkedRelease(deps.db, runId, deps.now());
   const status = completed ? 'done' : 'halted';
   const outcome = completed ? 'complete' : parked ? 'parked' : 'halted';
+  const haltCause = outcome === 'halted' ? cause ?? null : null;
   const state = deps.db.getStateDb();
   // Publish the verdict and release ownership in one write. A later driver
   // must never have its verdict overwritten by the process it replaced.
   try {
     withBusyRetry(() => state.query(`
-      UPDATE runs SET status = ?, outcome = ?, holder_pid = NULL, holder_start_time = NULL,
+      UPDATE runs SET status = ?, outcome = ?, halt_cause = ?, holder_pid = NULL, holder_start_time = NULL,
                       holder_clock = NULL, holder_cgroup = NULL, lease_acquired_at = NULL
       WHERE run_id = ? AND holder_pid = ?
-    `).run(status, outcome, runId, process.pid));
+    `).run(status, outcome, haltCause, runId, process.pid));
   } catch (err) {
     // If only the release fails, a dead PID must not turn a deliberate
     // budget halt into another invocation with a fresh budget.
     withBusyRetry(() => state.query(`
-      UPDATE runs SET status = ?, outcome = ?, resume_stopped = CASE WHEN ? = 'complete' THEN 0 ELSE 1 END
+      UPDATE runs SET status = ?, outcome = ?, halt_cause = ?, resume_stopped = CASE WHEN ? = 'complete' THEN 0 ELSE 1 END
       WHERE run_id = ? AND holder_pid = ?
-    `).run(status, outcome, outcome, runId, process.pid));
+    `).run(status, outcome, haltCause, outcome, runId, process.pid));
     deps.io.err(`run: could not release lease for ${JSON.stringify(runId)}. Check the run manually. ${String(err)}`);
   }
   if (parked !== null) {
@@ -1532,7 +1539,8 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     {};
   const fingerprint = computeFingerprint(resolvedFlowPath, inputPayload, projectRoot);
 
-  const cgroup = cgroupIdentity(await (deps.containment ?? resolveContainment)());
+  const containment = await (deps.containment ?? resolveContainment)();
+  const cgroup = cgroupIdentity(containment);
   // ── Append-pass admission (issue #36) ─────────────────────────────────────
   // A pass extends an existing run, so it skips registration: the run must
   // already be recorded against this flow and workspace, and must have
@@ -1648,6 +1656,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   // engine drive that follows it.
   let concurrency: number;
   let runArgs: RunEngineArgs;
+  let haltCause: HaltCause | undefined;
   let pool: WorkerPool | undefined;
 
   try {
@@ -1717,7 +1726,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
         deps.db.getStateDb().transaction(() => {
           // A second flow in the same listener can change the legacy run_meta pin.
           deps.db.getStateDb().query('UPDATE runs SET flow_version = ? WHERE run_id = ? AND flow_version IS NULL').run(flow.version, effectiveRunId);
-          deps.db.getStateDb().query('UPDATE runs SET holder_cgroup = ? WHERE run_id = ? AND holder_pid = ?')
+          deps.db.getStateDb().query('UPDATE runs SET holder_cgroup = ?, halt_cause = NULL WHERE run_id = ? AND holder_pid = ?')
             .run(cgroup, effectiveRunId, process.pid);
           deps.db.insertCard(entryCard);
           if (passEvents.length > 0) deps.db.recordPassEvents(effectiveRunId, passNumber ?? 1, passEvents);
@@ -1824,6 +1833,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     // Only built when a pool factory is wired (production); the synchronous path
     // (concurrency === 1) and unit-test deps without makeWorkerPool run unchanged.
     runArgs = {
+      onHalt: cause => { haltCause = cause; },
       db: deps.db,
       flow,
       projectRoot,
@@ -1846,7 +1856,8 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       runArgs.budgetMaxTokens = Math.min(runArgs.budgetMaxTokens ?? Infinity, passBudgetMaxTokens);
     }
     if (concurrency > 1 && deps.makeWorkerPool) {
-      pool = deps.makeWorkerPool({ flowPath: resolve(flowPath), projectRoot });
+      pool = deps.makeWorkerPool({ flowPath: resolve(flowPath), projectRoot,
+        ...(containment.mechanism === 'cgroup' && { cgroupParent: containment.parent }) });
       runArgs.spawn = pool.spawn;
       runArgs.onMessage = pool.onMessage;
     }
@@ -1908,7 +1919,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   const completed = seededCardId !== null
     ? deps.db.getCard(effectiveRunId, seededCardId)?.lane === 'done'
     : !deps.db.getStateDb().query("SELECT 1 FROM cards WHERE run_id = ? AND lane != 'done' LIMIT 1").get(effectiveRunId);
-  const { parked } = recordRunExit(deps, effectiveRunId, completed, resolvedFlowPath);
+  const { parked } = recordRunExit(deps, effectiveRunId, completed, resolvedFlowPath, haltCause);
   if (!completed && !parked) printHaltedRunSummary(deps, effectiveRunId);
   return completed ? 0 : 1;
 }
@@ -2194,7 +2205,9 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     }
 
     // Drive the flow forward so interrupted / re-hydrated cards actually progress.
+    let haltCause: HaltCause | undefined;
     const resumeArgs: RunEngineArgs = {
+      onHalt: cause => { haltCause = cause; },
       db: deps.db,
       flow: result.flow,
       projectRoot: resumeProjectRoot,
@@ -2219,7 +2232,8 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     }
     let resumePool: WorkerPool | undefined;
     if (resumeConcurrency > 1 && deps.makeWorkerPool) {
-      resumePool = deps.makeWorkerPool({ flowPath: resolve(flowPath), projectRoot: resumeProjectRoot });
+      resumePool = deps.makeWorkerPool({ flowPath: resolve(flowPath), projectRoot: resumeProjectRoot,
+        ...(containment.mechanism === 'cgroup' && { cgroupParent: containment.parent }) });
       resumeArgs.spawn = resumePool.spawn;
       resumeArgs.onMessage = resumePool.onMessage;
     }
@@ -2233,7 +2247,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
         .getStateDb()
         .prepare("SELECT COUNT(*) AS n FROM cards WHERE run_id = $run_id AND lane != 'done'")
         .get({ $run_id: runId }) as { n: number };
-      recordRunExit(deps, runId, notAtDone === 0, resolve(flowPath));
+      recordRunExit(deps, runId, notAtDone === 0, resolve(flowPath), haltCause);
       verdictRecorded = true;
     } finally {
       resumePool?.dispose();

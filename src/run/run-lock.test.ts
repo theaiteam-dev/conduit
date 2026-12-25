@@ -8,11 +8,11 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
-import { acquireRunLease, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive, initStartedAfterHolder, cgroupCleared, cgroupIdentity } from './run-lock';
+import { acquireRunLease, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive, initStartedAfterHolder, cgroupCleared, cgroupIdentity, stationGroupsEmpty } from './run-lock';
 
 let dir: string;
 let db: ConduitDB;
@@ -41,6 +41,18 @@ afterEach(() => {
 });
 
 describe('cgroup restart evidence', () => {
+  it('blocks a failed station cleanup even after its owner exits', () => {
+    const station = join(dir, 'conduit-123-456-1');
+    const owners = new Set([123]);
+    mkdirSync(station);
+    expect(stationGroupsEmpty(dir, owners)).toBe(false);
+    writeFileSync(join(station, 'cgroup.events'), 'populated 1\n');
+    expect(stationGroupsEmpty(dir, owners)).toBe(false);
+    expect(stationGroupsEmpty(dir, new Set([234]))).toBe(true);
+    writeFileSync(join(station, 'cgroup.events'), 'populated 0\n');
+    expect(stationGroupsEmpty(dir, owners)).toBe(true);
+  });
+
   it('refuses incomplete records and old inode-only leases', () => {
     for (const previous of [null, '', '1:23', '{', '{}', '{"path":"/sys/fs/cgroup/gone"}']) {
       expect(cgroupCleared(previous)).toBe(false);

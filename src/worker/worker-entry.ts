@@ -2,7 +2,7 @@
  * Worker subprocess entry — the out-of-process side of the pool (SPEC §10A).
  *
  * The controller spawns one of these PER dispatched card (the makeWorkerPool
- * seam), passing the flow path + project root on argv. The worker:
+ * seam), passing the flow path, project root and optional cgroup parent on argv. The worker:
  *   1. loads + validates the flow ONCE at startup (config validated, not trusted);
  *   2. waits for a single START_WORK over Bun IPC;
  *   3. runs the (plain, pure) deterministic station body via the worker harness;
@@ -21,6 +21,7 @@ import { loadFlow } from '../flow/load';
 import type { LoadFlowResult } from '../flow/load';
 import { buildHarnessDefinitionRegistry, bindHarnessDefinitions } from './harness-adapter';
 import { parseHarnessConfig } from './harness-config';
+import { resolveContainment } from './cgroup-containment';
 import { runDeterministic, deterministicCardEnv } from './deterministic';
 import { handleStartWork } from './harness';
 import type { HarnessTimers, StationRunResult } from './harness';
@@ -43,6 +44,7 @@ export interface WorkerProcessIO {
 }
 
 export interface WorkerProcessConfig {
+  cgroupParent?: string;
   flowPath: string;
   projectRoot: string;
 }
@@ -56,6 +58,7 @@ function makeRunStation(
   flow: FlowConfig,
   projectRoot: string,
   err: (line: string) => void,
+  cgroupParent?: string,
 ): (start: StartWorkMessage) => Promise<StationRunResult> {
   const allowlist: string[] = [];
   for (const s of Object.values(flow.stations)) {
@@ -71,6 +74,15 @@ function makeRunStation(
       return { outcome: 'scrap', attempt: start.attempt };
     }
 
+    // A process-group fallback here could leave an invisible station
+    // behind when a later driver sweeps the recorded cgroup parent.
+    if (cgroupParent) {
+      const containment = await resolveContainment();
+      if (containment.mechanism !== 'cgroup' || containment.parent !== cgroupParent) {
+        err('worker: cannot use the driver cgroup for station containment');
+        return { outcome: 'scrap', attempt: start.attempt };
+      }
+    }
     const timeoutMs =
       station.timeout_seconds !== undefined ? station.timeout_seconds * 1000 : undefined;
 
@@ -189,7 +201,7 @@ export function runWorkerProcess(config: WorkerProcessConfig, io: WorkerProcessI
     return;
   }
 
-  const runStation = makeRunStation(loaded.flow, config.projectRoot, io.err);
+  const runStation = makeRunStation(loaded.flow, config.projectRoot, io.err, config.cgroupParent);
 
   io.onMessage((raw) => {
     if (typeof raw !== 'string') {
@@ -229,13 +241,13 @@ export function startWorkerMain(argv: string[]): void {
   const flowPath = argv[0];
   const projectRoot = argv[1];
   if (!flowPath || !projectRoot) {
-    process.stderr.write('worker: usage: __worker <flowPath> <projectRoot>\n');
+    process.stderr.write('worker: usage: __worker <flowPath> <projectRoot> [cgroupParent]\n');
     process.exit(1);
     return;
   }
 
   runWorkerProcess(
-    { flowPath, projectRoot },
+    { flowPath, projectRoot, cgroupParent: argv[2] },
     {
       onMessage: (handler) => {
         process.on('message', handler);

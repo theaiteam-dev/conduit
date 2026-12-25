@@ -127,6 +127,23 @@ async function appendPass(flowPath: string, deps: CliDeps, input = '{"n":2}'): P
   return main(['run', flowPath, '--run-id', RUN, '--input-inline', input, '--append-pass'], deps);
 }
 
+it('records a real token halt on run and resume even when a pick arrives during exit', async () => {
+  const flowPath = writeFlow(2);
+  const deps = makeDeps({ runEngine: async args => {
+    await runExecutor(args);
+    db.getStateDb().exec(`INSERT OR REPLACE INTO pending_hitl_resumes
+      SELECT run_id, id, lane, attempt FROM cards`);
+  } });
+  expect(await runPass1(flowPath, deps)).toBe(1);
+  const verdict = () => db.getStateDb().query('SELECT halt_cause, holder_pid FROM runs').get();
+  expect(verdict()).toEqual({ halt_cause: 'budget', holder_pid: null });
+  expect(db.getCard(RUN, `entry-${RUN}`)?.lane).toBe('only');
+  expect(await main(['resume', '--run', RUN, flowPath], deps)).toBe(0);
+  expect(verdict()).toEqual({ halt_cause: 'budget', holder_pid: null });
+  expect(db.getCard(RUN, `entry-${RUN}`)?.status).toBe('ready');
+  expect(io.errors.filter(line => line.includes('tokens budget exceeded'))).toHaveLength(2);
+});
+
 it('publishes a clean halt and lease release together', async () => {
   db.getStateDb().exec(`
     CREATE TRIGGER require_verdict BEFORE UPDATE OF holder_pid ON runs

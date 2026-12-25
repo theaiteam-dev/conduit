@@ -593,7 +593,7 @@ export async function startListener(
   const recoveryFlows = new Map(loadedFlows.map(flow => [flow.flowName, flow.flowPath]));
   const onHitlResumed = deps.resumeSpawn
     ? (runId: string) => runGatedHitlResume(runSlots, deps.db, runId, () =>
-        resumeAfterHitlReply(deps.db, runId, deps.resumeSpawn!, recoveryFlows))
+        resumeAfterHitlReply(deps.db, runId, deps.resumeSpawn!, recoveryFlows, redriveAlerts))
     : undefined;
   const afterSweep = async () => {
     if (deps.resumeSpawn) {

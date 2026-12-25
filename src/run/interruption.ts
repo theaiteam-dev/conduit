@@ -1,11 +1,11 @@
 import type { Database } from 'bun:sqlite';
 import type { ConduitDB } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
-import { acquireRunLease, cgroupCleared, initStartedAfterHolder, isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness, type RunLeaseHolder } from './run-lock';
+import { acquireRunLease, cgroupCleared, cgroupIdentity, stationGroupsEmpty, initStartedAfterHolder, isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness, type RunLeaseHolder } from './run-lock';
 
 export const RESUME_LIMIT = 3;
 
-type ResumeClaim = Pick<RunLeaseHolder, 'holderPid' | 'holderStartTime' | 'holderClock'> & { id: string; parked: boolean };
+type ResumeClaim = Pick<RunLeaseHolder, 'holderPid' | 'holderStartTime' | 'holderClock'> & { id: string; parked: boolean; selection?: boolean };
 
 function parseResumeClaim(claim: string | null): ResumeClaim | null {
   if (!claim) return null;
@@ -13,6 +13,7 @@ function parseResumeClaim(claim: string | null): ResumeClaim | null {
     const value = JSON.parse(claim);
     if (!value || !Number.isSafeInteger(value.holderPid) || value.holderPid <= 0 ||
         (value.holderStartTime !== null && (!Number.isSafeInteger(value.holderStartTime) || value.holderStartTime < 0)) ||
+        (value.selection !== undefined && typeof value.selection !== 'boolean') ||
         typeof value.id !== 'string' || !value.id || typeof value.parked !== 'boolean') return null;
     return value;
   } catch {
@@ -36,6 +37,23 @@ export function resetResumeAttempts(state: Database, runId: string): void {
   state.query('UPDATE runs SET resume_attempts = 0 WHERE run_id = ? AND resume_attempts > 0').run(runId);
 }
 
+// A pooled worker owns its own station cgroup. The driver may have
+// died after sending START_WORK, leaving that worker free to dispatch.
+function sweptRunIsClear(state: Database, runId: string, driver: number, group: string): boolean {
+  const workers = state.query(`
+    SELECT pid AS holderPid, pid_start_time AS holderStartTime
+    FROM active_workers WHERE run_id = ? AND pid IS NOT NULL
+  `).all(runId) as Array<{ holderPid: number; holderStartTime: number | null }>;
+  if (workers.some(worker => isLeaseHolderAlive(worker))) return false;
+  const owners = new Set([driver, ...workers.map(worker => worker.holderPid)]);
+  try {
+    const { path } = JSON.parse(group);
+    return cgroupIdentity({ mechanism: 'cgroup', parent: path }) === group && stationGroupsEmpty(path, owners);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * A newer reservation or manual resume invalidates a child still loading
  * its flow. Check the reservation and take the lease under one write lock.
@@ -56,8 +74,10 @@ export function acquireResumeLease(
       if (!reservation || !row) return null;
       if (row.holderPid !== null) {
         if (isLeaseHolderAlive({ holderPid: row.holderPid, holderStartTime: row.holderStartTime, holderClock: row.clock })) return null;
-        const sameGroup = cgroup !== null && cgroup === row.cgroup;
-        if (!sameGroup && !cgroupCleared(row.cgroup) && !initStartedAfterHolder(row.holderStartTime, row.clock)) {
+        const cleared = cgroup !== null && cgroup === row.cgroup
+          ? sweptRunIsClear(state, runId, row.holderPid, cgroup)
+          : cgroupCleared(row.cgroup);
+        if (!cleared && !initStartedAfterHolder(row.holderStartTime, row.clock)) {
           return { acquired: false as const, unsafe: true };
         }
       }
@@ -76,13 +96,13 @@ export function acquireResumeLease(
       state.query('UPDATE runs SET resume_attempts = 0, resume_stopped = 0, resume_claim = NULL WHERE run_id = ?')
         .run(runId);
     }
-    // A parked child now owns the lease. Only a death before this point
-    // spends its provisional attempt. Later deaths leave a dead holder.
-    if (reservation?.parked) {
+    // A park or reply spends no attempt once the child owns its lease.
+    // Later deaths leave a dead holder for interruption recovery.
+    if (reservation?.parked || reservation?.selection) {
       state.query('UPDATE runs SET resume_attempts = MAX(0, resume_attempts - 1) WHERE run_id = ?').run(runId);
     }
     // A crash while driving a previously parked run is an interruption.
-    state.query(`UPDATE runs SET flow_version = ?, outcome = CASE WHEN outcome = 'parked' THEN NULL ELSE outcome END
+    state.query(`UPDATE runs SET flow_version = ?, halt_cause = NULL, outcome = CASE WHEN outcome = 'parked' THEN NULL ELSE outcome END
                  WHERE run_id = ?`).run(version, runId);
     return lease;
   }).immediate());

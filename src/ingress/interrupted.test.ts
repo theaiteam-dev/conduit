@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
-import { leaseClock } from '../run/run-lock';
+import { cgroupIdentity, leaseClock } from '../run/run-lock';
 import { acquireResumeLease, claimIsLive } from '../run/interruption';
 import { getRunState } from '../run/run-state';
 import { processStartTime } from '../worker/cgroup-containment';
@@ -66,7 +66,9 @@ test('v13 migration preserves a dead lease and starts the run with three resumes
   seed('a');
   db.close();
   const raw = new Database(paths().stateDbPath);
-  raw.exec(`ALTER TABLE runs DROP COLUMN holder_cgroup;
+  raw.exec(`ALTER TABLE active_workers DROP COLUMN pid_start_time;
+    ALTER TABLE runs DROP COLUMN halt_cause;
+    ALTER TABLE runs DROP COLUMN holder_cgroup;
     ALTER TABLE runs DROP COLUMN holder_clock;
     ALTER TABLE runs DROP COLUMN resume_attempts;
     ALTER TABLE runs DROP COLUMN resume_claim;
@@ -110,7 +112,7 @@ test('a parent reserves its child independently and cannot skip the cleanup chec
   expect(acquireResumeLease(db, 'child', now, 1, child.claim, false, 'new')).toMatchObject({ unsafe: true });
   db.getStateDb().exec("UPDATE runs SET holder_cgroup = 'old' WHERE run_id = 'child'");
   expect(acquireResumeLease(db, 'child', now, 1, child.claim, false, 'new')).toMatchObject({ unsafe: true });
-  expect(acquireResumeLease(db, 'child', now, 1, child.claim, false, 'old')).toEqual({ acquired: true });
+  expect(acquireResumeLease(db, 'child', now, 1, child.claim, false, 'old')).toMatchObject({ unsafe: true });
 });
 
 test.skipIf(!leaseClock())('a reboot clears reused driver and reservation PIDs even with a changed cgroup', () => {
@@ -135,11 +137,17 @@ test('a child that released its lease before reservation stays stopped', () => {
   expect(reserveResume(db, 'child', 'subflow')).toEqual({ reason: 'unavailable' });
 });
 
-test('the same cgroup parent can reclaim a dead lease with no clock evidence', () => {
+const group = cgroupIdentity({ mechanism: 'cgroup', parent: '/sys/fs/cgroup' });
+test.skipIf(!group)('the same cgroup parent checks worker identity before reclaiming a dead lease', () => {
   seed('r');
   const claim = JSON.stringify({ id: 'cgroup', parked: false, holderPid: process.pid, holderStartTime: null });
-  db.getStateDb().query("UPDATE runs SET resume_claim = ?, holder_cgroup = 'cgroup'").run(claim);
-  expect(acquireResumeLease(db, 'r', now, 1, claim, false, 'cgroup')).toEqual({ acquired: true });
+  const state = db.getStateDb();
+  state.query('UPDATE runs SET resume_claim = ?, holder_cgroup = ?').run(claim, group);
+  state.query(`INSERT INTO active_workers(run_id, card_id, station, worker_id, lease_until, pid)
+    VALUES ('r','c','work','pool',0,?)`).run(process.pid);
+  expect(acquireResumeLease(db, 'r', now, 1, claim, false, group)).toMatchObject({ unsafe: true });
+  state.query('UPDATE active_workers SET pid_start_time = ?').run(processStartTime(process.pid)! + 1);
+  expect(acquireResumeLease(db, 'r', now, 1, claim, false, group)).toEqual({ acquired: true });
   expect(db.getRun('r')?.holder_pid).toBe(process.pid);
 });
 
@@ -298,7 +306,7 @@ test('a selection recorded after the final resume poll survives the exit supervi
   deps.resumeSpawn = async () => {
     db.getStateDb().exec(`
       INSERT INTO pending_hitl_resumes VALUES ('r', 'c', 'work', 0);
-      UPDATE runs SET holder_pid = NULL, status = 'halted', outcome = 'halted'
+      UPDATE runs SET holder_pid = NULL, status = 'halted', outcome = 'halted', halt_cause = 'hitl'
     `);
     return { ok: true };
   };
@@ -307,6 +315,44 @@ test('a selection recorded after the final resume poll survives the exit supervi
   expect(alerts).toEqual([]);
   expect(db.getStateDb().query('SELECT resume_stopped FROM runs').get()).toEqual({ resume_stopped: 0 });
   expect(db.getStateDb().query('SELECT * FROM pending_hitl_resumes').all()).toHaveLength(1);
+});
+
+test('a budget halt with a late pick stops recovery and alerts once', async () => {
+  seed('r', now, 'ready');
+  deps.resumeSpawn = async () => {
+    db.getStateDb().exec(`
+      INSERT INTO pending_hitl_resumes VALUES ('r', 'c', 'work', 0);
+      UPDATE runs SET holder_pid = NULL, status = 'halted', outcome = 'halted', halt_cause = 'budget'
+    `);
+    return { ok: true };
+  };
+  resumeInterruptedRuns(deps);
+  await Bun.sleep(0);
+  resumeInterruptedRuns(deps);
+  expect(alerts).toHaveLength(1);
+  expect(db.getStateDb().query('SELECT resume_stopped FROM runs').get()).toEqual({ resume_stopped: 1 });
+  expect(reserveResume(db, 'r', 'hitl')).toEqual({ reason: 'stopped' });
+});
+
+test('a pending pick survives a lost reservation until the replacement takes the lease', () => {
+  seed('r', now, 'ready');
+  const state = db.getStateDb();
+  state.exec(`INSERT INTO pending_hitl_resumes VALUES ('r', 'c', 'work', 0);
+    UPDATE runs SET holder_pid = NULL, status = 'halted', outcome = 'halted'`);
+  const selection = { allowedFlows: new Map([['a', '/my flows/a.yaml']]), flowPath: '/my flows/a.yaml' };
+  const first = reserveResume(db, 'r', 'hitl', selection);
+  if (!('claim' in first)) throw new Error('missing first reservation');
+  expect(state.query('SELECT * FROM pending_hitl_resumes').all()).toHaveLength(1);
+  state.query('UPDATE runs SET resume_claim = ?').run(JSON.stringify({ ...JSON.parse(first.claim), holderPid: 2147483647 }));
+  db.close();
+  deps.db = db = openConduitDB(paths());
+  const next = reserveResume(db, 'r', 'hitl', selection);
+  if (!('claim' in next)) throw new Error('missing replacement reservation');
+  expect(acquireResumeLease(db, 'r', now, 1, first.claim)).toBeNull();
+  expect(attempts('r')).toBe(2);
+  expect(acquireResumeLease(db, 'r', now, 1, next.claim)).toEqual({ acquired: true });
+  expect(attempts('r')).toBe(1);
+  expect(db.getStateDb().query('SELECT * FROM pending_hitl_resumes').all()).toEqual([]);
 });
 
 test('a literal listener marker cannot bypass another reservation', () => {

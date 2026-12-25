@@ -791,7 +791,9 @@ manual repair.
 
 The listener reserves each attempt in the state DB before spawning.
 The child verifies that reservation when it takes the run lease. This
-also applies to parks and human replies. Human replies spend no attempt.
+also applies to parks and human replies. A queued reply or park reserves
+an attempt during startup. Taking the lease returns that attempt. Three
+deaths before lease acquisition stop retries and trigger one alert.
 A Slack reply still records the selection if recovery has stopped or reached
 its limit. It leaves the run for manual review. Check the `slack-hitl-reply`
 log for the manual command or a notice that a driver is already active.
@@ -799,10 +801,12 @@ If the reply arrives during a run or another resume, the listener keeps
 the request in the state database. After the driver exits, a sweep resumes
 the run only if that card still waits at the same station and attempt.
 The flow name and path must still match the allowlist. A listener restart
-preserves the request. A reply that arrived after the driver's final poll
-does not count as a refusal when that driver exits.
-If the reply process dies before it takes a lease and no driver can
-recover the selection, the log records `spawn_failed` and the command.
+preserves the request even if it happens after reservation and before
+the child takes the lease. Taking the lease consumes the request.
+An obsolete selection is discarded. A refusal stops recovery.
+A reply that arrived after the driver's final poll can resume a run
+that was waiting for human input. A budget halt still requires manual
+review. A pick cannot grant a new budget.
 The final attempt remains pending while the reservation is live. The
 `interrupted-resume` log names the run and attempt. A successful resume
 adds an `interrupted-resume-complete` entry for the same event.
@@ -826,7 +830,13 @@ another flow could have written the shared pin.
 Keep each state database on [one host with one active PID namespace](./single-host-concurrency.md#explicit-non-goals).
 Stop the old container before attaching its volume to a replacement.
 With delegated cgroup v2, a replacement in the same parent sweeps stale
-station cgroups before dispatch. A service restart can remove the old
+station cgroups before dispatch. A pooled worker can survive the driver.
+The replacement checks the recorded worker PIDs and process start times.
+A surviving worker, a populated station cgroup or an unreadable cleanup
+result stops recovery and triggers one alert. Check the worker and its
+commands before resuming manually.
+
+A service restart can remove the old
 parent and create another at the same path. Linux permits removal only
 after the entire subtree is empty. The listener can resume if that path
 is gone or has a new inode. If the old directory still exists and the

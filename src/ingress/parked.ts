@@ -370,7 +370,7 @@ export function reportResumeFailure(deps: Pick<ParkedResumeDeps, 'db' | 'alerts'
 
 /** Save the operator handoff with the decision, before touching the separate journal. */
 export function stopRecovery(
-  deps: ParkedResumeDeps, run: ResumeTarget, source: string, claim: string | null,
+  deps: Pick<ParkedResumeDeps, 'db' | 'alerts'>, run: ResumeTarget, source: string, claim: string | null,
   cause: 'limit' | 'refusal' | 'halt', detail: string,
 ): void {
   const state = deps.db.getStateDb();
@@ -379,7 +379,8 @@ export function stopRecovery(
     if (hasLiveDriver(deps.db, run.runId)) return;
     // A pick committed after the driver's last poll belongs to the next
     // sweep. A preflight refusal or exhausted limit must still stop it.
-    if (cause === 'halt' && hasPendingSelection(deps.db, run.runId)) return;
+    if (cause === 'halt' && hasPendingSelection(deps.db, run.runId) &&
+        state.query("SELECT 1 FROM runs WHERE run_id = ? AND halt_cause = 'hitl'").get(run.runId)) return;
     const changed = state.query(`
       UPDATE runs SET resume_stopped = 1, resume_claim = NULL,
         outcome = CASE WHEN outcome = 'parked' THEN 'halted' ELSE outcome END
@@ -387,6 +388,7 @@ export function stopRecovery(
         AND (? != 'limit' OR resume_attempts >= ?)
     `).run(run.runId, claim, cause, RESUME_LIMIT).changes;
     if (changed) {
+      state.query('DELETE FROM pending_hitl_resumes WHERE run_id = ?').run(run.runId);
       if (source === PARKED_RESUME_SOURCE && cause !== 'limit') deps.db.markIngressFailed(run.eventId);
       state.query('INSERT OR REPLACE INTO resume_notices (run_id, source, event_id, flow_id, reason) VALUES (?, ?, ?, ?, ?)')
         .run(run.runId, source, run.eventId, run.flowId, reason);
@@ -396,7 +398,7 @@ export function stopRecovery(
 }
 
 /** Replay a committed stop after a listener crash. Serialize dispatch across listeners. */
-export function flushResumeNotices(deps: ParkedResumeDeps): void {
+export function flushResumeNotices(deps: Pick<ParkedResumeDeps, 'db' | 'alerts'>): void {
   const state = deps.db.getStateDb();
   if (!state.query('SELECT 1 FROM resume_notices LIMIT 1').get()) return;
   state.transaction(() => {

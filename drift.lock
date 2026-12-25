@@ -8,7 +8,7 @@ sig = "0752ba2f8b5d7a01"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/controller/executor.ts#runExecutor"
-sig = "c03db90f386c0bc3"
+sig = "e3f3d8e0ba7c1016"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -18,7 +18,7 @@ sig = "6fd09104272cb66a"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/run/interruption.ts#acquireResumeLease"
-sig = "7222332c89b45178"
+sig = "15f24793f03e0af5"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -29,6 +29,11 @@ sig = "c285309b07a9de1d"
 doc = "SPEC.md"
 target = "src/checkpoint/checkpoint.ts#computePromptContentAwarePromptTemplateVersion"
 sig = "f266c90d1416d66d"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/cli/main.ts#recordRunExit"
+sig = "54c3229ccd9fb9a6"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -58,7 +63,7 @@ sig = "619f4e1b2b5dbf22"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/ingress/gated-resume.ts#reserveResume"
-sig = "0e186bff0edfe086"
+sig = "651c6cf8db093fe8"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -92,6 +97,11 @@ sig = "6989069864457eb9"
 
 [[bindings]]
 doc = "SPEC.md"
+target = "src/run/interruption.ts#sweptRunIsClear"
+sig = "b9df1d46ce1ee043"
+
+[[bindings]]
+doc = "SPEC.md"
 target = "src/run/run-lock.ts#cgroupCleared"
 sig = "9905746d2215a32a"
 
@@ -119,6 +129,11 @@ sig = "5fe4dde1c9c9ef72"
 doc = "SPEC.md"
 target = "src/run/run-lock.ts#leaseClock"
 sig = "ae94b6544f21c170"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/run/run-lock.ts#stationGroupsEmpty"
+sig = "2f4cae9de1ccff32"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -156,9 +171,19 @@ target = "src/worker/landlock-confinement.ts#detectWriteConfinement"
 sig = "789d8a3c7b448ad9"
 
 [[bindings]]
+doc = "SPEC.md"
+target = "src/worker/worker-entry.ts#makeRunStation"
+sig = "67998990539ed35f"
+
+[[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/ingress/adapters/slack-events.ts#recordSelection"
 sig = "9057f61c976af39c"
+
+[[bindings]]
+doc = "docs/ingress-listener.md"
+target = "src/ingress/adapters/slack-events.ts#resumeAfterHitlReply"
+sig = "76c0f77a7c4c4cbf"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"
@@ -178,7 +203,7 @@ sig = "641119fdac3faa36"
 [[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/ingress/parked.ts#stopRecovery"
-sig = "c2e25db4396831c9"
+sig = "f2da8e36d2b97b51"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"
@@ -193,7 +218,12 @@ sig = "10a931cd4d3ba8e7"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "e3cb754b939f4d0a"
+sig = "76408b5b7a98c2a1"
+
+[[bindings]]
+doc = "docs/installation.md"
+target = "src/run/interruption.ts#sweptRunIsClear"
+sig = "b9df1d46ce1ee043"
 
 [[bindings]]
 doc = "docs/installation.md"

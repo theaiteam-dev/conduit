@@ -537,6 +537,23 @@ describe('resumeDueParkedRuns', () => {
     expect(db.getIngressEvent('e1')!.spawn_state).toBe('spawned');
   });
 
+  it('stops once when a late pick races a token halt after a park', async () => {
+    seedIngressRun('e1', 'run-1');
+    parkRun('run-1', NOW_S - 1);
+    const { deps: d, resume, alert } = deps();
+    await resumeDueParkedRuns(d);
+    db.getStateDb().exec(`
+      UPDATE cards SET release_at = NULL;
+      INSERT INTO pending_hitl_resumes SELECT run_id, id, lane, attempt FROM cards;
+      UPDATE runs SET outcome = 'halted', halt_cause = 'budget'
+    `);
+    resume.finish('run-1', { ok: true });
+    await settle();
+    await resumeDueParkedRuns(d);
+    expect(alert.alerts).toHaveLength(1);
+    expect(db.getStateDb().query('SELECT resume_stopped FROM runs').get()).toEqual({ resume_stopped: 1 });
+  });
+
   it('after the resume: a completed run is logged as accepted, the way a HITL resume is', async () => {
     seedIngressRun('e1', 'run-1');
     parkRun('run-1', NOW_S - 1);

@@ -77,6 +77,7 @@ import {
   type ListenerDeps,
   type ListenerConfig,
 } from './listener';
+import { acquireResumeLease } from '../run/interruption';
 import { createRunSlots } from './run-slots';
 import { deriveIngressRunId } from './run-id';
 import type { HitlResumeSpawn } from './adapters/slack-events';
@@ -462,7 +463,7 @@ describe('separation from the per-run kernel (AC5, FR-1, NFR-1)', () => {
 // ===========================================================================
 
 describe('slack adapter wiring', () => {
-  for (const after of ['ready', 'advanced', 'stopped', 'limit', 'removed'] as const) {
+  for (const after of ['ready', 'advanced', 'stopped', 'limit', 'removed', 'budget', 'refused', 'resume-budget', 'crash'] as const) {
     it(`rechecks a busy reply at boot only for the same eligible selection (${after})`, async () => {
       const runId = 'reply-run';
       const path = '/flows/s.yaml';
@@ -474,9 +475,21 @@ describe('slack adapter wiring', () => {
       db.appendJournalSpan({ runId, cardId: 'ask', station: 'select', attempt: 0, name: 'hitl.ask',
         attributes: { correlation_id: 'hitl::ask::select::0', channel: 'C-DEPLOY', ts: '123.456', short_list: ['red', 'blue'] } });
       const calls: string[] = [];
+      const notices: string[] = [];
       const boot = async () => expectStarted(await startListener(makeDeps({
+        alert: async notice => { notices.push(notice.reason); },
         loadFlow: loadFlowFrom({ [path]: makeFlow(slackIngress('C-DEPLOY'), '#s-alerts') }),
-        resumeSpawn: async req => { calls.push(req.runId); return { ok: true }; },
+        resumeSpawn: async req => {
+          calls.push(req.runId);
+          if (after === 'crash') return { ok: false, interrupted: true };
+          if (after === 'refused') return { ok: false, error: 'version mismatch' };
+          expect(acquireResumeLease(db, runId, NOW, 1, req.claim)).toEqual({ acquired: true });
+          if (after === 'resume-budget') db.getStateDb().exec(`
+            UPDATE runs SET holder_pid = NULL, status = 'halted', outcome = 'halted', halt_cause = 'budget';
+            INSERT INTO pending_hitl_resumes SELECT run_id, id, lane, attempt FROM cards
+          `);
+          return { ok: true };
+        },
       }), baseConfig({ allowlist: { flowS: path } })));
       const listener = await boot();
       await listener.handleSlack({
@@ -488,6 +501,7 @@ describe('slack adapter wiring', () => {
       expect(db.getCard(runId, 'ask')?.status).toBe('ready');
       expect(calls).toEqual([]);
       db.getStateDb().exec("UPDATE runs SET holder_pid = NULL, status = 'halted', outcome = 'halted'");
+      if (after === 'budget') db.getStateDb().exec("UPDATE runs SET halt_cause = 'budget'");
       if (after === 'removed') db.getStateDb().exec("UPDATE ingress_events SET flow_id = 'removed'");
       if (after === 'advanced') db.getStateDb().exec("UPDATE cards SET lane = 'publish'");
       if (after === 'stopped') db.getStateDb().exec('UPDATE runs SET resume_stopped = 1');
@@ -497,7 +511,18 @@ describe('slack adapter wiring', () => {
       await boot();
       await Bun.sleep(0);
       await boot();
-      expect(calls).toEqual(after === 'ready' ? [runId] : []);
+      if (after === 'crash') {
+        for (let i = 0; i < 3; i++) {
+          await Bun.sleep(0);
+          await boot();
+        }
+        expect(calls).toEqual([runId, runId, runId]);
+        expect(notices).toHaveLength(1);
+      } else {
+        const stopped = after === 'refused' || after === 'resume-budget';
+        expect(calls).toEqual(after === 'ready' || stopped ? [runId] : []);
+        expect(notices).toHaveLength(stopped || after === 'limit' ? 1 : 0);
+      }
       expect(db.getStateDb().query('SELECT * FROM pending_hitl_resumes').all()).toEqual([]);
     });
   }

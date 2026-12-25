@@ -605,7 +605,10 @@ Check `conduit doctor` for delegated cgroup v2. A systemd unit can
 restart in a new cgroup. The listener checks the old directory in the
 same cgroup and mount namespaces with the same mount view. Recovery can
 proceed if the old directory was removed, replaced or left empty. A
-replacement in the same directory sweeps stale stations as usual.
+replacement in the same directory sweeps stale stations. It checks
+that the previous driver's pooled workers have exited and their station
+cgroups are empty or gone. If a worker survives, check its commands and
+their effects before resuming manually.
 
 With process groups or inconclusive cgroup evidence, recovery needs
 proof of a restart. With the default Docker or Podman process groups,

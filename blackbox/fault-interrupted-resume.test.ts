@@ -172,6 +172,45 @@ for (const previous of ["replaced", "removed", "empty", "populated", "unreadable
   }, 60_000);
 }
 
+for (const live of [true, false]) {
+  recoveryTest(`driver killed with a ${live ? "live" : "dead"} pooled worker`, async () => {
+    const { id } = await launch(waitOnce, flow.replace("stations:", "defaults: { concurrency: 2 }\nstations:"));
+    await h.waitFor(() => !!read("driver") && h.spawns.runInvocations().length > 0);
+    const worker = Number(read("driver"));
+    const driver = h.spawns.runInvocations().find(r => r.args.includes(id))!.pid;
+    expect(readFileSync(`/proc/${worker}/cmdline`, "utf8")).toContain("__worker");
+    const group = read("group").trim().split("::")[1]!;
+    expect(group).toContain(`/conduit-${worker}-`);
+    await h.killListener();
+    process.kill(worker, "SIGSTOP");
+    try {
+      process.kill(driver, "SIGKILL");
+      if (!live) {
+        process.kill(worker, "SIGKILL");
+        await h.waitFor(() => !existsSync(`/proc/${worker}`));
+      }
+      await h.restartListener();
+      await h.waitFor(async () => alerts().length > 0 || (await status(id)).includes("outcome=complete"));
+      if (live) {
+        expect(alerts()).toHaveLength(1);
+        expect(await status(id)).toContain("stopped trying");
+        expect(read("calls")).toBe("x");
+      } else {
+        expect(alerts()).toEqual([]);
+        expect(read("calls")).toBe("xx");
+        expect(read("overlap")).toBe("");
+      }
+      expect(read("first.txt")).toBe("x");
+    } finally {
+      if (live) {
+        process.kill(worker, "SIGKILL");
+        const kill = "/sys/fs/cgroup" + group + "/cgroup.kill";
+        if (existsSync(kill)) writeFileSync(kill, "1");
+      }
+    }
+  }, 60_000);
+}
+
 for (const both of [true, false]) {
   test(both ? "SIGKILL listener and run, then recover at boot" : "SIGKILL only the run, then recover on sweep", async () => {
     const { id } = await launch(waitOnce);

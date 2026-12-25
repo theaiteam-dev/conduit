@@ -26,7 +26,9 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { hasLiveDriver, interruptedRun } from '../../run/interruption';
 import { resumeCommand } from '../../run/run-state';
-import { releaseResume, reserveResume } from '../gated-resume';
+import { stopRecovery } from '../parked';
+import type { RedriveAlerting } from '../alert-channel';
+import { hasPendingSelection, releaseResume, reserveResume } from '../gated-resume';
 import { deriveEventId } from '../event-id';
 import { applyHitlReply } from '../../channels/slack';
 import { runSpawnPath, type SpawnPathDeps } from '../spawn';
@@ -597,6 +599,7 @@ export async function resumeAfterHitlReply(
   runId: string,
   spawnResume: HitlResumeSpawn,
   allowedFlows?: ReadonlyMap<string, string>,
+  alerts?: RedriveAlerting,
 ): Promise<void> {
   const flowPath = db.getFlowPathForRun(runId);
   if (flowPath === null) {
@@ -613,6 +616,11 @@ export async function resumeAfterHitlReply(
   const reservation = reserveResume(db, runId, 'hitl', allowedFlows && { allowedFlows, flowPath });
   if ('reason' in reservation) {
     if (reservation.reason === 'consumed') return;
+    if (reservation.reason === 'limit') {
+      stopRecovery({ db, alerts }, { runId, flowPath, flowId: reservation.flowId, eventId: reservation.eventId },
+        'slack-hitl-reply', reservation.priorClaim, 'limit', 'Automatic recovery reached its interruption limit before the reply could resume.');
+      return;
+    }
     const busy = reservation.reason === 'busy';
     const detail = busy ? 'a driver or resume is already in flight'
       : reservation.reason === 'unbound' ? 'the flow is outside the listener allowlist'
@@ -627,14 +635,36 @@ export async function resumeAfterHitlReply(
   const { claim } = reservation;
   let result;
   try {
-    result = await spawnResume({ flowPath, runId, claim });
+    try {
+      result = await spawnResume({ flowPath, runId, claim });
+    } catch (err) {
+      result = { ok: false, error: String(err) };
+    }
+    if (allowedFlows && !result.superseded && !result.interrupted) {
+      // Report a refused preflight or a budget halt once. A stale child
+      // cannot discard another driver's selection or stop its run.
+      const event = db.getStateDb().query(`
+        SELECT e.event_id AS eventId, e.flow_id AS flowId
+        FROM runs r JOIN ingress_events e ON e.run_id = r.run_id
+        WHERE r.run_id = ? AND r.resume_claim = ? AND e.flow_path = ?
+          AND (? = 0 OR r.halt_cause = 'budget')
+        ORDER BY e.received_at DESC, e.rowid DESC LIMIT 1
+      `).get(runId, claim, flowPath, Number(result.ok)) as { eventId: string; flowId: string | null } | null;
+      if (event) {
+        stopRecovery({ db, alerts }, { ...event, runId, flowPath }, 'slack-hitl-reply', claim,
+          result.ok ? 'halt' : 'refusal', result.error ?? (result.ok ? 'Run budget exhausted.' : 'Resume refused.'));
+        return;
+      }
+    }
   } finally {
     releaseResume(db, runId, claim);
   }
   if (result.superseded) return;
   if (result.interrupted) {
     if (hasLiveDriver(db, runId) || interruptedRun(db, runId)) return;
-    result = { ok: false, error: `Resume interrupted. Check the run before running ${resumeCommand(runId, flowPath)}` };
+    result = { ok: false, error: allowedFlows && hasPendingSelection(db, runId)
+      ? 'Resume interrupted before lease acquisition. The next sweep will recheck the pending selection and recovery limit.'
+      : `Resume interrupted. Check the run before running ${resumeCommand(runId, flowPath)}` };
   }
   db.appendIngressLog({
     source: 'slack-hitl-reply',

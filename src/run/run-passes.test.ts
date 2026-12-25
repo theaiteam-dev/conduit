@@ -335,6 +335,7 @@ it('counts one cumulative observation per child and adds distinct retry children
   }
   const check = () => {
     expect(db.getRunUsageTotals('r')).toEqual({ tokens: 230, costUsd: 23 });
+    expect(runUsageByAdapter(db, 'r').reduce((sum, row) => sum + row.breakdown.inputTokens, 0)).toBe(230);
     expect(remainingRunTokens(db, 'r', 300, undefined)).toBe(70);
     expect(db.getStationUsage('entry-r', 'call', 0)?.['gen_ai.usage.input_tokens']).toBe(200);
   };

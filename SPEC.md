@@ -692,7 +692,14 @@ Keep each state database on [one host with one active PID namespace](docs/single
 For a driver using delegated cgroup v2, record the parent path, device,
 inode, cgroup and mount namespaces, and cgroup mount identity on its lease.
 A replacement in the same parent sweeps stale station cgroups before
-dispatch. Otherwise check the old path in the same namespaces and mount
+dispatch. Before sending work to a pooled worker, record its PID and
+start ticks if available. When the driver uses cgroups, the worker must
+use the same parent. Under the lease write lock, refuse automatic takeover
+in that parent if a recorded worker survives or a station cgroup owned by
+the dead driver or its workers cannot be confirmed empty after the sweep.
+Keep the worker rows for inspection on refusal.
+
+For a different parent, check the old path in the same namespaces and mount
 view. Allow recovery if the directory is gone or a new inode replaced it.
 Cgroup v2 forbids renames and removal of a populated subtree. If the same
 directory survives, require `populated 0` in its `cgroup.events`. Missing
@@ -711,7 +718,9 @@ alert once if either boot ID is missing or invalid or the restart evidence
 is inconclusive.
 Check the holder under the same write lock used to take the lease.
 
-Record a clean verdict and release its lease in one ownership check.
+Record a clean verdict, its halt cause and the lease release in one
+ownership check. A reply cannot restart a budget halt. Only a normal
+wait for a human reply may defer the stop for a late selection.
 If the release fails, persist a stop with the verdict when possible.
 A clean halt stays stopped for manual review.
 Require unfinished cards, no held card and no recorded park.
@@ -742,8 +751,10 @@ but cannot override a stop or the attempt limit. Log any suppressed resume.
 If a driver or reservation is busy, keep the selection pending across
 listener restarts. Recheck the card, station and attempt on each sweep.
 Resume only if that selection still waits on a ready, ungated card.
-Charge a parked preflight against the interruption limit and return the attempt on lease
-acquisition. A shared version pin alone cannot authorize automatic
+Keep valid pending selections until the child acquires the lease. Clear
+obsolete requests and stop on a permanent refusal. Charge a park or queued
+reply provisionally against the interruption limit. Return that attempt
+on lease acquisition. A shared version pin alone cannot authorize automatic
 recovery. Check every selected flow version
 before driving a bare resume. Appending a pass must preserve the version
 pin and refuse a mismatch until explicit rebind. Preserve
@@ -1420,9 +1431,9 @@ write-lock contention at batch scale (rev-1 M1).
 | `cards` | `id, parent_id, lane, status, attempt, wave, owned_paths` |
 | `station_outputs` | checkpointed typed output per `(card, station, attempt)` + **binding stamp** (§5) |
 | `outbox` | effectful-side-effect intent log + idempotency keys (§5) |
-| `active_workers` | claimed slots + **heartbeat lease** (`lease_until`) (§9, rev-1 H8) |
-| `runs` | per-run lease including clock and cgroup identity (`holder_clock`, `holder_cgroup`), workspace, flow version, status, outcome and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
-| `pending_hitl_resumes` | selections waiting for a busy driver or reservation to finish |
+| `active_workers` | claimed slots, pooled worker identity (`pid`, `pid_start_time`) and **heartbeat lease** (`lease_until`) (§9, rev-1 H8) |
+| `runs` | per-run lease including clock and cgroup identity (`holder_clock`, `holder_cgroup`), workspace, flow version, status, outcome, halt cause and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
+| `pending_hitl_resumes` | selections awaiting lease acquisition by the next driver |
 | `resume_notices` | pending operator notifications for stopped recoveries |
 | `subflow_holds` | child run and attempt that a held parent must recheck |
 | `ingress_events` | ingress dedup log and launch ledger, keyed on `event_id` — prevents a listener restart from re-triggering billed runs (§4A). Each row also carries `spawn_state` (`accepted`, `spawned`, `failed`; for keyed runs, `coalesced` into a pending pass or `refused`), `spawn_attempts`, and the attribution the re-drive relaunches from (`flow_id`, `flow_path`, `run_id`, `substrate_json`). Only `accepted` and `failed` rows below the launch cap can retry a launch. For seeded runs with a dead recorded holder, `spawned` and `failed` events use the separate resume limit (§4A, Interrupted runs). |

@@ -100,6 +100,15 @@ function start(cardId: string, station: string, attempt = 0): string {
 }
 
 describe('runWorkerProcess — runs a deterministic station and reports MARK_DONE', () => {
+  it('refuses to dispatch outside the driver cgroup', async () => {
+    const h = makeIO();
+    runWorkerProcess({ flowPath, projectRoot: dir, cgroupParent: '/unavailable' }, h.io);
+    h.deliver(start('c1', 'ok'));
+    for (let n = 0; n < 100 && !h.sent.length; n++) await Bun.sleep(10);
+    expect(h.sent[0]).toMatchObject({ type: 'MARK_DONE', outcome: 'scrap' });
+    expect(h.errs.join(' ')).toContain('cannot use the driver cgroup');
+  });
+
   it('reports success for a station whose command exits 0, echoing the attempt', async () => {
     const h = makeIO();
     runWorkerProcess({ flowPath, projectRoot: dir }, h.io);
