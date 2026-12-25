@@ -24,9 +24,10 @@
  * Usage:
  *   bun scripts/test-parallel.ts <dir-or-file>...
  *
- * CONDUIT_TEST_JOBS sets the number of processes. The default is twice the
- * number of CPUs, at least 4 and at most 8: a process that waits on a child
- * uses no CPU.
+ * CONDUIT_TEST_JOBS sets the number of processes. The default is the number of
+ * CPUs, at least 4 and at most 8. More than one per CPU is faster still, but the
+ * tests use real clocks and child processes, and on a crowded machine those that
+ * depend on two things happening close together begin to fail.
  * To run one file, or to use a `bun test` flag, call `bun test <file>`.
  */
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
@@ -185,7 +186,7 @@ async function stopBatches(batches: readonly Batch[], signal: NodeJS.Signals): P
 
 function jobCount(): number {
   const raw = process.env.CONDUIT_TEST_JOBS;
-  if (raw === undefined || raw === '') return Math.min(8, Math.max(4, 2 * availableParallelism()));
+  if (raw === undefined || raw === '') return Math.min(8, Math.max(4, availableParallelism()));
   const jobs = Number(raw);
   if (!Number.isInteger(jobs) || jobs < 1) fatal(`CONDUIT_TEST_JOBS must be a positive integer, got '${raw}'`);
   return jobs;
