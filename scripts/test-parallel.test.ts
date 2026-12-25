@@ -123,7 +123,7 @@ describe('the script', () => {
     expect(run.stderr.toString()).toMatch(/could not run .*suite\/b\.test\.ts/);
   });
 
-  it('on SIGTERM ends its processes, removes their temp directories and cgroups, and exits 143', async () => {
+  it('on SIGTERM names the files it was running, ends its processes, removes their temp directories and cgroups, and exits 143', async () => {
     const hang = (name: string): string =>
       `import { it } from 'bun:test';\nimport { readFileSync, renameSync, writeFileSync } from 'node:fs';\nimport { tmpdir } from 'node:os';\n` +
       `let cgroup = '';\ntry { cgroup = readFileSync('/proc/self/cgroup', 'utf-8'); } catch {}\n` +
@@ -134,12 +134,13 @@ describe('the script', () => {
       cwd: root,
       env: { ...process.env, CONDUIT_TEST_JOBS: '2' },
       stdout: 'ignore',
-      stderr: 'ignore',
+      stderr: 'pipe',
     });
     const records = ['a.json', 'b.json'].map((f) => join(root, f));
     await waitFor(() => records.every((f) => existsSync(f)), 'both tests to start');
     run.kill('SIGTERM');
     expect(await run.exited).toBe(143);
+    expect(await new Response(run.stderr).text()).toMatch(/SIGTERM while running:\n {2}suite\/[ab]\.test\.ts\n {2}suite\/[ab]\.test\.ts/);
     for (const file of records) {
       const { pid, temp, cgroup } = JSON.parse(readFileSync(file, 'utf-8')) as { pid: number; temp: string; cgroup: string };
       expect(() => process.kill(pid, 0)).toThrow();

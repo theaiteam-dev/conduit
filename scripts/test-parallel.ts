@@ -104,7 +104,7 @@ export function discover(root: string, paths: readonly string[]): string[] {
 /** Batches of files: `pool` runs `jobs` at a time, and then `alone` runs one at a time. */
 export function plan(files: readonly string[], jobs: number): { pool: string[][]; alone: string[][] } {
   const alone = ALONE_FILES.filter((file) => files.includes(file));
-  const slow = SLOW_FILES.filter((file) => files.includes(file));
+  const slow = SLOW_FILES.filter((file) => files.includes(file) && !alone.includes(file));
   const rest = files.filter((file) => !slow.includes(file) && !alone.includes(file));
   const size = Math.min(MAX_BATCH, Math.max(1, Math.ceil(rest.length / (jobs * 2))));
   const pool = slow.map((file) => [file]);
@@ -148,6 +148,7 @@ function removeCgroup(dir: string): void {
 
 /** What one running batch holds on the host. */
 interface Batch {
+  files: readonly string[];
   temp?: string;
   cgroup?: string;
   child?: Bun.Subprocess;
@@ -202,6 +203,9 @@ async function main(): Promise<void> {
   const jobs = jobCount();
   const { pool: queue, alone } = plan(files, jobs);
   const parentCgroup = writableCgroup();
+  if (parentCgroup === undefined && process.platform === 'linux') {
+    console.error('test-parallel: cannot create cgroups here, so all processes share one');
+  }
   let started = 0;
   const startedAt = performance.now();
   const running = new Set<Batch>();
@@ -217,12 +221,14 @@ async function main(): Promise<void> {
       interrupted = true;
       queue.length = 0;
       alone.length = 0;
+      // Output is printed when a batch ends, so without this a hang would not say where it is.
+      console.error(`test-parallel: ${signal} while running:\n${[...running].map((held) => `  ${held.files.join(' ')}`).join('\n')}`);
       void stopBatches([...running], signal).finally(() => process.exit(exitCode));
     });
   }
 
   async function runBatch(batch: string[]): Promise<void> {
-    const held: Batch = {};
+    const held: Batch = { files: batch };
     running.add(held);
     const command = [process.execPath, 'test', ...batch.map((file) => `./${file}`)];
     try {
