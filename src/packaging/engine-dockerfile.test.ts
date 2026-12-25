@@ -202,7 +202,8 @@ describe.skipIf(!dockerAvailable)('engine Dockerfile — build, run & inspect (d
       stdout: 'ignore',
       stderr: 'ignore',
     });
-  });
+    // Deleting an image is disk work, and other test files run at the same time.
+  }, 60_000);
 
   it('docker build succeeds on the host architecture (AC1)', () => {
     if (buildExit !== 0) {
