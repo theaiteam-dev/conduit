@@ -81,12 +81,13 @@ Conduit doesn't queue or bound run dispatch for you. As the integrator:
   for `conduit.sqlite` on a network filesystem shared across hosts. An always-on, multi-host,
   multi-flow service (`conduitd`) is a deferred future-watch item — see SPEC §10A and SPEC §17
   F1 / build-order F1.
-- **Containers with separate pid namespaces sharing one volume-mounted DB.** Pid-liveness
-  reclaim reads pids from the local pid namespace. Two containers each with their own pid
-  namespace, both mounting the same `conduit_data` volume, can each see pid 1 as "alive" for
-  what is actually a dead process in the *other* container — defeating stale-lease reclaim.
-  Run overlapping `conduit run`/`resume` processes for the same run id in the **same**
-  container (or same host pid namespace), not split across containers.
+- **Containers with separate PID namespaces sharing one volume-mounted DB.**
+  Lease checks see only local PIDs. An unrelated process can make a dead
+  driver look alive and block recovery. A live driver in another namespace
+  can also look dead. A second driver could then take its lease and repeat
+  work while the first is still running. Use one active PID namespace per
+  state database. To replace a container, stop it and its processes before
+  starting the next container with that volume.
 
 ## Under contention
 

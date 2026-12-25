@@ -15,7 +15,8 @@ historical context, not public releases or public repository history.
 
 - `conduit listen` resumes interrupted ingress runs at startup and on each
   sweep. This needs a matching flow name and path in the active allowlist
-  and delegated cgroup v2. It alerts once on refusal or after three interrupted resumes
+  and either delegated cgroup v2 or proof that PID 1 started after the
+  dead driver. It alerts once on refusal or after three interrupted resumes
   without a completed station. `conduit run status` shows recovery progress
   and the manual command when needed (#221, #46, #49).
 

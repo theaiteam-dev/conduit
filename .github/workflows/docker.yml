@@ -13,6 +13,7 @@ on:
       - "docker-compose*.yml"
       - ".github/workflows/docker.yml"
       - "scripts/run-as-container-test.sh"
+      - "scripts/test-container-restart.sh"
   push:
     branches: [main]
   workflow_dispatch:
@@ -83,6 +84,9 @@ jobs:
 
       - name: Run the run_as tests in the engine image
         run: scripts/run-as-container-test.sh
+
+      - name: Recover after replacing the listener container
+        run: scripts/test-container-restart.sh
 
   triage:
     name: Build triage flow image

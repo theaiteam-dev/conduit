@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { ConduitDB } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
-import { acquireRunLease, isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness, type RunLeaseHolder } from './run-lock';
+import { acquireRunLease, initStartedAfterHolder, isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness, type RunLeaseHolder } from './run-lock';
 
 export const RESUME_LIMIT = 3;
 
@@ -41,13 +41,25 @@ export function resetResumeAttempts(state: Database, runId: string): void {
  * its flow. Check the reservation and take the lease under one write lock.
  * A manual resume clears the limit only once it owns the run.
  */
-export function acquireResumeLease(db: ConduitDB, runId: string, now: number, version: number, claim?: string, rebind = false) {
+export function acquireResumeLease(
+  db: ConduitDB, runId: string, now: number, version: number, claim?: string, rebind = false,
+  containment: 'cgroup' | 'process-group' = 'process-group',
+) {
   const state = db.getStateDb();
   return withBusyRetry(() => state.transaction(() => {
     const reservation = parseResumeClaim(claim ?? null);
-    if (claim !== undefined && (!reservation ||
-        !state.query('SELECT 1 FROM runs WHERE run_id = ? AND resume_claim = ?').get(runId, claim))) {
-      return null;
+    if (claim !== undefined) {
+      const row = state.query(`
+        SELECT holder_pid AS holderPid, holder_start_time AS holderStartTime, holder_clock AS clock
+        FROM runs WHERE run_id = ? AND resume_claim = ?
+      `).get(runId, claim) as { holderPid: number | null; holderStartTime: number | null; clock: string | null } | null;
+      if (!reservation || !row) return null;
+      if (row.holderPid !== null) {
+        if (isLeaseHolderAlive({ holderPid: row.holderPid, holderStartTime: row.holderStartTime })) return null;
+        if (containment === 'process-group' && !initStartedAfterHolder(row.holderStartTime, row.clock)) {
+          return { acquired: false as const, unsafe: true };
+        }
+      }
     }
     // Recheck after the CLI preflight in case a concurrent rebind won.
     const pinned = runFlowVersion(db, runId);

@@ -813,13 +813,23 @@ an explicit decision to rebind. The listener never passes `--rebind`.
 An older run without its own flow version needs a manual resume because
 another flow could have written the shared pin.
 
-With delegated cgroup v2 containment, the new driver sweeps stale station
-cgroups before dispatch. It kills leftover processes from the dead driver.
-The process-group fallback cannot find a dead driver's surviving commands.
-On those hosts the replacement driver refuses automatic recovery before
-reclaiming a card. The listener stops and alerts once. Stop any surviving
-commands and check their effects before a manual resume. See
-`conduit doctor` for the active containment mode.
+Use [one active PID namespace per state database](./single-host-concurrency.md#explicit-non-goals).
+Stop the old container before attaching its volume to a replacement.
+With delegated cgroup v2, the new driver sweeps stale station cgroups
+before dispatch. It kills leftover processes from the dead driver.
+
+With process groups, the driver can recover after a container restart
+if PID 1 started strictly after the dead driver. Linux kills the remaining
+processes when the old PID namespace loses PID 1. Restarting just the
+listener leaves PID 1 in place, so a station could still be running.
+
+The driver compares Linux start ticks against the saved lease. It
+requires the same host boot ID, time namespace and boot epoch (`btime`).
+A host reboot, a clock step that changes the boot epoch, missing evidence
+or equal start ticks prevent automatic takeover. Wall time alone cannot
+authorize a resume. On refusal the listener stops and alerts once. Stop
+any surviving commands and check their effects before a manual resume.
+Run `conduit doctor` to see which containment mode is active.
 
 ## Testing
 

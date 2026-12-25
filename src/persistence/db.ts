@@ -233,6 +233,7 @@ CREATE TABLE IF NOT EXISTS runs (
   -- v12 (issue #83): the lease holder's process start time, so a pid the
   -- kernel has handed to another process does not read as the holder.
   holder_start_time INTEGER,
+  holder_clock TEXT,
   flow_version INTEGER,
   resume_attempts INTEGER NOT NULL DEFAULT 0,
   resume_stopped INTEGER NOT NULL DEFAULT 0,
@@ -1137,6 +1138,7 @@ export interface RunInput {
   holder_pid?: number | null;
   lease_acquired_at?: number | null;
   holder_start_time?: number | null;
+  holder_clock?: string | null;
 }
 
 export interface ConduitDB {
@@ -1511,9 +1513,9 @@ class ConduitDBImpl implements ConduitDB {
     return this.stateDb
       .prepare(
         `INSERT INTO runs (run_id, flow, project_root, input_fingerprint, status, outcome,
-                           holder_pid, lease_acquired_at, holder_start_time)
+                           holder_pid, lease_acquired_at, holder_start_time, holder_clock)
          VALUES ($run_id, $flow, $project_root, $input_fingerprint, $status, $outcome,
-                 $holder_pid, $lease_acquired_at, $holder_start_time)${conflictClause}`,
+                 $holder_pid, $lease_acquired_at, $holder_start_time, $holder_clock)${conflictClause}`,
       )
       .run({
         $run_id: run.run_id,
@@ -1525,6 +1527,7 @@ class ConduitDBImpl implements ConduitDB {
         $holder_pid: run.holder_pid ?? null,
         $lease_acquired_at: run.lease_acquired_at ?? null,
         $holder_start_time: run.holder_start_time ?? null,
+        $holder_clock: run.holder_clock ?? null,
       }).changes;
   }
 
@@ -3200,6 +3203,15 @@ export function openConduitDB({
         PRIMARY KEY (flow, station, session_key)
       );
     `);
+  }
+
+  // Early v14 databases can also lack the clock. Never infer it for an old lease.
+  if (!colExists('runs', 'holder_clock')) {
+    try {
+      stateDb.exec('ALTER TABLE runs ADD COLUMN holder_clock TEXT');
+    } catch (err) {
+      if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
+    }
   }
 
   if (user_version >= 2 && user_version < 14) {

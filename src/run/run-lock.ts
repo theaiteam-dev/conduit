@@ -11,7 +11,7 @@
  * This is a single-host advisory lock, not a distributed one — the holder is
  * identified by OS pid and process start time, stored on the run's own row in
  * the `runs` table (columns `holder_pid` / `lease_acquired_at`, schema v8, and
- * `holder_start_time`, schema v12). Acquisition and
+ * `holder_start_time`, schema v12, and `holder_clock`, schema v14). Acquisition and
  * release run inside a single `BEGIN IMMEDIATE` transaction on the state DB,
  * mirroring the linearization idiom in src/dispatch/claim.ts.
  *
@@ -41,6 +41,7 @@
  * dead without proof.
  */
 
+import { readFileSync, readlinkSync } from 'node:fs';
 import type { ConduitDB } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
 import { processStartTime as defaultProcessStartTime } from '../worker/cgroup-containment';
@@ -102,6 +103,39 @@ export function isLeaseHolderAlive(
   if (holder.holderStartTime === null) return true;
   const current = (liveness.processStartTime ?? defaultProcessStartTime)(holder.holderPid);
   return current === undefined || current === holder.holderStartTime;
+}
+
+/**
+ * Start ticks are relative to a boot and can be offset by a Linux time
+ * namespace. Also veto a changed boot epoch (a wall clock step). Never
+ * use wall time to establish which process started first.
+ */
+export function leaseClock(): string | null {
+  try {
+    const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    const time = readlinkSync('/proc/self/ns/time');
+    const epoch = /^btime ([1-9]\d*)$/m.exec(readFileSync('/proc/stat', 'utf8'))?.[1];
+    if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(boot) || !/^time:\[\d+\]$/.test(time) || !epoch) return null;
+    return JSON.stringify([boot, time, epoch]);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Linux kills the rest of a PID namespace when its PID 1 exits. With
+ * one active PID namespace per DB, a strictly newer init proves that
+ * the old station processes cannot still be running.
+ */
+export function initStartedAfterHolder(
+  holderStart: number | null,
+  holderClock: string | null,
+  initStart = defaultProcessStartTime(1) ?? null,
+  clock = leaseClock(),
+): boolean {
+  return clock !== null && clock === holderClock &&
+    holderStart !== null && Number.isSafeInteger(holderStart) && holderStart > 0 &&
+    initStart !== null && Number.isSafeInteger(initStart) && initStart > holderStart;
 }
 
 /**
@@ -180,6 +214,7 @@ export function acquireRunLease(
 ): AcquireRunLeaseResult {
   const stateDb = db.getStateDb();
   const claim = leaseClaimFor(pid, now, liveness.processStartTime);
+  const clock = leaseClock();
 
   return withBusyRetry(() =>
     stateDb
@@ -192,10 +227,10 @@ export function acquireRunLease(
 
         stateDb
           .prepare(
-            `UPDATE runs SET holder_pid = $pid, lease_acquired_at = $now, holder_start_time = $start_time
+            `UPDATE runs SET holder_pid = $pid, lease_acquired_at = $now, holder_start_time = $start_time, holder_clock = $clock
              WHERE run_id = $run_id`,
           )
-          .run({ $pid: claim.pid, $now: claim.acquiredAt, $start_time: claim.startTime, $run_id: runId });
+          .run({ $pid: claim.pid, $now: claim.acquiredAt, $start_time: claim.startTime, $clock: clock, $run_id: runId });
 
         return { acquired: true };
       })
@@ -228,7 +263,7 @@ export function releaseRunLease(db: ConduitDB, runId: string, pid: number): bool
     withBusyRetry(() =>
       stateDb
         .prepare(
-          `UPDATE runs SET holder_pid = NULL, lease_acquired_at = NULL, holder_start_time = NULL
+          `UPDATE runs SET holder_pid = NULL, lease_acquired_at = NULL, holder_start_time = NULL, holder_clock = NULL
            WHERE run_id = $run_id AND holder_pid = $pid`,
         )
         .run({ $run_id: runId, $pid: pid }),

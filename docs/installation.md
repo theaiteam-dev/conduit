@@ -599,9 +599,16 @@ may only have a shared version pin. Check the flow and resume those runs
 manually to establish their per-run versions.
 
 For automatic interruption recovery, keep the recorded flow name and
-path in the listener allowlist. Check `conduit doctor` for delegated
-cgroup v2. On a process-group host the listener stops and alerts.
-Check for surviving station processes and stop them before resuming by hand.
+path in the listener allowlist. Use [one active PID namespace per state
+database](./single-host-concurrency.md#explicit-non-goals). Check
+`conduit doctor` for delegated cgroup v2. With the default Docker or
+Podman process groups, stop the old container before starting another
+with its state volume. The listener can recover if the new PID 1 started
+after the dead driver on the same boot and time namespace. Restarting
+only the listener leaves PID 1 unchanged. A host reboot, a changed boot
+epoch or unreadable start times also prevent this comparison. On refusal
+the listener alerts once. Check for surviving station processes and stop
+them before resuming by hand.
 
 If a child needs review, the parent status reads `held`. This includes
 a child that halted with unfinished work and released its lease before

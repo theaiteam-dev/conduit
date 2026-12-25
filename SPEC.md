@@ -686,11 +686,21 @@ qualifies when its recorded lease holder is dead, regardless of run status.
 Check PID and process start time where available. A `failed` event needs the
 same recorded dead holder. The original flow name and path must match
 a binding that passed validation at this boot. Refuse automatic recovery
-if the binding is missing or the replacement driver has only process
-groups for containment. A clean halt that released its lease stays
-stopped for manual review. Require unfinished cards,
-no held card and no recorded park. If all work waits on rate limits, wait
-until the first release. A launch that seeded no card stays under the
+if the binding is missing.
+
+Use [one active PID namespace per state database](docs/single-host-concurrency.md#explicit-non-goals).
+With delegated cgroup v2, sweep the dead driver's station cgroups before
+dispatch. With process groups, recover only if the current PID 1 started
+strictly after the dead driver. Linux ends all remaining processes when
+the namespace loses PID 1. Record the clock identity with each lease.
+Compare start ticks only on the same boot, in the same time namespace
+and with an unchanged boot epoch. Never infer ordering from wall time.
+Refuse and alert once if the evidence is missing or inconclusive.
+Check the holder under the same write lock used to take the lease.
+
+A clean halt that released its lease stays stopped for manual review.
+Require unfinished cards, no held card and no recorded park.
+If all work waits on rate limits, wait until the first release. A launch that seeded no card stays under the
 launch retry cap. Only the parent drives a subflow child. If child recovery
 is refused or leaves a pending effect on hold, hold the parent too. A new
 child attempt would lose the original child's outbox protection. Wait for a
@@ -1389,7 +1399,7 @@ write-lock contention at batch scale (rev-1 M1).
 | `station_outputs` | checkpointed typed output per `(card, station, attempt)` + **binding stamp** (§5) |
 | `outbox` | effectful-side-effect intent log + idempotency keys (§5) |
 | `active_workers` | claimed slots + **heartbeat lease** (`lease_until`) (§9, rev-1 H8) |
-| `runs` | per-run lease, workspace, flow version, status, outcome and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
+| `runs` | per-run lease including clock identity (`holder_clock`), workspace, flow version, status, outcome and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
 | `resume_notices` | pending operator notifications for stopped recoveries |
 | `subflow_holds` | child run and attempt that a held parent must recheck |
 | `ingress_events` | ingress dedup log and launch ledger, keyed on `event_id` — prevents a listener restart from re-triggering billed runs (§4A). Each row also carries `spawn_state` (`accepted`, `spawned`, `failed`; for keyed runs, `coalesced` into a pending pass or `refused`), `spawn_attempts`, and the attribution the re-drive relaunches from (`flow_id`, `flow_path`, `run_id`, `substrate_json`). Only `accepted` and `failed` rows below the launch cap can retry a launch. For seeded runs with a dead recorded holder, `spawned` and `failed` events use the separate resume limit (§4A, Interrupted runs). |

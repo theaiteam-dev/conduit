@@ -65,7 +65,8 @@ test('v13 migration preserves a dead lease and starts the run with three resumes
   seed('a');
   db.close();
   const raw = new Database(paths().stateDbPath);
-  raw.exec(`ALTER TABLE runs DROP COLUMN resume_attempts;
+  raw.exec(`ALTER TABLE runs DROP COLUMN holder_clock;
+    ALTER TABLE runs DROP COLUMN resume_attempts;
     ALTER TABLE runs DROP COLUMN resume_claim;
     ALTER TABLE runs DROP COLUMN resume_stopped;
     ALTER TABLE runs DROP COLUMN flow_version;
@@ -75,6 +76,7 @@ test('v13 migration preserves a dead lease and starts the run with three resumes
   raw.close();
   deps.db = db = openConduitDB(paths());
   expect(db.getRun('a')?.holder_pid).toBe(2147483647);
+  expect(db.getStateDb().query('SELECT holder_clock FROM runs').get()).toEqual({ holder_clock: null });
   for (const table of ['subflow_holds', 'resume_notices']) {
     expect(db.getStateDb().query('SELECT 1 FROM sqlite_master WHERE name = ?').get(table)).toBeTruthy();
   }
@@ -82,6 +84,22 @@ test('v13 migration preserves a dead lease and starts the run with three resumes
   resumeInterruptedRuns(deps);
   expect(calls).toEqual(['a']);
   expect(attempts('a')).toBe(1);
+});
+
+test('a live driver appearing during containment detection retains its lease', () => {
+  seed('r');
+  const claim = JSON.stringify({ id: 'race', parked: false, holderPid: process.pid, holderStartTime: null });
+  db.getStateDb().query('UPDATE runs SET holder_pid = ?, resume_claim = ?').run(process.pid, claim);
+  expect(acquireResumeLease(db, 'r', now, 1, claim)).toBeNull();
+  expect(db.getRun('r')?.holder_pid).toBe(process.pid);
+});
+
+test('cgroup recovery can take a dead lease with no clock evidence', () => {
+  seed('r');
+  const claim = JSON.stringify({ id: 'cgroup', parked: false, holderPid: process.pid, holderStartTime: null });
+  db.getStateDb().query('UPDATE runs SET resume_claim = ?').run(claim);
+  expect(acquireResumeLease(db, 'r', now, 1, claim, false, 'cgroup')).toEqual({ acquired: true });
+  expect(db.getRun('r')?.holder_pid).toBe(process.pid);
 });
 
 test('skips CLI runs, subflow children, held, parked, finished and unowned runs', () => {

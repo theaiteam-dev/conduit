@@ -2087,12 +2087,12 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     // live driving process. Fail fast (no wait/poll) on conflict.
     // A dead driver may have left a station running. Resolve containment
     // in the replacement process before reclaiming any of its work.
-    if (listenerClaim && peekRunLeaseHolder(deps.db, runId)) {
-      if (hasLiveDriver(deps.db, runId)) return EXIT_RUN_LEASE_CONFLICT;
-      const containment = await (deps.containment ?? resolveContainment)();
-      if (containment.mechanism !== 'cgroup') return EXIT_RESUME_NO_CONTAINMENT;
-    }
-    const leaseResult = acquireResumeLease(deps.db, runId, deps.now(), result.flow.version, listenerClaim, hasRebind);
+    const containment = listenerClaim && peekRunLeaseHolder(deps.db, runId)
+      ? await (deps.containment ?? resolveContainment)() : undefined;
+    const leaseResult = acquireResumeLease(
+      deps.db, runId, deps.now(), result.flow.version, listenerClaim, hasRebind, containment?.mechanism,
+    );
+    if (leaseResult && 'unsafe' in leaseResult) return EXIT_RESUME_NO_CONTAINMENT;
     if (leaseResult && 'pinned' in leaseResult) return versionMismatch(leaseResult.pinned);
     if (leaseResult === null || (listenerClaim && !leaseResult.acquired)) return EXIT_RUN_LEASE_CONFLICT;
     if (!leaseResult.acquired) {
@@ -3404,7 +3404,7 @@ export function buildProductionDeps(): CliDeps {
         if (hasLiveDriver(db, runId)) return false;
         return state.query(`
           UPDATE runs SET status = 'done', outcome = 'complete',
-            holder_pid = NULL, holder_start_time = NULL, lease_acquired_at = NULL
+            holder_pid = NULL, holder_start_time = NULL, holder_clock = NULL, lease_acquired_at = NULL
           WHERE run_id = ? AND input_fingerprint = ?
             AND EXISTS (SELECT 1 FROM cards WHERE run_id = ?)
             AND NOT EXISTS (SELECT 1 FROM cards WHERE run_id = ? AND (lane != 'done' OR status != 'complete'))

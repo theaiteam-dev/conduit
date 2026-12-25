@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
-import { acquireRunLease, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive } from './run-lock';
+import { acquireRunLease, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive, initStartedAfterHolder } from './run-lock';
 
 let dir: string;
 let db: ConduitDB;
@@ -38,6 +38,35 @@ afterEach(() => {
     /* ignore */
   }
   rmSync(dir, { recursive: true, force: true });
+});
+
+describe('process-group recovery', () => {
+  const clock = JSON.stringify(['boot-a', 'time:[1]', '1000']);
+
+  it('requires PID 1 to start strictly after the driver on the same clock', () => {
+    expect(initStartedAfterHolder(20, clock, 21, clock)).toBe(true);
+    expect(initStartedAfterHolder(20, clock, 20, clock)).toBe(false);
+    expect(initStartedAfterHolder(20, clock, 19, clock)).toBe(false);
+  });
+
+  it('refuses a different boot, time namespace or boot epoch even with larger ticks', () => {
+    for (const current of [
+      ['boot-b', 'time:[1]', '1000'],
+      ['boot-a', 'time:[2]', '1000'],
+      ['boot-a', 'time:[1]', '999'],
+      ['boot-a', 'time:[1]', '1001'],
+    ]) expect(initStartedAfterHolder(20, clock, 30, JSON.stringify(current))).toBe(false);
+  });
+
+  it('refuses missing clock evidence and unreadable or unsafe ticks', () => {
+    expect(initStartedAfterHolder(20, null, 30, clock)).toBe(false);
+    expect(initStartedAfterHolder(20, clock, 30, null)).toBe(false);
+    expect(initStartedAfterHolder(20, null, 30, null)).toBe(false);
+    for (const missing of [null, 0, -1, NaN, 1.5, 2 ** 53]) {
+      expect(initStartedAfterHolder(missing, clock, 30, clock)).toBe(false);
+      expect(initStartedAfterHolder(1, clock, missing, clock)).toBe(false);
+    }
+  });
 });
 
 describe('acquireRunLease', () => {

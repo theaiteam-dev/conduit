@@ -513,7 +513,7 @@ stations:
   }
 });
 
-it('a listener cannot reclaim a dead driver on a process-group host', async () => {
+it('a listener needs restart evidence to reclaim a dead driver with process groups', async () => {
   seedRun('orphan');
   seedInFlightCard('orphan', 'c');
   const claim = JSON.stringify({ id: 'cleanup', parked: false, holderPid: process.pid, holderStartTime: null });
@@ -525,6 +525,7 @@ it('a listener cannot reclaim a dead driver on a process-group host', async () =
     expect(await main(['resume', flowPath, '--run', 'orphan'], deps)).toBe(5);
     expect(db.getCard('orphan', 'c')?.status).toBe('working');
     expect(db.getRun('orphan')?.holder_pid).toBe(2147483647);
+    // A manual resume still works after the operator checks the old commands.
     expect(await main(['resume', flowPath, '--run', 'orphan'], deps)).toBe(0);
     expect(db.getCard('orphan', 'c')?.status).toBe('interrupted');
   } finally {
