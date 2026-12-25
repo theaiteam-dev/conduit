@@ -110,11 +110,11 @@ that produced it, is a liability, not a feature.
 Learning needs to connect an *outcome* to the *decisions that caused it*. That's two joins,
 meeting on a stable asset ID:
 
-1. **Attribution — `outcome ↔ asset`.** Which asset earned which result. This is the **only
-   piece that can't be backfilled** (SPEC §13). The stable ID supplied by the
-   assembly worker must survive *every* downstream hop (asset → Meta CSV / UTM → ad
-   platform → reporting export → back in). Lose it anywhere and you can join nothing — which
-   is why tagging is "insurance to take now" even though the loop is deferred.
+1. **Attribution — `outcome ↔ asset`.** Which asset earned which result. Have the
+   assembly worker include a stable asset ID in the CSV or tracking parameters
+   from the first export. Verify that the same ID survives every step through
+   the ad platform, reporting export and reimport. Attribution is **the only
+   one of these two joins you cannot backfill** if the ID is lost (SPEC §13).
 2. **Provenance — `asset ↔ decisions`.** Which prompt version, rubric, model, and skill
    produced the asset. This already lives in the journal's chain-of-custody (`work_summaries`,
    per-station attribution; SPEC §11) — no new infra.
