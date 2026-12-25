@@ -13,6 +13,10 @@ historical context, not public releases or public repository history.
 
 ## [2.2.0] - 2026-12-25
 
+**Before upgrading:** stop every process that uses the state DB, back it up, and
+upgrade them together. This release migrates the state DB to schema version 14,
+and 2.1.0 cannot open it afterwards. Rolling back means restoring the backup.
+
 ### Added
 
 - `conduit listen` resumes interrupted ingress runs at startup and on each
@@ -69,9 +73,43 @@ historical context, not public releases or public repository history.
   `conduit doctor <flow>` reports it. `conduit explain` shows the key. The
   station can become any user and must drop both before it starts anything
   untrusted. See docs/harness-containment.md.
+- An `agent-sdk` station can return its result as validated data by listing
+  `StructuredOutput` in `worker.tools`. The engine checks the result against
+  `output_schema.fields` and writes the first declared output, so the station
+  needs no `Write` grant for it
+  ([#207](https://github.com/theaiteam-dev/conduit/pull/207)). See
+  docs/agent-sdk-structured-output.md.
+- The `agent-sdk` tool gate accepts Git rules for single subcommands, such as
+  `Bash(git status:*)`. They take precedence over a broad `Bash(git)` grant.
+  Stations with only broad rules behave as before
+  ([#210](https://github.com/theaiteam-dev/conduit/issues/210)). See
+  docs/git-subcommand-policy.md.
+- An `agent-sdk` station under `run_as` can use a service started for each
+  invocation. Register it in `CONDUIT_HARNESS_AGENT_SDK_SERVICES` and select it
+  with `worker.service`
+  ([#211](https://github.com/theaiteam-dev/conduit/issues/211)). See
+  docs/harness-adapter-registration.md.
+- `conduit explain` draws a flow that names a shipped harness adapter the
+  environment does not register. `run`, `resume` and `doctor` still require
+  registration ([#171](https://github.com/theaiteam-dev/conduit/pull/171)).
 
 ### Changed
 
+- `budgets.run.max_tokens` and `budgets.per_wave.max_tokens` now count cache
+  reads and cache creation at a weight for the adapter that billed the call,
+  instead of counting every token at 1: `claude-headless` and `agent-sdk`
+  count cache reads at 0.1 and cache creation at 2, `codex-exec` and
+  `codex-app-server` at 0.5 and 1, and other adapters at 1. A cache-heavy run
+  that tripped its budget before may now finish under it. A flow can set
+  `budgets.token_weights.cache_read` (0 to 1) or `.cache_creation` (0 to 2)
+  to override a class for every adapter; `cache_read: 1, cache_creation: 1`
+  restores the old count. `conduit run status` prints the budget figure beside
+  the raw one when they differ. See ADR-0014
+  ([#125](https://github.com/theaiteam-dev/conduit/issues/125)).
+- The loader rejects `kind: agentic` with `RETIRED_WORKER_KIND`. The in-kernel
+  tool loop was never built, so a flow that used it loaded and then stalled.
+  Use `kind: harness` with an adapter
+  ([#175](https://github.com/theaiteam-dev/conduit/pull/175)).
 - **Behaviour change for deployments that grant the kernel `CAP_SETUID` and
   `CAP_SETGID`.** Since #184 (`run_as`, issue #181) the kernel takes both out
   of its ambient set at start, so no child inherits them. A deterministic
@@ -111,26 +149,10 @@ historical context, not public releases or public repository history.
   ([#156](https://github.com/theaiteam-dev/conduit/issues/156)). The OpenAI
   adapter reads `usage.prompt_tokens_details.cached_tokens`, or the
   `fireworks-cached-prompt-tokens` header when the body has no figure, and
-  `ModelResponse` gains `cacheReadInputTokens`. By default a call with a split
-  spends what it did without one; a flow that sets
-  `budgets.token_weights.cache_read` below 1 counts its cache reads at that
-  weight (see the #125 entry below). `conduit run status` prints a
+  `ModelResponse` gains `cacheReadInputTokens`. Budgets are unchanged: a call
+  with a split spends what it did without one. `conduit run status` prints a
   cache-reads section for harness and transform spans, and `conduit journal
   inspect` appends the split to each span line that has one.
-
-### Changed
-
-- `budgets.run.max_tokens` and `budgets.per_wave.max_tokens` now count cache
-  reads and cache creation at a weight for the adapter that billed the call,
-  instead of counting every token at 1: `claude-headless` and `agent-sdk`
-  count cache reads at 0.1 and cache creation at 2, `codex-exec` and
-  `codex-app-server` at 0.5 and 1, and other adapters at 1. A cache-heavy run
-  that tripped its budget before may now finish under it. A flow can set
-  `budgets.token_weights.cache_read` (0 to 1) or `.cache_creation` (0 to 2)
-  to override a class for every adapter; `cache_read: 1, cache_creation: 1`
-  restores the old count. `conduit run status` prints the budget figure beside
-  the raw one when they differ. See ADR-0014
-  ([#125](https://github.com/theaiteam-dev/conduit/issues/125)).
 
 ## [2.0.0] - 2026-10-16
 
