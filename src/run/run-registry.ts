@@ -101,7 +101,7 @@ export function registerRun(
             .prepare(
               `UPDATE runs SET flow = $flow, project_root = $project_root, input_fingerprint = $fingerprint,
                  status = 'running', outcome = NULL,
-                 holder_pid = $pid, lease_acquired_at = $acquired_at, holder_start_time = $start_time, holder_clock = $clock
+                 holder_pid = $pid, lease_acquired_at = $acquired_at, holder_start_time = $start_time, holder_clock = $clock, holder_cgroup = NULL
                WHERE run_id = $run_id`,
             )
             .run({

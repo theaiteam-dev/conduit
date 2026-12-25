@@ -127,6 +127,35 @@ async function appendPass(flowPath: string, deps: CliDeps, input = '{"n":2}'): P
   return main(['run', flowPath, '--run-id', RUN, '--input-inline', input, '--append-pass'], deps);
 }
 
+it('publishes a clean halt and lease release together', async () => {
+  db.getStateDb().exec(`
+    CREATE TRIGGER require_verdict BEFORE UPDATE OF holder_pid ON runs
+    WHEN NEW.holder_pid IS NULL AND NEW.outcome IS NOT 'halted'
+    BEGIN SELECT RAISE(ABORT, 'lease released before verdict'); END
+  `);
+  expect(await runPass1(writeFlow(), makeDeps())).toBe(1);
+  expect(db.getRun(RUN)).toMatchObject({ holder_pid: null, status: 'halted', outcome: 'halted' });
+});
+
+it('blocks automatic recovery of a deliberate halt when lease release fails', async () => {
+  db.getStateDb().exec(`
+    CREATE TRIGGER fail_release BEFORE UPDATE OF holder_pid ON runs
+    WHEN NEW.holder_pid IS NULL BEGIN SELECT RAISE(ABORT, 'release failed'); END
+  `);
+  expect(await runPass1(writeFlow(), makeDeps())).toBe(1);
+  expect(db.getRun(RUN)).toMatchObject({ holder_pid: process.pid, status: 'halted', outcome: 'halted' });
+  expect(db.getStateDb().query('SELECT resume_stopped FROM runs').get()).toEqual({ resume_stopped: 1 });
+  expect(io.errors.join(' ')).toContain('release failed');
+});
+
+it('does not overwrite a replacement driver on exit', async () => {
+  const deps = makeDeps({ runEngine: async () => {
+    db.getStateDb().exec("UPDATE runs SET holder_pid = 123456, status = 'running', outcome = NULL");
+  } });
+  await runPass1(writeFlow(), deps);
+  expect(db.getRun(RUN)).toMatchObject({ holder_pid: 123456, status: 'running', outcome: null });
+});
+
 describe('conduit run --append-pass: happy path', () => {
   it('seeds entry-<run>-p2, rewrites the seed, drives the engine, and records the run done', async () => {
     const flowPath = writeFlow();
@@ -650,24 +679,27 @@ describe('conduit resume: a run that has taken passes spends from one budget', (
     expect(engine.calls[2]!.budgetMaxTokens).toBe(300);
   });
 
-  it('marks a repaired child as already included in the remaining pass allowance', async () => {
+  it('tracks the exact child spend included in the pass allowance before a repair finishes', async () => {
     const flowPath = writeFlow(300);
     const engine = completingEngine();
     const deps = makeDeps({ runEngine: engine.runEngine, runSubflow: async () => ({ outcome: 'done', tokens: 200 }) });
     await haltedPass2(flowPath, deps);
-    db.insertRun({ run_id: 'child', status: 'done', outcome: 'complete', input_fingerprint: 'fp', flow: 'child.yaml' });
+    db.insertRun({ run_id: 'child', status: 'running', input_fingerprint: 'fp', flow: 'child.yaml' });
     db.appendJournalSpan({ runId: RUN, cardId: `entry-${RUN}-p2`, station: 'call', attempt: 0,
       name: 'call.subflow', adapter: 'subflow:child.yaml', attributes: { child_run_id: 'child' },
       usage: { model: '', inputTokens: 100, outputTokens: 0, costUsd: 0 } });
     db.appendJournalSpan({ runId: 'child', cardId: 'c', station: 'draft', attempt: 0, name: 'draft.transform',
-      usage: { model: 'm', inputTokens: 200, outputTokens: 0, costUsd: 0 } });
+      usage: { model: 'm', inputTokens: 100, outputTokens: 0, costUsd: 0 } });
 
     expect(await main(['resume', '--run', RUN, flowPath], deps)).toBe(0);
     const resumed = engine.calls[2]!;
-    expect(resumed.budgetMaxTokens).toBe(100);
+    expect(resumed.budgetMaxTokens).toBe(200);
+    db.appendJournalSpan({ runId: 'child', cardId: 'c', station: 'finish', attempt: 0, name: 'finish.transform',
+      usage: { model: 'm', inputTokens: 100, outputTokens: 0, costUsd: 0 } });
+    db.getStateDb().exec("UPDATE runs SET status = 'done', outcome = 'complete' WHERE run_id = 'child'");
     const report = await resumed.runSubflow!({ flowPath: 'child.yaml', projectRoot: flowRoot, runId: 'child',
       parentRunId: RUN, parentStation: 'call' });
-    expect(report).toMatchObject({ tokens: 200, alreadyCounted: true });
+    expect(report).toMatchObject({ tokens: 200, deductedTokens: 100 });
   });
 
   it('deducts prior child usage from its own ceiling before accepting a parent allowance', async () => {

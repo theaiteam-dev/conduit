@@ -111,5 +111,58 @@ wait_for status_contains 'stopped trying'
 sleep 1
 alerts=$(docker logs "$container" 2>&1 | grep '\[ingress alert\]')
 test "$(printf '%s\n' "$alerts" | wc -l)" -eq 1
-printf '%s\n' "$alerts" | grep -q 'Process groups cannot confirm station cleanup'
+printf '%s\n' "$alerts" | grep -q 'Cannot confirm station cleanup for the previous driver'
 test "$(docker exec "$container" cat /data/calls)" = xxx
+
+# Manually resuming a parent must not authorize replay of an interrupted
+# child in the same PID namespace. The original child station is still alive.
+# Reap the orphaned child driver so the PID probe sees its exit.
+docker rm -f "$container" >/dev/null
+container=$(docker run --init -d -v "$volume:/data" -e CONDUIT_PROJECT_ROOT=/data \
+  -e CONDUIT_API_KEY=fake -e CONDUIT_BASE_URL=http://127.0.0.1:9 --entrypoint sleep "$image" 90)
+docker exec -i "$container" sh <<'SETUP'
+cd /data
+cat >parent.yaml <<'FLOW'
+flow: parent
+project_root: .
+flow_version: 1
+terminal_lanes: [done, scrap, hold]
+stations:
+  - id: call
+    worker: { kind: subflow, flow: ./child.yaml }
+    inputs: [delivery.txt]
+    outputs: []
+    next: done
+FLOW
+cat >child.yaml <<'FLOW'
+flow: child
+project_root: .
+flow_version: 1
+terminal_lanes: [done, scrap, hold]
+stations:
+  - id: work
+    worker: { kind: deterministic, role: work, command: /bin/sh, args: ["child.sh"] }
+    inputs: [seed.txt]
+    outputs: []
+    wip: 1
+    next: done
+security:
+  bash: { allow: [/bin/sh], deny_shell_metachars: true }
+  network_egress: deny
+FLOW
+cat >child.sh <<'STATION'
+printf x >>child-calls
+if [ ! -e child-driver ]; then
+  echo "$PPID" >child-driver
+  sleep 120
+fi
+STATION
+SETUP
+docker exec -d "$container" sh -c 'echo $$ >/data/parent-driver; exec bun src/cli/main.ts run /data/parent.yaml --run-id parent --input-inline data >/data/parent-log 2>&1'
+wait_for docker exec "$container" test -s /data/child-driver
+docker exec "$container" sh -c 'kill -9 "$(cat /data/parent-driver)" "$(cat /data/child-driver)"'
+wait_for docker exec "$container" sh -c 'test ! -d /proc/"$(cat /data/child-driver)" && test ! -d /proc/"$(cat /data/parent-driver)"'
+docker exec "$container" timeout 15 bun src/cli/main.ts resume /data/parent.yaml --run parent
+run=parent
+status_contains 'held (1 held card'
+test "$(docker exec "$container" cat /data/child-calls)" = x

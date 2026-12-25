@@ -762,15 +762,16 @@ listener retries the launch under the usual cap. After launch it checks
 the run lease at startup and on every sweep. A driver can outlive the
 listener. The listener compares both PID and process start time where
 available, so it can distinguish a surviving driver from a reused PID.
-Older leases can lack a start time. A live PID still protects such a
-lease. A wall clock adjustment can make the lease look older than the
+Older leases can lack a start time. A live PID protects such a lease
+unless the boot IDs prove a reboot. A wall clock adjustment can make the lease look older than the
 current boot, so its timestamp alone cannot establish a crash.
 
 A `spawned` event needs a flow path, a dead recorded holder and unfinished
 cards. The stored run status can still be `running` or `halted`. Older
 listeners may have marked the event `failed` when only the driver died.
 Those runs need the same evidence of a dead holder. A clean budget halt
-releases its lease and waits for manual review. A held card waits
+records its verdict and releases its lease in one write. If the release
+fails, the driver tries to record a stop for manual review. A held card waits
 for a person. A recorded park follows the parked sweep. If the driver died
 during a rate limit wait, recovery waits until the first `release_at`
 when all remaining work depends on a gate. CLI runs and subflow children
@@ -782,8 +783,11 @@ done before the crash, the parent uses that result. A parked child keeps
 its own gate. Check any held child, finish it, then resume the parent by
 hand. Only completion of that exact child releases the dependency.
 The parent checks the child fingerprint before accepting its result.
-The child keeps its remaining budget. A parent counts each child's
-cumulative spend once, including after manual repair.
+The parent reserves a separate resume for the child. The child checks
+containment even when you resumed the parent by hand. During child
+recovery each flow keeps its own token weights and ceiling. A parent
+counts a child's cumulative spend once, including any new spend during
+manual repair.
 
 The listener reserves each attempt in the state DB before spawning.
 The child verifies that reservation when it takes the run lease. This
@@ -791,6 +795,12 @@ also applies to parks and human replies. Human replies spend no attempt.
 A Slack reply still records the selection if recovery has stopped or reached
 its limit. It leaves the run for manual review. Check the `slack-hitl-reply`
 log for the manual command or a notice that a driver is already active.
+If the reply arrives during a run or another resume, the listener keeps
+the request in the state database. After the driver exits, a sweep resumes
+the run only if that card still waits at the same station and attempt.
+The flow name and path must still match the allowlist. A listener restart
+preserves the request. A reply that arrived after the driver's final poll
+does not count as a refusal when that driver exits.
 If the reply process dies before it takes a lease and no driver can
 recover the selection, the log records `spawn_failed` and the command.
 The final attempt remains pending while the reservation is live. The
@@ -813,21 +823,25 @@ an explicit decision to rebind. The listener never passes `--rebind`.
 An older run without its own flow version needs a manual resume because
 another flow could have written the shared pin.
 
-Use [one active PID namespace per state database](./single-host-concurrency.md#explicit-non-goals).
+Keep each state database on [one host with one active PID namespace](./single-host-concurrency.md#explicit-non-goals).
 Stop the old container before attaching its volume to a replacement.
 With delegated cgroup v2, the new driver sweeps stale station cgroups
-before dispatch. It kills leftover processes from the dead driver.
+before dispatch. This requires the same cgroup parent directory. Gaining
+cgroup access cannot clean up a command started with process groups.
 
-With process groups, the driver can recover after a container restart
-if PID 1 started strictly after the dead driver. Linux kills the remaining
-processes when the old PID namespace loses PID 1. Restarting just the
-listener leaves PID 1 in place, so a station could still be running.
+With process groups or a changed or unknown cgroup parent, the driver
+checks for a restart. Two valid, different Linux boot IDs prove the host
+rebooted. All earlier processes are gone, even if their PIDs were reused.
+On the same boot, PID 1 must have started strictly after the dead driver.
+Linux kills the remaining processes when the old PID namespace loses PID 1.
+Restarting just the listener leaves PID 1 in place, so a station could
+still be running.
 
-The driver compares Linux start ticks against the saved lease. It
-requires the same host boot ID, time namespace and boot epoch (`btime`).
-A host reboot, a clock step that changes the boot epoch, missing evidence
-or equal start ticks prevent automatic takeover. Wall time alone cannot
-authorize a resume. On refusal the listener stops and alerts once. Stop
+The driver refuses this restart check if either boot ID is missing or
+invalid. On the same boot it compares Linux start ticks only if the time
+namespace and boot epoch (`btime`) match. A clock step that changes the
+epoch, missing evidence or equal ticks prevent takeover. Wall time alone
+cannot authorize a resume. On refusal the listener alerts once. Stop
 any surviving commands and check their effects before a manual resume.
 Run `conduit doctor` to see which containment mode is active.
 

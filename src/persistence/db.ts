@@ -234,6 +234,7 @@ CREATE TABLE IF NOT EXISTS runs (
   -- kernel has handed to another process does not read as the holder.
   holder_start_time INTEGER,
   holder_clock TEXT,
+  holder_cgroup TEXT,
   flow_version INTEGER,
   resume_attempts INTEGER NOT NULL DEFAULT 0,
   resume_stopped INTEGER NOT NULL DEFAULT 0,
@@ -423,6 +424,11 @@ CREATE INDEX IF NOT EXISTS idx_card_log_card ON card_log(card_id);
 -- to the single-column index plus a run_id filter. Additive — the single-column
 -- indexes above are kept for any plain card_id-only lookups.
 CREATE INDEX IF NOT EXISTS idx_journal_run_card ON journal(run_id, card_id);
+-- CURRENT_USAGE looks for later cumulative reports of this exact child.
+-- SQLite stores rowid last in this index, so the final range is ordered.
+CREATE INDEX IF NOT EXISTS idx_journal_subflow_child
+  ON journal(run_id, json_extract(attributes_json, '$.child_run_id'))
+  WHERE adapter GLOB 'subflow:*';
 CREATE INDEX IF NOT EXISTS idx_card_log_run_card ON card_log(run_id, card_id);
 CREATE INDEX IF NOT EXISTS idx_card_log_hitl_reason ON card_log(reason) WHERE kind = 'terminal';
 CREATE INDEX IF NOT EXISTS idx_journal_hitl_ask ON journal(name, json_extract(attributes_json, '$.ts')) WHERE name = 'hitl.ask';
@@ -2264,7 +2270,7 @@ class ConduitDBImpl implements ConduitDB {
       .prepare(
         `SELECT flow_path FROM ingress_events
          WHERE run_id = $run_id AND flow_path IS NOT NULL
-         ORDER BY received_at DESC LIMIT 1`,
+         ORDER BY received_at DESC, rowid DESC LIMIT 1`,
       )
       .get({ $run_id: runId }) as { flow_path: string } | null;
     return row?.flow_path ?? null;
@@ -2663,6 +2669,7 @@ class ConduitDBImpl implements ConduitDB {
         this.stateDb.prepare('DELETE FROM checkpoints WHERE run_id = $r').run({ $r: runId });
       }
       this.stateDb.prepare('DELETE FROM active_workers WHERE run_id = $r').run({ $r: runId });
+      this.stateDb.prepare('DELETE FROM pending_hitl_resumes WHERE run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM resume_notices WHERE run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM subflow_holds WHERE run_id = $r OR child_run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM runs WHERE run_id = $r').run({ $r: runId });
@@ -3205,10 +3212,11 @@ export function openConduitDB({
     `);
   }
 
-  // Early v14 databases can also lack the clock. Never infer it for an old lease.
-  if (!colExists('runs', 'holder_clock')) {
+  // Early v14 databases can also lack this evidence. Never infer it for an old lease.
+  for (const column of ['holder_clock', 'holder_cgroup']) {
+    if (colExists('runs', column)) continue;
     try {
-      stateDb.exec('ALTER TABLE runs ADD COLUMN holder_clock TEXT');
+      stateDb.exec(`ALTER TABLE runs ADD COLUMN ${column} TEXT`);
     } catch (err) {
       if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
     }
@@ -3240,6 +3248,10 @@ export function openConduitDB({
     CREATE TABLE IF NOT EXISTS subflow_holds (
       run_id TEXT NOT NULL, card_id TEXT NOT NULL, station TEXT NOT NULL,
       child_run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+      PRIMARY KEY (run_id, card_id)
+    );
+    CREATE TABLE IF NOT EXISTS pending_hitl_resumes (
+      run_id TEXT NOT NULL, card_id TEXT NOT NULL, station TEXT NOT NULL, attempt INTEGER NOT NULL,
       PRIMARY KEY (run_id, card_id)
     );
     CREATE TABLE IF NOT EXISTS resume_notices (

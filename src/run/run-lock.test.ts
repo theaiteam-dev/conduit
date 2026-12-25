@@ -41,7 +41,8 @@ afterEach(() => {
 });
 
 describe('process-group recovery', () => {
-  const clock = JSON.stringify(['boot-a', 'time:[1]', '1000']);
+  const boot = '32b1b3c1-cf77-4812-8fa0-4c7260c4c523';
+  const clock = JSON.stringify([boot, 'time:[1]', '1000']);
 
   it('requires PID 1 to start strictly after the driver on the same clock', () => {
     expect(initStartedAfterHolder(20, clock, 21, clock)).toBe(true);
@@ -49,13 +50,32 @@ describe('process-group recovery', () => {
     expect(initStartedAfterHolder(20, clock, 19, clock)).toBe(false);
   });
 
-  it('refuses a different boot, time namespace or boot epoch even with larger ticks', () => {
+  it('accepts another boot independently of time namespaces, epochs and ticks', () => {
+    const next = '8dc3f413-2152-4d81-a09e-36e4b0f975c8';
+    expect(initStartedAfterHolder(90, clock, 1, JSON.stringify([next, 'time:[2]', '2000']))).toBe(true);
+    expect(initStartedAfterHolder(null, clock, null, JSON.stringify([next, null, null]))).toBe(true);
+  });
+
+  it('rejects missing and invalid boot IDs on either side', () => {
+    for (const bad of [null, '', 'garbage', '00000000-0000-0000-0000-000000000000', 2]) {
+      const other = JSON.stringify([bad, 'time:[1]', '1000']);
+      expect(initStartedAfterHolder(20, clock, 30, other)).toBe(false);
+      expect(initStartedAfterHolder(20, other, 30, clock)).toBe(false);
+      expect(initStartedAfterHolder(20, other, 30, other)).toBe(false);
+    }
+    expect(initStartedAfterHolder(20, clock, 30, '{')).toBe(false);
+  });
+
+  it('refuses a different time namespace or boot epoch on the same boot even with larger ticks', () => {
     for (const current of [
-      ['boot-b', 'time:[1]', '1000'],
-      ['boot-a', 'time:[2]', '1000'],
-      ['boot-a', 'time:[1]', '999'],
-      ['boot-a', 'time:[1]', '1001'],
+      [boot, 'time:[2]', '1000'],
+      [boot, 'time:[1]', '999'],
+      [boot, 'time:[1]', '1001'],
+      [boot, null, null],
+      [boot.toUpperCase(), 'time:[1]', '1001'],
     ]) expect(initStartedAfterHolder(20, clock, 30, JSON.stringify(current))).toBe(false);
+    const partial = JSON.stringify([boot, null, null]);
+    expect(initStartedAfterHolder(20, partial, 30, partial)).toBe(false);
   });
 
   it('refuses missing clock evidence and unreadable or unsafe ticks', () => {
@@ -330,12 +350,12 @@ describe('lease holder identity: pid plus start time', () => {
 
   it('acquire records the caller start time, and peek returns it', () => {
     acquireRunLease(db, 'run-a', 111, 1_000, table({ 111: 5_000 }));
-    expect(peekRunLeaseHolder(db, 'run-a')).toEqual({ holderPid: 111, acquiredAt: 1_000, holderStartTime: 5_000 });
+    expect(peekRunLeaseHolder(db, 'run-a')).toMatchObject({ holderPid: 111, acquiredAt: 1_000, holderStartTime: 5_000 });
   });
 
   it('acquire records NULL when the caller start time cannot be read', () => {
     acquireRunLease(db, 'run-a', 111, 1_000, { isPidAlive: () => true, processStartTime: () => undefined });
-    expect(peekRunLeaseHolder(db, 'run-a')).toEqual({ holderPid: 111, acquiredAt: 1_000, holderStartTime: null });
+    expect(peekRunLeaseHolder(db, 'run-a')).toMatchObject({ holderPid: 111, acquiredAt: 1_000, holderStartTime: null });
   });
 
   it('reclaims a lease whose holder pid is alive but now belongs to a different process (pid reuse)', () => {
@@ -343,7 +363,7 @@ describe('lease holder identity: pid plus start time', () => {
     // pid 111 is alive again, but it started later: a new process got the pid.
     const second = acquireRunLease(db, 'run-a', 222, 2_000, table({ 111: 9_999, 222: 7_000 }));
     expect(second).toEqual({ acquired: true });
-    expect(peekRunLeaseHolder(db, 'run-a')).toEqual({ holderPid: 222, acquiredAt: 2_000, holderStartTime: 7_000 });
+    expect(peekRunLeaseHolder(db, 'run-a')).toMatchObject({ holderPid: 222, acquiredAt: 2_000, holderStartTime: 7_000 });
   });
 
   it('refuses when the holder pid is alive with the same start time', () => {

@@ -36,7 +36,7 @@ import {
   UNATTRIBUTED_FLOW_ID,
   type RedriveAlerting,
 } from './alert-channel';
-import { hasResumeReservation, releaseResume, reserveResume, resumeInFlight, startGatedResume } from './gated-resume';
+import { hasPendingSelection, hasResumeReservation, releaseResume, reserveResume, resumeInFlight, startGatedResume } from './gated-resume';
 import { keyedRunSlotId, type RunSlots } from './run-slots';
 import type { AlertSeam, SpawnFailedAlert } from './spawn';
 
@@ -335,7 +335,7 @@ async function superviseResume(deps: ParkedResumeDeps, run: DueParkedRun): Promi
 
     const reason = `conduit resume of run '${runId}' did not complete: ` +
       (result.error ?? (result.ok ? 'the run halted' : 'unknown'));
-    stopRecovery(deps, run, PARKED_RESUME_SOURCE, claim, 'refusal', reason);
+    stopRecovery(deps, run, PARKED_RESUME_SOURCE, claim, result.ok ? 'halt' : 'refusal', reason);
   } catch {
     // Persistence failure in a detached supervisor — nothing left to report to.
   } finally {
@@ -371,20 +371,23 @@ export function reportResumeFailure(deps: Pick<ParkedResumeDeps, 'db' | 'alerts'
 /** Save the operator handoff with the decision, before touching the separate journal. */
 export function stopRecovery(
   deps: ParkedResumeDeps, run: ResumeTarget, source: string, claim: string | null,
-  cause: 'limit' | 'refusal', detail: string,
+  cause: 'limit' | 'refusal' | 'halt', detail: string,
 ): void {
   const state = deps.db.getStateDb();
   const reason = `Listener stopped trying to resume run '${run.runId}'. ${detail} Check the run before running ${resumeCommand(run.runId, run.flowPath)}`;
   state.transaction(() => {
     if (hasLiveDriver(deps.db, run.runId)) return;
+    // A pick committed after the driver's last poll belongs to the next
+    // sweep. A preflight refusal or exhausted limit must still stop it.
+    if (cause === 'halt' && hasPendingSelection(deps.db, run.runId)) return;
     const changed = state.query(`
       UPDATE runs SET resume_stopped = 1, resume_claim = NULL,
         outcome = CASE WHEN outcome = 'parked' THEN 'halted' ELSE outcome END
       WHERE run_id = ? AND resume_claim IS ? AND resume_stopped = 0
-        AND (? = 'refusal' OR resume_attempts >= ?)
+        AND (? != 'limit' OR resume_attempts >= ?)
     `).run(run.runId, claim, cause, RESUME_LIMIT).changes;
     if (changed) {
-      if (source === PARKED_RESUME_SOURCE && cause === 'refusal') deps.db.markIngressFailed(run.eventId);
+      if (source === PARKED_RESUME_SOURCE && cause !== 'limit') deps.db.markIngressFailed(run.eventId);
       state.query('INSERT OR REPLACE INTO resume_notices (run_id, source, event_id, flow_id, reason) VALUES (?, ?, ?, ?, ?)')
         .run(run.runId, source, run.eventId, run.flowId, reason);
     }

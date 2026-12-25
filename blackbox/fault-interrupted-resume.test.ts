@@ -126,7 +126,7 @@ for (const both of [true, false]) {
     }
     if (!hasCgroups) {
       await h.waitFor(() => alerts().length > 0);
-      expect(alerts()[0]).toContain("Process groups cannot confirm station cleanup");
+      expect(alerts()[0]).toContain("Cannot confirm station cleanup for the previous driver");
       expect(await status(id)).toContain("stopped trying");
       expect(read("calls")).toBe("x");
       return;
@@ -226,7 +226,8 @@ channels:`;
 }, 60_000);
 
 async function interruptSubflow(fault?: "pending effect" | "version change") {
-  const parentFlow = flow.replace(/stations:[\s\S]*channels:/, `stations:
+  const parentFlow = flow.replace("flow_version: 1", "flow_version: 1\nbudgets:\n  run: { wall_clock_minutes: 10, max_tokens: 500 }")
+    .replace(/stations:[\s\S]*channels:/, `stations:
   - id: child
     worker: { kind: subflow, flow: ./child.yaml }
     inputs: [delivery.txt]
@@ -240,6 +241,8 @@ channels:`);
   await h.waitFor(() => !!read("driver") && h.spawns.runInvocations().length >= 2);
   const parent = h.spawns.runInvocations().find(r => r.args.includes(id))!;
   const child = h.spawns.runInvocations().find(r => r.pid === Number(read("driver")))!;
+  expect(child.args).toContain("--budget-tokens");
+  expect(child.args[child.args.indexOf("--budget-tokens") + 1]).toBe("500");
   const childId = child.args[child.args.indexOf("--run-id") + 1]!;
   await h.killListener();
   process.kill(parent.pid, "SIGKILL");

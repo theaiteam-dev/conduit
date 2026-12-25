@@ -599,14 +599,20 @@ may only have a shared version pin. Check the flow and resume those runs
 manually to establish their per-run versions.
 
 For automatic interruption recovery, keep the recorded flow name and
-path in the listener allowlist. Use [one active PID namespace per state
-database](./single-host-concurrency.md#explicit-non-goals). Check
-`conduit doctor` for delegated cgroup v2. With the default Docker or
-Podman process groups, stop the old container before starting another
-with its state volume. The listener can recover if the new PID 1 started
-after the dead driver on the same boot and time namespace. Restarting
-only the listener leaves PID 1 unchanged. A host reboot, a changed boot
-epoch or unreadable start times also prevent this comparison. On refusal
+path in the listener allowlist. Keep each state database on
+[one host with one active PID namespace](./single-host-concurrency.md#explicit-non-goals).
+Check `conduit doctor` for delegated cgroup v2. Keep the driver in the same
+delegated cgroup parent across restarts. A changed or unknown parent
+requires the same restart evidence as process groups. With the default
+Docker or Podman process groups, stop the old container before starting
+another with its state volume.
+
+The listener can recover after a host reboot if the saved and current
+Linux boot IDs are valid and different. On the same boot, the new PID 1
+must have started after the dead driver. Restarting only the listener
+leaves PID 1 unchanged. A changed time namespace or boot epoch, or
+unreadable start times, prevent this comparison. Missing or malformed
+boot IDs cannot establish either kind of restart. On refusal
 the listener alerts once. Check for surviving station processes and stop
 them before resuming by hand.
 
@@ -615,7 +621,9 @@ a child that halted with unfinished work and released its lease before
 the parent resumed. Inspect both runs. Reconcile any uncertain effects
 and complete the original child.
 Then run `conduit resume <parent-flow> --run <parent-id>`. The parent
-rechecks that specific child before continuing. A bare resume checks all
+rechecks that specific child before continuing. A parent cannot bypass
+the child's cleanup check. Resumed children enforce each caller's
+remaining token budget with that caller's cache weights. A bare resume checks all
 selected flow versions before driving the first run. A new pass also
 checks the version pinned to that run.
 Review a changed flow before using `conduit resume --rebind`.

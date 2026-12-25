@@ -34,7 +34,8 @@ import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Database } from 'bun:sqlite';
 
-import type { RunEngineArgs, SpawnedWorker } from '../cli/main';
+import { runBudgetTokens } from '../run/run-passes';
+import type { CallerBudget, RunEngineArgs, SpawnedWorker } from '../cli/main';
 import { deriveSubflowRunId } from '../run/run-id';
 import type { StartWorkMessage } from '../worker/ipc-protocol';
 import { sanitizeStderrTail } from '../worker/ipc-protocol';
@@ -480,6 +481,34 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
 
   // ── Mutable run state ─────────────────────────────────────────────────────
   let tokensSpent = 0;
+  // A numeric minimum alone cannot represent budgets with different
+  // cache weights. Keep each caller's balance in its own units.
+  const callers = (args.callerBudgets ?? []).map(({ limit, weights }) => {
+    const deducted = new Map<string, number>();
+    return { weights, deducted, left: limit - runBudgetTokens(db, runId, weights, deducted) };
+  });
+  if (callers.some(c => c.left <= 0)) {
+    io.err('andon: caller token budget exhausted');
+    return;
+  }
+  const getTokensSpent = () => callers.some(c => c.left <= 0) ? Infinity : tokensSpent;
+  const runSubflow: SubflowSeam | undefined = callers.length && args.runSubflow ? async invocation => {
+    if (callers.some(c => c.left <= 0)) return { outcome: 'held', reason: 'caller budget exhausted' };
+    // A grandchild also spends against every ancestor's remaining budget.
+    const callerBudgets = callers.map(c => ({
+      weights: c.weights, limit: Math.max(0, c.left + (c.deducted.get(invocation.runId) ?? 0)),
+    }));
+    const report = await args.runSubflow!({ ...invocation, callerBudgets });
+    if (report.tokens !== undefined) {
+      for (const caller of callers) {
+        const deductedTokens = caller.deducted.get(invocation.runId);
+        for (const { usage, adapter } of subflowFoldParts({ ...report, deductedTokens }, caller.weights)) {
+          caller.left -= weightedUsageTokens(usage.tokens, usage.breakdown, resolveTokenWeights(caller.weights, adapter));
+        }
+      }
+    }
+    return report;
+  } : args.runSubflow;
   const runStartedAt = now();
   let lastLaneChangeAt = runStartedAt;
   // WI-33: last time a synchronous adapter call (transform/gate/rank) COMPLETED,
@@ -604,6 +633,9 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         resolveTokenWeights(tokenWeightOverride, TRANSFORM_ADAPTER_NAME),
       );
       tokensSpent += spent;
+      for (const caller of callers) {
+        caller.left -= weightedModelResponseTokens(result, resolveTokenWeights(caller.weights, TRANSFORM_ADAPTER_NAME));
+      }
       const attributed = attributedCardId();
       if (attributed !== null) {
         cardTokens.set(attributed, (cardTokens.get(attributed) ?? 0) + spent);
@@ -623,7 +655,11 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
   // same way (weightedUsageTokens) with that adapter's weights. A usage with
   // no breakdown counts its whole total at weight 1, and an unknown adapter
   // (null) weighs 1 per class the flow does not set.
-  const foldHarnessUsage = (usage: KnownUsage, adapterName: string | null): void => {
+  const foldHarnessUsage = (usage: KnownUsage, adapterName: string | null, subflow = false): void => {
+    // Subflows above report cumulative usage, with separate credits per caller.
+    if (!subflow) for (const caller of callers) {
+      caller.left -= weightedUsageTokens(usage.tokens, usage.breakdown, resolveTokenWeights(caller.weights, adapterName));
+    }
     const tokens = weightedUsageTokens(
       usage.tokens,
       usage.breakdown,
@@ -698,6 +734,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         const reportedTokens = msg.usage?.tokens ?? 0;
         if (reportedTokens > 0) {
           tokensSpent += reportedTokens;
+          for (const caller of callers) caller.left -= reportedTokens;
           cardTokens.set(msg.cardId, (cardTokens.get(msg.cardId) ?? 0) + reportedTokens);
         }
 
@@ -1074,7 +1111,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         // the poolMode block above returns while any worker is live, and
         // in-process transforms complete within their tick.)
         const gateAndon = checkConsumptionAndon(
-          { runStartedAt, now: currentNow, tokensSpent },
+          { runStartedAt, now: currentNow, tokensSpent: getTokensSpent() },
           { wallClockSeconds, maxTokens },
         );
         if (gateAndon.tripped) {
@@ -1159,14 +1196,14 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
       runStartedAt,
       wallClockSeconds,
       maxTokens,
-      getTokensSpent: () => tokensSpent,
+      getTokensSpent,
       onAndonTrip: haltOnStationAndon,
       err: io.err,
       harnessRegistry: args.harnessRegistry,
       foldHarnessUsage,
       stampHarnessActivity,
       sleep,
-      runSubflow: args.runSubflow,
+      runSubflow,
     });
 
     // Issue #30, ADR-0012: apply the dynamic admission conditions to this
@@ -1481,14 +1518,14 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
           runStartedAt,
           wallClockSeconds,
           maxTokens,
-          getTokensSpent: () => tokensSpent,
+          getTokensSpent,
           onAndonTrip: haltOnStationAndon,
           err: io.err,
           harnessRegistry: args.harnessRegistry,
           foldHarnessUsage,
           stampHarnessActivity,
           sleep,
-          runSubflow: args.runSubflow,
+          runSubflow,
         });
 
         currentCardId = null;
@@ -1542,14 +1579,14 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
               runStartedAt,
               wallClockSeconds,
               maxTokens,
-              getTokensSpent: () => tokensSpent,
+              getTokensSpent,
               onAndonTrip: haltOnStationAndon,
               err: io.err,
               harnessRegistry: args.harnessRegistry,
               foldHarnessUsage,
               stampHarnessActivity,
               sleep,
-              runSubflow: args.runSubflow,
+              runSubflow,
             }),
           );
         }),
@@ -1619,7 +1656,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
     //   2. Past-lease reclaims have NOT yet cleared their slots, so planDrain
     //      can hard_kill them (distinguishing planDrain from the reclaim path).
     const consumptionAndon = checkConsumptionAndon(
-      { runStartedAt, now: currentNow, tokensSpent },
+      { runStartedAt, now: currentNow, tokensSpent: getTokensSpent() },
       { wallClockSeconds, maxTokens },
     );
     if (consumptionAndon.tripped && !andonTripped) {
@@ -5180,6 +5217,9 @@ export interface SubflowInvocation {
   budgetWallClockSeconds?: number;
   /** Count a previously interrupted child's spend under the parent's weights. */
   parentTokenWeights?: FlowTokenWeights;
+  callerBudgets?: CallerBudget[];
+  /** Weighted child spend already taken from the parent allowance. */
+  deductedTokens?: number;
   /** Lineage for the journal (parent run id + calling station). */
   parentRunId: string;
   parentStation: string;
@@ -5193,8 +5233,8 @@ export interface SubflowInvocation {
  * `budgets.token_weights` (issue #125). No breakdown counts `tokens` at 1.
  */
 export interface SubflowSpend {
-  /** The parent has already deducted this completed child from its pass budget. */
-  alreadyCounted?: boolean;
+  /** Weighted child spend already taken from the parent allowance. */
+  deductedTokens?: number;
   tokens?: number;
   costUsd?: number;
   byAdapter?: AdapterUsage[];
@@ -5217,7 +5257,7 @@ function usableSubflowShares(result: SubflowSpend): AdapterUsage[] {
  * `tokens` the parts do not account for at weight 1. With no usable
  * `byAdapter`, the whole of `tokens` under an unknown adapter, at weight 1.
  */
-function subflowFoldParts(result: SubflowSpend): Array<{ usage: KnownUsage; adapter: string | null }> {
+function subflowFoldParts(result: SubflowSpend, weights: FlowTokenWeights | undefined): Array<{ usage: KnownUsage; adapter: string | null }> {
   const tokens = result.tokens ?? 0;
   const parts: Array<{ usage: KnownUsage; adapter: string | null }> = usableSubflowShares(result).map(({ adapter, breakdown }) => ({
     adapter,
@@ -5230,6 +5270,13 @@ function subflowFoldParts(result: SubflowSpend): Array<{ usage: KnownUsage; adap
   }));
   const covered = parts.reduce((n, p) => n + p.usage.tokens, 0);
   if (tokens > covered) parts.push({ adapter: null, usage: { tokens: tokens - covered, cost: 0 } });
+  if (result.deductedTokens) {
+    // The credit is already weighted. Fold only new budget tokens at weight
+    // one. The diagnostic span still reports the full raw child usage.
+    const cumulative = parts.reduce((sum, { usage, adapter }) =>
+      sum + weightedUsageTokens(usage.tokens, usage.breakdown, resolveTokenWeights(weights, adapter)), 0);
+    return [{ adapter: null, usage: { tokens: Math.max(0, cumulative - result.deductedTokens), cost: 0 } }];
+  }
   return parts;
 }
 
@@ -5280,7 +5327,7 @@ interface SubflowArgs {
   /** See ExecuteStationArgs.onAndonTrip. */
   onAndonTrip: () => void;
   harnessRegistry?: HarnessRegistry;
-  foldHarnessUsage: (usage: KnownUsage, adapterName: string | null) => void;
+  foldHarnessUsage: (usage: KnownUsage, adapterName: string | null, subflow?: boolean) => void;
   stampHarnessActivity: () => void;
   runSubflow?: SubflowSeam;
   err: (msg: string) => void;
@@ -5401,8 +5448,8 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
       // accumulators exactly once, on every outcome that reports it — a failed
       // child still spent real tokens.
       const usageKnown = result.tokens !== undefined;
-      if (!result.alreadyCounted) {
-        if (result.tokens !== undefined) for (const part of subflowFoldParts(result)) foldHarnessUsage(part.usage, part.adapter);
+      if (result.tokens !== undefined) {
+        for (const part of subflowFoldParts(result, flow.budgets?.token_weights)) foldHarnessUsage(part.usage, part.adapter, true);
       }
       // With the child's per-adapter shares (issue #125), each usable and
       // each with a cache split, the span records their summed split for

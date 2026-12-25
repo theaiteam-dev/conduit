@@ -591,6 +591,10 @@ export async function startListener(
   // Slot-gated (the original listener-backpressure work): a backlog of recoverable events re-drives at most
   // maxConcurrentRuns at a time instead of stampeding the model endpoint.
   const recoveryFlows = new Map(loadedFlows.map(flow => [flow.flowName, flow.flowPath]));
+  const onHitlResumed = deps.resumeSpawn
+    ? (runId: string) => runGatedHitlResume(runSlots, deps.db, runId, () =>
+        resumeAfterHitlReply(deps.db, runId, deps.resumeSpawn!, recoveryFlows))
+    : undefined;
   const afterSweep = async () => {
     if (deps.resumeSpawn) {
       const recovery = {
@@ -598,6 +602,17 @@ export async function startListener(
       };
       await resumeDueParkedRuns(recovery);
       resumeInterruptedRuns({ ...recovery, allowedFlows: recoveryFlows });
+      // Recheck selections after a driver or a competing resume exits.
+      // Only retry bindings validated on this boot.
+      const pending = deps.db.getStateDb().query(`
+        SELECT DISTINCT p.run_id FROM pending_hitl_resumes p
+        JOIN runs r ON r.run_id = p.run_id AND r.holder_pid IS NULL
+      `).all() as Array<{ run_id: string }>;
+      for (const row of pending) {
+        void onHitlResumed!(row.run_id).catch(err => {
+          console.error(`Failed to resume run '${row.run_id}' after a human reply: ${String(err)}`);
+        });
+      }
     }
     await drainKeyedRuns(keyedDeps);
   };
@@ -622,19 +637,6 @@ export async function startListener(
     verifyAuth: deps.verifyWebhookAuth,
     now: deps.now,
   };
-
-  // The original HITL reply-and-resume work: after a HITL reply lands, relaunch the parked run. Built once,
-  // shared by the webhook-events path and every socket client. Slot-gated
-  // opportunistically (the original listener-backpressure work × HITL work, see runGatedHitlResume) — a human's
-  // pick participates in the run-slot accounting when a slot is free but is
-  // NEVER queued behind an ingress backlog.
-  const onHitlResumed =
-    deps.resumeSpawn !== undefined
-      ? (runId: string) =>
-          runGatedHitlResume(runSlots, deps.db, runId, () =>
-            resumeAfterHitlReply(deps.db, runId, deps.resumeSpawn!),
-          )
-      : undefined;
 
   const slackAdapterDeps: SlackAdapterDeps = {
     spawnDeps: sharedSpawnDeps,

@@ -5,7 +5,7 @@ import { acquireRunLease, initStartedAfterHolder, isLeaseHolderAlive, peekRunLea
 
 export const RESUME_LIMIT = 3;
 
-type ResumeClaim = Pick<RunLeaseHolder, 'holderPid' | 'holderStartTime'> & { id: string; parked: boolean };
+type ResumeClaim = Pick<RunLeaseHolder, 'holderPid' | 'holderStartTime' | 'holderClock'> & { id: string; parked: boolean };
 
 function parseResumeClaim(claim: string | null): ResumeClaim | null {
   if (!claim) return null;
@@ -43,20 +43,21 @@ export function resetResumeAttempts(state: Database, runId: string): void {
  */
 export function acquireResumeLease(
   db: ConduitDB, runId: string, now: number, version: number, claim?: string, rebind = false,
-  containment: 'cgroup' | 'process-group' = 'process-group',
+  cgroup: string | null = null,
 ) {
   const state = db.getStateDb();
   return withBusyRetry(() => state.transaction(() => {
     const reservation = parseResumeClaim(claim ?? null);
     if (claim !== undefined) {
       const row = state.query(`
-        SELECT holder_pid AS holderPid, holder_start_time AS holderStartTime, holder_clock AS clock
+        SELECT holder_pid AS holderPid, holder_start_time AS holderStartTime, holder_clock AS clock, holder_cgroup AS cgroup
         FROM runs WHERE run_id = ? AND resume_claim = ?
-      `).get(runId, claim) as { holderPid: number | null; holderStartTime: number | null; clock: string | null } | null;
+      `).get(runId, claim) as { holderPid: number | null; holderStartTime: number | null; clock: string | null; cgroup: string | null } | null;
       if (!reservation || !row) return null;
       if (row.holderPid !== null) {
-        if (isLeaseHolderAlive({ holderPid: row.holderPid, holderStartTime: row.holderStartTime })) return null;
-        if (containment === 'process-group' && !initStartedAfterHolder(row.holderStartTime, row.clock)) {
+        if (isLeaseHolderAlive({ holderPid: row.holderPid, holderStartTime: row.holderStartTime, holderClock: row.clock })) return null;
+        const sameGroup = cgroup !== null && cgroup === row.cgroup;
+        if (!sameGroup && !initStartedAfterHolder(row.holderStartTime, row.clock)) {
           return { acquired: false as const, unsafe: true };
         }
       }
@@ -66,8 +67,10 @@ export function acquireResumeLease(
     if (!rebind && pinned !== null && pinned !== version) return { acquired: false as const, pinned };
     // bun:sqlite uses a savepoint inside an existing transaction. A failed
     // write below rolls the lease back with the reservation and version.
-    const lease = acquireRunLease(db, runId, process.pid, now);
+    const lease = acquireRunLease(db, runId, process.pid, now, {}, cgroup);
     if (!lease.acquired) return lease;
+    // This driver will see every selection committed before acquisition.
+    state.query('DELETE FROM pending_hitl_resumes WHERE run_id = ?').run(runId);
     if (!claim) {
       state.query('DELETE FROM resume_notices WHERE run_id = ?').run(runId);
       state.query('UPDATE runs SET resume_attempts = 0, resume_stopped = 0, resume_claim = NULL WHERE run_id = ?')

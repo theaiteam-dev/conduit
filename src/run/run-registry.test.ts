@@ -155,12 +155,12 @@ describe('registerRun — optional lease holder written with the row', () => {
   it('writes the holder pid, acquired-at and start time in the created row', () => {
     const result = registerRun(db, 'run-held', 'studio', 'fp', undefined, HOLDER);
     expect(result.kind).toBe('created');
-    expect(peekRunLeaseHolder(db, 'run-held')).toEqual({ holderPid: 4242, acquiredAt: 1_000, holderStartTime: 5_000 });
+    expect(peekRunLeaseHolder(db, 'run-held')).toMatchObject({ holderPid: 4242, acquiredAt: 1_000, holderStartTime: 5_000 });
   });
 
   it('writes a NULL start time when the caller could not read one', () => {
     registerRun(db, 'run-held', 'studio', 'fp', undefined, { ...HOLDER, startTime: null });
-    expect(peekRunLeaseHolder(db, 'run-held')).toEqual({ holderPid: 4242, acquiredAt: 1_000, holderStartTime: null });
+    expect(peekRunLeaseHolder(db, 'run-held')).toMatchObject({ holderPid: 4242, acquiredAt: 1_000, holderStartTime: null });
   });
 
   it('writes no holder when none is given', () => {
@@ -172,21 +172,21 @@ describe('registerRun — optional lease holder written with the row', () => {
     registerRun(db, 'run-held', 'studio', 'fp', undefined, HOLDER);
     const again = registerRun(db, 'run-held', 'studio', 'fp', undefined, { pid: 9, acquiredAt: 2_000, startTime: 1 }, LIVE_HOLDER);
     expect(again.kind).toBe('existing');
-    expect(peekRunLeaseHolder(db, 'run-held')).toEqual({ holderPid: 4242, acquiredAt: 1_000, holderStartTime: 5_000 });
+    expect(peekRunLeaseHolder(db, 'run-held')).toMatchObject({ holderPid: 4242, acquiredAt: 1_000, holderStartTime: 5_000 });
   });
 
   it('leaves a conflicting row and its holder untouched', () => {
     registerRun(db, 'run-held', 'studio', 'fp', undefined, HOLDER);
     const clash = registerRun(db, 'run-held', 'studio', 'fp-other', undefined, { pid: 9, acquiredAt: 2_000, startTime: 1 }, LIVE_HOLDER);
     expect(clash.kind).toBe('conflict');
-    expect(peekRunLeaseHolder(db, 'run-held')).toEqual({ holderPid: 4242, acquiredAt: 1_000, holderStartTime: 5_000 });
+    expect(peekRunLeaseHolder(db, 'run-held')).toMatchObject({ holderPid: 4242, acquiredAt: 1_000, holderStartTime: 5_000 });
   });
 
   it('the registering pid can then acquire its own lease (re-entrant)', () => {
     registerRun(db, 'run-held', 'studio', 'fp', undefined, HOLDER);
     const lease = acquireRunLease(db, 'run-held', 4242, 2_000, { isPidAlive: () => true, processStartTime: () => 5_000 });
     expect(lease).toEqual({ acquired: true });
-    expect(peekRunLeaseHolder(db, 'run-held')).toEqual({ holderPid: 4242, acquiredAt: 2_000, holderStartTime: 5_000 });
+    expect(peekRunLeaseHolder(db, 'run-held')).toMatchObject({ holderPid: 4242, acquiredAt: 2_000, holderStartTime: 5_000 });
   });
 });
 
@@ -219,7 +219,7 @@ describe('registerRun: a failed launch is retried in place', () => {
     const run = db.getRun('run-f')!;
     expect(run.status).toBe('running');
     expect(run.outcome).toBeNull();
-    expect(peekRunLeaseHolder(db, 'run-f')).toEqual({ holderPid: 7777, acquiredAt: 3_000, holderStartTime: 8_000 });
+    expect(peekRunLeaseHolder(db, 'run-f')).toMatchObject({ holderPid: 7777, acquiredAt: 3_000, holderStartTime: 8_000 });
   });
 
   it('records the new flow, fingerprint and project root: a different input is a retry, not a conflict', () => {
@@ -340,7 +340,7 @@ describe('registerRun: a row recorded between the read and the insert (issue #48
   it("leaves the winner's row and lease untouched", () => {
     racedBy('run-race', 'fp');
     registerRun(db, 'run-race', 'studio', 'fp', undefined, LOSER, LIVE);
-    expect(peekRunLeaseHolder(db, 'run-race')).toEqual({ holderPid: 4242, acquiredAt: 1_000, holderStartTime: 5_000 });
+    expect(peekRunLeaseHolder(db, 'run-race')).toMatchObject({ holderPid: 4242, acquiredAt: 1_000, holderStartTime: 5_000 });
     const count = db.getStateDb().prepare(`SELECT COUNT(*) AS n FROM runs WHERE run_id = 'run-race'`).get() as { n: number };
     expect(count.n).toBe(1);
   });

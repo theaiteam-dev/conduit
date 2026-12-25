@@ -280,12 +280,29 @@ describe('subflow budget attribution (one ceiling per user intent)', () => {
     seedEntryCard();
     const { seam } = makeSeam(() => {
       writeFileSync(join(dir, 'work', 'out.json'), '{}');
-      return { outcome: 'done', tokens: 200, alreadyCounted: true };
+      return { outcome: 'done', tokens: 200, deductedTokens: 200 };
     });
     await runExecutor({ db, flow, now: () => 1000, adapter: stubAdapter, io, runSubflow: seam });
     expect(db.getCard(DEFAULT_RUN_ID, 'card-1')?.lane).toBe('done');
     expect(db.getRunUsageTotals(DEFAULT_RUN_ID).tokens).toBe(200);
   });
+
+  for (const budget of [99, 101]) {
+    it(`counts the 100 new weighted tokens of a repaired child against a budget of ${budget}`, async () => {
+      const flow = setupFlow(budget);
+      seedEntryCard();
+      const { seam } = makeSeam(() => {
+        writeFileSync(join(dir, 'work', 'out.json'), '{}');
+        return { outcome: 'done', tokens: 1100, deductedTokens: 100, byAdapter: [{
+          adapter: 'claude-headless', cacheSplit: true,
+          breakdown: { inputTokens: 100, outputTokens: 0, cacheReadInputTokens: 1000, cacheCreationInputTokens: 0 },
+        }] };
+      });
+      await runExecutor({ db, flow, now: () => 1000, adapter: stubAdapter, io, runSubflow: seam });
+      expect(db.getCard(DEFAULT_RUN_ID, 'card-1')?.lane === 'done').toBe(budget > 100);
+      expect(db.getRunUsageTotals(DEFAULT_RUN_ID).tokens).toBe(1100);
+    });
+  }
 
   it("the child's reported spend folds into the parent's run budget and can trip the andon", async () => {
     // Parent run budget 40 tokens; the child reports 42 — the gateless

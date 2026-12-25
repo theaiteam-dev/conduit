@@ -29,10 +29,12 @@ import { protectProcessEnvironment } from './non-dumpable';
 import { HARNESS_USER_ENV, lowerSwitchCapabilities, passSwitchCapabilities } from '../worker/run-as';
 import { checkRunAs, checkSwitchCaps, credentialCopyNotice } from '../worker/run-as-probe';
 import { openConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
+import { validateTokenWeights, type FlowTokenWeights } from '../control/token-weights';
 import { validateRunId } from '../run/run-id';
 import { registerRun, computeFingerprint } from '../run/run-registry';
-import { acquireRunLease, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive, leaseClaimFor } from '../run/run-lock';
+import { acquireRunLease, cgroupIdentity, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive, leaseClaimFor } from '../run/run-lock';
 import { acquireResumeLease, hasLiveDriver, runFlowVersion } from '../run/interruption';
+import { releaseResume, reserveResume } from '../ingress/gated-resume';
 import { dropHarnessSession, harnessSessionKeyJson } from '../run/harness-sessions';
 import { harnessSessionDir, harnessSessionsRoot, removeHarnessSessionDir } from '../worker/harness-session-store';
 import {
@@ -210,6 +212,23 @@ export function buildWorkerPool(args: WorkerPoolArgs, io: CliIO): WorkerPool {
   };
 }
 
+/** Each caller's ceiling for this child, in that caller's token units. */
+export interface CallerBudget {
+  limit: number;
+  weights?: FlowTokenWeights;
+}
+
+// Private parent-to-child transport. Consume before starting any workers.
+function takeCallerBudgets(): CallerBudget[] {
+  const raw = process.env.CONDUIT_SUBFLOW_BUDGETS;
+  delete process.env.CONDUIT_SUBFLOW_BUDGETS;
+  if (raw === undefined) return [];
+  const budgets = JSON.parse(raw);
+  if (!Array.isArray(budgets) || budgets.some(b => !b || !Number.isFinite(b.limit) ||
+      b.limit < 0 || validateTokenWeights(b.weights).length)) throw new Error('Invalid subflow budget');
+  return budgets;
+}
+
 export interface RunEngineArgs {
   db: ConduitDB;
   flow: FlowConfig;
@@ -241,6 +260,7 @@ export interface RunEngineArgs {
    * out-spend either ceiling. Absent for top-level runs.
    */
   budgetMaxTokens?: number;
+  callerBudgets?: CallerBudget[];
   budgetWallClockSeconds?: number;
   /**
    * Real-time sleep between ticks when the only reason a card can't dispatch is a
@@ -758,12 +778,27 @@ export function updateRunStatus(
  * the halts that ARE failures.
  */
 function recordRunExit(deps: CliDeps, runId: string, completed: boolean, flowPath: string): { parked: boolean } {
-  if (completed) {
-    updateRunStatus(deps.db, runId, 'done', 'complete');
-    return { parked: false };
+  const parked = completed ? null : getRunParkedRelease(deps.db, runId, deps.now());
+  const status = completed ? 'done' : 'halted';
+  const outcome = completed ? 'complete' : parked ? 'parked' : 'halted';
+  const state = deps.db.getStateDb();
+  // Publish the verdict and release ownership in one write. A later driver
+  // must never have its verdict overwritten by the process it replaced.
+  try {
+    withBusyRetry(() => state.query(`
+      UPDATE runs SET status = ?, outcome = ?, holder_pid = NULL, holder_start_time = NULL,
+                      holder_clock = NULL, holder_cgroup = NULL, lease_acquired_at = NULL
+      WHERE run_id = ? AND holder_pid = ?
+    `).run(status, outcome, runId, process.pid));
+  } catch (err) {
+    // If only the release fails, a dead PID must not turn a deliberate
+    // budget halt into another invocation with a fresh budget.
+    withBusyRetry(() => state.query(`
+      UPDATE runs SET status = ?, outcome = ?, resume_stopped = CASE WHEN ? = 'complete' THEN 0 ELSE 1 END
+      WHERE run_id = ? AND holder_pid = ?
+    `).run(status, outcome, outcome, runId, process.pid));
+    deps.io.err(`run: could not release lease for ${JSON.stringify(runId)}. Check the run manually. ${String(err)}`);
   }
-  const parked = getRunParkedRelease(deps.db, runId, deps.now());
-  updateRunStatus(deps.db, runId, 'halted', parked !== null ? 'parked' : 'halted');
   if (parked !== null) {
     deps.io.err(`run ${JSON.stringify(runId)} ${formatParkedRun(runId, flowPath, parked.releaseAt)}`);
   }
@@ -1497,6 +1532,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     {};
   const fingerprint = computeFingerprint(resolvedFlowPath, inputPayload, projectRoot);
 
+  const cgroup = cgroupIdentity(await (deps.containment ?? resolveContainment)());
   // ── Append-pass admission (issue #36) ─────────────────────────────────────
   // A pass extends an existing run, so it skips registration: the run must
   // already be recorded against this flow and workspace, and must have
@@ -1681,6 +1717,8 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
         deps.db.getStateDb().transaction(() => {
           // A second flow in the same listener can change the legacy run_meta pin.
           deps.db.getStateDb().query('UPDATE runs SET flow_version = ? WHERE run_id = ? AND flow_version IS NULL').run(flow.version, effectiveRunId);
+          deps.db.getStateDb().query('UPDATE runs SET holder_cgroup = ? WHERE run_id = ? AND holder_pid = ?')
+            .run(cgroup, effectiveRunId, process.pid);
           deps.db.insertCard(entryCard);
           if (passEvents.length > 0) deps.db.recordPassEvents(effectiveRunId, passNumber ?? 1, passEvents);
           // A pass reopens a finished run: 'running' until this process records how
@@ -1826,7 +1864,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   // fast (no wait/poll) if another live process is already driving this run.
   // registerRun (or admitAppendPass) already took the lease for this pid, so
   // this re-entrant acquire refreshes it rather than contending for it.
-  const leaseResult = acquireRunLease(deps.db, effectiveRunId, process.pid, deps.now());
+  const leaseResult = acquireRunLease(deps.db, effectiveRunId, process.pid, deps.now(), {}, cgroup);
   if (!leaseResult.acquired) {
     deps.io.err(formatRunLeaseConflict(effectiveRunId, leaseResult.holderPid));
     return 1;
@@ -1856,46 +1894,21 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   }
 
   // ── Run the engine ─────────────────────────────────────────────────────────
-  // An engine that throws never reaches recordRunExit below, so it records the
-  // run halted on the way out rather than leaving it 'running' with no holder.
-  let engineReturned = false;
   try {
     await deps.runEngine(runArgs);
-    engineReturned = true;
+  } catch (err) {
+    abandonLaunch();
+    throw err;
   } finally {
     pool?.dispose();
-    if (engineReturned) releaseRunLease(deps.db, effectiveRunId, process.pid);
-    else abandonLaunch();
   }
 
-  // ── Exit code (FR-12): 0 = completed (card at done), 1 = halted ──────────
-  // #2: also persist a TERMINAL status + outcome on the runs row so (a) a bare
-  // `conduit resume` (status NOT IN terminal) no longer re-resumes a finished
-  // run forever and (b) getRunState reports a real outcome (not 'unknown').
-  if (seededCardId !== null) {
-    // We seeded exactly one card — check whether it reached the 'done' terminal.
-    const card = deps.db.getCard(effectiveRunId, seededCardId);
-    const completed = card?.lane === 'done';
-    const { parked } = recordRunExit(deps, effectiveRunId, completed, resolvedFlowPath);
-    // The original silent deterministic-failure work: exit 1 alone is a silent failure — print which card(s) are
-    // stuck in scrap/hold (or a non-terminal lane) before returning. A parked
-    // run has no failed card to list — its notice was printed above.
-    if (!completed && !parked) printHaltedRunSummary(deps, effectiveRunId);
-    return completed ? 0 : 1;
-  }
-
-  // No seeded card (existing runnable card path) — exit 0 if all cards at 'done'.
-  // Scope the completion check to THIS run so a sibling run's in-flight cards
-  // don't mark this run halted.
-  const stateDb2 = deps.db.getStateDb();
-  const { n: notAtDone } = stateDb2
-    .prepare("SELECT COUNT(*) AS n FROM cards WHERE run_id = $run_id AND lane != 'done'")
-    .get({ $run_id: effectiveRunId }) as { n: number };
-  const completed = notAtDone === 0;
+  // The seeded entry card decides a fresh pass. Otherwise inspect all
+  // cards of this run. Hold the lease until the verdict is recorded.
+  const completed = seededCardId !== null
+    ? deps.db.getCard(effectiveRunId, seededCardId)?.lane === 'done'
+    : !deps.db.getStateDb().query("SELECT 1 FROM cards WHERE run_id = ? AND lane != 'done' LIMIT 1").get(effectiveRunId);
   const { parked } = recordRunExit(deps, effectiveRunId, completed, resolvedFlowPath);
-  // The original silent deterministic-failure work: exit 1 alone is a silent failure — print which card(s) are
-  // stuck in scrap/hold (or a non-terminal lane) before returning. A parked
-  // run has no failed card to list — its notice was printed above.
   if (!completed && !parked) printHaltedRunSummary(deps, effectiveRunId);
   return completed ? 0 : 1;
 }
@@ -1922,6 +1935,7 @@ const EXIT_RESUME_NO_CONTAINMENT = 5;
  * still exits 0 here.
  */
 async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
+  const callerBudgets = takeCallerBudgets();
   // Parse: resume [--rebind] [--run <id>] [--concurrency <n>] [--project-root <dir>] <flow.yaml>
   let hasRebind = false;
   let parentTokens: number | undefined;
@@ -2087,10 +2101,9 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     // live driving process. Fail fast (no wait/poll) on conflict.
     // A dead driver may have left a station running. Resolve containment
     // in the replacement process before reclaiming any of its work.
-    const containment = listenerClaim && peekRunLeaseHolder(deps.db, runId)
-      ? await (deps.containment ?? resolveContainment)() : undefined;
+    const containment = await (deps.containment ?? resolveContainment)();
     const leaseResult = acquireResumeLease(
-      deps.db, runId, deps.now(), result.flow.version, listenerClaim, hasRebind, containment?.mechanism,
+      deps.db, runId, deps.now(), result.flow.version, listenerClaim, hasRebind, cgroupIdentity(containment),
     );
     if (leaseResult && 'unsafe' in leaseResult) return EXIT_RESUME_NO_CONTAINMENT;
     if (leaseResult && 'pinned' in leaseResult) return versionMismatch(leaseResult.pinned);
@@ -2119,11 +2132,12 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     // checks the andon after a dispatch, so a zero ceiling would still buy one
     // model call. A standalone single-pass run keeps its per-invocation budget.
     let passBudgetMaxTokens: number | undefined;
+    const deductedByChild = new Map<string, number>();
     const runMaxTokens = result.flow.budgets?.run?.max_tokens;
     if (runMaxTokens !== undefined &&
-        (hasLaterPasses(deps.db, runId) || parentTokens !== undefined || parentSeconds !== undefined)) {
+        (hasLaterPasses(deps.db, runId) || callerBudgets.length > 0 || parentTokens !== undefined || parentSeconds !== undefined)) {
       passBudgetMaxTokens = remainingRunTokens(
-        deps.db, runId, runMaxTokens, result.flow.budgets?.token_weights,
+        deps.db, runId, runMaxTokens, result.flow.budgets?.token_weights, deductedByChild,
       );
       if (passBudgetMaxTokens <= 0) {
         releaseRunLease(deps.db, runId, process.pid);
@@ -2133,17 +2147,6 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
         );
         if (scopedRunId !== undefined) return 1;
         continue;
-      }
-    }
-
-    // An earlier held observation links this parent to the child's entire
-    // journal. The pass allowance above already accounts for that work.
-    const countedChildren = new Set<string>();
-    if (passBudgetMaxTokens !== undefined) {
-      for (const span of deps.db.getSpanBudgetRows(runId)) {
-        if (span.childRunId && span.adapter?.startsWith('subflow:') && deps.db.getRun(span.childRunId)?.status === 'done') {
-          countedChildren.add(span.childRunId);
-        }
       }
     }
 
@@ -2196,8 +2199,9 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       flow: result.flow,
       projectRoot: resumeProjectRoot,
       ...(deps.runSubflow && { runSubflow: async (invocation: SubflowInvocation) => {
-        const report = await deps.runSubflow!(invocation);
-        return countedChildren.has(invocation.runId) ? { ...report, alreadyCounted: true } : report;
+        const deductedTokens = deductedByChild.get(invocation.runId) ?? 0;
+        const report = await deps.runSubflow!({ ...invocation, deductedTokens });
+        return { ...report, deductedTokens };
       } }),
       now: deps.now,
       adapter: deps.adapter,
@@ -2209,6 +2213,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
         : deps.harnessRegistry,
     };
     if (parentSeconds !== undefined) resumeArgs.budgetWallClockSeconds = parentSeconds;
+    if (callerBudgets.length) resumeArgs.callerBudgets = callerBudgets;
     if (parentTokens !== undefined || passBudgetMaxTokens !== undefined) {
       resumeArgs.budgetMaxTokens = Math.min(parentTokens ?? Infinity, passBudgetMaxTokens ?? Infinity);
     }
@@ -2219,6 +2224,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       resumeArgs.onMessage = resumePool.onMessage;
     }
 
+    let verdictRecorded = false;
     try {
       await deps.runEngine(resumeArgs);
       // Publish the verdict while still holding the lease. Otherwise a
@@ -2228,9 +2234,10 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
         .prepare("SELECT COUNT(*) AS n FROM cards WHERE run_id = $run_id AND lane != 'done'")
         .get({ $run_id: runId }) as { n: number };
       recordRunExit(deps, runId, notAtDone === 0, resolve(flowPath));
+      verdictRecorded = true;
     } finally {
       resumePool?.dispose();
-      releaseRunLease(deps.db, runId, process.pid);
+      if (!verdictRecorded) releaseRunLease(deps.db, runId, process.pid);
     }
   }
 
@@ -3353,15 +3360,21 @@ export function buildProductionDeps(): CliDeps {
   // through driveSubflow. Bun.spawn throws synchronously when the binary
   // cannot be exec'd — inside the async seams that surfaces as a rejected
   // promise, which runSpawnPath already treats as a spawn failure.
-  const launchConduitRun = (args: string[], command: 'run' | 'resume' = 'run'): { exited: Promise<{ code: number }> } => {
+  const launchConduitRun = (
+    args: string[], command: 'run' | 'resume' = 'run', claim?: string, budgets: CallerBudget[] = [],
+  ): { exited: Promise<{ code: number }> } => {
     // Issue #181: a child kernel gets this kernel's switch capabilities, when it holds them, so its
     // run_as stations can switch too. It lowers them from its ambient set at start.
     const proc = passSwitchCapabilities(() =>
       Bun.spawn([process.execPath, import.meta.path, command, ...args], {
         stdout: null,
         stderr: null,
-        // Use the current environment after cmdResume removed the parent claim.
-        env: { ...process.env },
+        // The child's lease is independent of the parent's reservation.
+        env: {
+          ...process.env,
+          ...(claim && { CONDUIT_RESUME_CLAIM: claim }),
+          ...(budgets.length && { CONDUIT_SUBFLOW_BUDGETS: JSON.stringify(budgets) }),
+        },
       }),
     );
     return { exited: proc.exited.then((code) => ({ code })) };
@@ -3404,7 +3417,7 @@ export function buildProductionDeps(): CliDeps {
         if (hasLiveDriver(db, runId)) return false;
         return state.query(`
           UPDATE runs SET status = 'done', outcome = 'complete',
-            holder_pid = NULL, holder_start_time = NULL, holder_clock = NULL, lease_acquired_at = NULL
+            holder_pid = NULL, holder_start_time = NULL, holder_clock = NULL, holder_cgroup = NULL, lease_acquired_at = NULL
           WHERE run_id = ? AND input_fingerprint = ?
             AND EXISTS (SELECT 1 FROM cards WHERE run_id = ?)
             AND NOT EXISTS (SELECT 1 FROM cards WHERE run_id = ? AND (lane != 'done' OR status != 'complete'))
@@ -3426,18 +3439,46 @@ export function buildProductionDeps(): CliDeps {
     if (interrupted && runFlowVersion(db, runId) === null) {
       return { ok: false, interrupted, error: 'child flow version is unknown' };
     }
+    const budgets = interrupted ? [...(invocation.callerBudgets ?? [])] : [];
     if (interrupted && invocation.budgetMaxTokens !== undefined) {
+      const limit = invocation.budgetMaxTokens + (invocation.deductedTokens ?? 0);
+      budgets.push({ limit, weights: invocation.parentTokenWeights });
       // The parent died before it received this child's usage. Its remaining
       // allowance must cover the work the child has already journaled too.
-      const remaining = remainingRunTokens(db, runId, invocation.budgetMaxTokens, invocation.parentTokenWeights);
+      const remaining = remainingRunTokens(
+        db, runId, limit, invocation.parentTokenWeights,
+      );
       if (remaining <= 0) return { ok: false, interrupted, error: 'child spent the remaining parent token budget' };
-      invocation = { ...invocation, budgetMaxTokens: remaining };
     }
-    const command = interrupted ? 'resume' : 'run';
-    const args = buildSubflowRunArgv(interrupted ? { ...invocation, seedPath: undefined } : invocation);
-    const { code } = await launchConduitRun(args, command).exited;
-    return code === 0 ? { ok: true, interrupted }
-      : { ok: false, interrupted, error: `conduit ${command} exited with code ${code}` };
+    let claim: string | undefined;
+    try {
+      if (interrupted) {
+        const reservation = reserveResume(db, runId, 'subflow');
+        if ('reason' in reservation) {
+          return { ok: false, interrupted, error: 'child recovery is ' + reservation.reason };
+        }
+        claim = reservation.claim;
+      }
+      const command = interrupted ? 'resume' : 'run';
+      // Keep the existing numeric cap for a fresh child, including one
+      // started from a resumed child. Only resume carries separate weights.
+      const freshLimit = !interrupted && invocation.callerBudgets?.length
+        ? Math.min(invocation.budgetMaxTokens ?? Infinity, ...invocation.callerBudgets.map(c => Math.floor(c.limit)))
+        : invocation.budgetMaxTokens;
+      const args = buildSubflowRunArgv(interrupted
+        ? { ...invocation, budgetMaxTokens: undefined, seedPath: undefined }
+        : { ...invocation, budgetMaxTokens: freshLimit });
+      const { code } = await launchConduitRun(args, command, claim, budgets).exited;
+      if (interrupted && code === EXIT_RESUME_NO_CONTAINMENT) {
+        return { ok: false, interrupted, error: 'cannot confirm child station cleanup' };
+      }
+      return code === 0 ? { ok: true, interrupted }
+        : { ok: false, interrupted, error: `conduit ${command} exited with code ${code}` };
+    } catch (err) {
+      return { ok: false, interrupted, error: String(err) };
+    } finally {
+      if (claim) releaseResume(db, runId, claim);
+    }
   };
 
   // The original HITL reply-and-resume work: relaunch a parked run after a HITL reply — same child-process
@@ -3455,7 +3496,7 @@ export function buildProductionDeps(): CliDeps {
     );
     const exitCode = await proc.exited;
     if (exitCode === EXIT_RESUME_NO_CONTAINMENT) {
-      return { ok: false, error: 'Process groups cannot confirm station cleanup. Stop any surviving commands before resuming.' };
+      return { ok: false, error: 'Cannot confirm station cleanup for the previous driver. Stop any surviving commands before resuming.' };
     }
     if (exitCode === EXIT_RESUME_VERSION_UNKNOWN) {
       return { ok: false, error: 'This run predates per-run version pins. Verify its flow before resuming manually.' };

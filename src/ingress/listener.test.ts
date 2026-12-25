@@ -462,6 +462,46 @@ describe('separation from the per-run kernel (AC5, FR-1, NFR-1)', () => {
 // ===========================================================================
 
 describe('slack adapter wiring', () => {
+  for (const after of ['ready', 'advanced', 'stopped', 'limit', 'removed'] as const) {
+    it(`rechecks a busy reply at boot only for the same eligible selection (${after})`, async () => {
+      const runId = 'reply-run';
+      const path = '/flows/s.yaml';
+      db.acceptIngressEvent('first', NOW, { flowId: 'flowS', flowPath: path, runId, substrateJson: '{}' });
+      db.markIngressSpawned('first');
+      db.insertRun({ run_id: runId, flow: path, input_fingerprint: 'fp', status: 'running', holder_pid: process.pid });
+      db.insertCard({ run_id: runId, id: 'ask', parent_id: null, lane: 'select', status: 'held',
+        wave: 0, attempt: 0, owned_paths: [], rework_count: 0 });
+      db.appendJournalSpan({ runId, cardId: 'ask', station: 'select', attempt: 0, name: 'hitl.ask',
+        attributes: { correlation_id: 'hitl::ask::select::0', channel: 'C-DEPLOY', ts: '123.456', short_list: ['red', 'blue'] } });
+      const calls: string[] = [];
+      const boot = async () => expectStarted(await startListener(makeDeps({
+        loadFlow: loadFlowFrom({ [path]: makeFlow(slackIngress('C-DEPLOY'), '#s-alerts') }),
+        resumeSpawn: async req => { calls.push(req.runId); return { ok: true }; },
+      }), baseConfig({ allowlist: { flowS: path } })));
+      const listener = await boot();
+      await listener.handleSlack({
+        headers: { 'X-Slack-Signature': 'v0=stub', 'X-Slack-Request-Timestamp': '1700000000' },
+        rawBody: JSON.stringify({ event_id: 'Ev1', event: {
+          type: 'message', channel: 'C-DEPLOY', user: 'U1', thread_ts: '123.456', text: '1',
+        } }),
+      }).processed;
+      expect(db.getCard(runId, 'ask')?.status).toBe('ready');
+      expect(calls).toEqual([]);
+      db.getStateDb().exec("UPDATE runs SET holder_pid = NULL, status = 'halted', outcome = 'halted'");
+      if (after === 'removed') db.getStateDb().exec("UPDATE ingress_events SET flow_id = 'removed'");
+      if (after === 'advanced') db.getStateDb().exec("UPDATE cards SET lane = 'publish'");
+      if (after === 'stopped') db.getStateDb().exec('UPDATE runs SET resume_stopped = 1');
+      if (after === 'limit') db.getStateDb().exec('UPDATE runs SET resume_attempts = 3');
+      db.close();
+      db = openConduitDB({ stateDbPath: join(dir, 'state.sqlite'), journalDbPath: join(dir, 'journal.sqlite') });
+      await boot();
+      await Bun.sleep(0);
+      await boot();
+      expect(calls).toEqual(after === 'ready' ? [runId] : []);
+      expect(db.getStateDb().query('SELECT * FROM pending_hitl_resumes').all()).toEqual([]);
+    });
+  }
+
   it('wires the slack adapter so a signed event in an allowlisted channel spawns a run', async () => {
     const flows = { '/flows/s.yaml': makeFlow(slackIngress('C-DEPLOY'), '#s-alerts') };
     const deps = makeDeps({ loadFlow: loadFlowFrom(flows) });

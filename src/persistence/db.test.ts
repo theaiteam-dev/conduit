@@ -40,6 +40,21 @@ let stateDbPath: string;
 let journalDbPath: string;
 let db: ConduitDB | null;
 
+it('uses an ordered child lookup for cumulative subflow observations', () => {
+  const raw = new Database(journalDbPath, { readonly: true });
+  try {
+    const plan = raw.query(`
+      EXPLAIN QUERY PLAN SELECT 1 FROM journal newer
+      WHERE newer.run_id = ? AND newer.rowid > ? AND newer.adapter GLOB 'subflow:*'
+        AND json_extract(newer.attributes_json, '$.child_run_id') = ?
+    `).all('parent', 1, 'child');
+    expect(JSON.stringify(plan)).toContain('idx_journal_subflow_child');
+    expect(JSON.stringify(plan)).toContain('rowid>');
+  } finally {
+    raw.close();
+  }
+});
+
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'conduit-persist-'));
   stateDbPath = join(dir, 'state.sqlite');

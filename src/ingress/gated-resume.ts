@@ -18,12 +18,12 @@
  */
 import type { ConduitDB } from '../persistence/db';
 import type { RunSlots } from './run-slots';
-import { leaseClaimFor } from '../run/run-lock';
+import { leaseClaimFor, leaseClock } from '../run/run-lock';
 import { claimIsLive, hasLiveDriver, RESUME_LIMIT } from '../run/interruption';
 
 export function newResumeClaim(parked = false): string {
   const owner = leaseClaimFor(process.pid, Date.now());
-  return JSON.stringify({ parked, holderPid: owner.pid, holderStartTime: owner.startTime, id: crypto.randomUUID() });
+  return JSON.stringify({ parked, holderPid: owner.pid, holderStartTime: owner.startTime, holderClock: leaseClock(), id: crypto.randomUUID() });
 }
 
 export function hasResumeReservation(db: ConduitDB, runId: string): boolean {
@@ -32,14 +32,42 @@ export function hasResumeReservation(db: ConduitDB, runId: string): boolean {
   return claimIsLive(row?.resume_claim ?? null);
 }
 
+export function hasPendingSelection(db: ConduitDB, runId: string): boolean {
+  return !!db.getStateDb().query(`
+    SELECT 1 FROM pending_hitl_resumes p JOIN cards c ON c.run_id = p.run_id AND c.id = p.card_id
+    WHERE p.run_id = ? AND c.lane = p.station AND c.attempt = p.attempt
+      AND c.status = 'ready' AND c.release_at IS NULL LIMIT 1
+  `).get(runId);
+}
+
 /** A park reserves an attempt until the child takes the lease. A reply spends none. */
-export function reserveResume(db: ConduitDB, runId: string, source: 'parked' | 'hitl'):
-  { claim: string } | { reason: 'busy' | 'stopped' | 'unavailable' } {
+export function reserveResume(
+  db: ConduitDB, runId: string, source: 'parked' | 'hitl' | 'subflow',
+  selection?: { allowedFlows: ReadonlyMap<string, string>; flowPath: string },
+): { claim: string } | { reason: 'busy' | 'stopped' | 'unavailable' | 'consumed' | 'unbound' } {
   const state = db.getStateDb();
   return state.transaction(() => {
     if (hasLiveDriver(db, runId) || hasResumeReservation(db, runId)) return { reason: 'busy' as const };
     const run = db.getRun(runId);
     if (!run || (source === 'parked' && (run.status !== 'halted' || run.outcome !== 'parked'))) return { reason: 'unavailable' as const };
+    if (source === 'subflow' && (run.holder_pid == null || run.status === 'done' || run.outcome === 'parked' ||
+        state.query("SELECT 1 FROM cards WHERE run_id = ? AND status = 'held'").get(runId))) {
+      return { reason: 'unavailable' as const };
+    }
+    if (selection) {
+      // A dead holder belongs to bounded interruption recovery. A clean
+      // exit after the final poll leaves no holder and needs this queue.
+      if (run.holder_pid != null) return { reason: 'busy' as const };
+      const ready = hasPendingSelection(db, runId);
+      const binding = state.query(`
+        SELECT flow_id, flow_path FROM ingress_events WHERE run_id = ? AND flow_path IS NOT NULL
+        ORDER BY received_at DESC, rowid DESC LIMIT 1
+      `).get(runId) as { flow_id: string | null; flow_path: string } | null;
+      state.query('DELETE FROM pending_hitl_resumes WHERE run_id = ?').run(runId);
+      if (!ready || run.status === 'done') return { reason: 'consumed' as const };
+      if (!binding?.flow_id || binding.flow_path !== selection.flowPath ||
+          selection.allowedFlows.get(binding.flow_id) !== selection.flowPath) return { reason: 'unbound' as const };
+    }
     const parked = source === 'parked';
     const claim = newResumeClaim(parked);
     const changed = state.query(`

@@ -103,7 +103,7 @@ async function supervise(deps: InterruptedResumeDeps, run: InterruptedRun): Prom
       return;
     }
     if (await reportPark(deps, run, SOURCE)) return;
-    stopRecovery(deps, run, SOURCE, claim, 'refusal', result.error ?? 'The run halted.');
+    stopRecovery(deps, run, SOURCE, claim, result.ok ? 'halt' : 'refusal', result.error ?? 'The run halted.');
   } finally {
     releaseResume(db, runId, claim);
   }

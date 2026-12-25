@@ -688,20 +688,31 @@ same recorded dead holder. The original flow name and path must match
 a binding that passed validation at this boot. Refuse automatic recovery
 if the binding is missing.
 
-Use [one active PID namespace per state database](docs/single-host-concurrency.md#explicit-non-goals).
+Keep each state database on [one host with one active PID namespace](docs/single-host-concurrency.md#explicit-non-goals).
 With delegated cgroup v2, sweep the dead driver's station cgroups before
-dispatch. With process groups, recover only if the current PID 1 started
-strictly after the dead driver. Linux ends all remaining processes when
-the namespace loses PID 1. Record the clock identity with each lease.
-Compare start ticks only on the same boot, in the same time namespace
-and with an unchanged boot epoch. Never infer ordering from wall time.
-Refuse and alert once if the evidence is missing or inconclusive.
+dispatch. This requires the same cgroup parent directory identity recorded
+on the lease. If the parent changed, either driver used process groups or
+the recorded identity is missing, require proof of a restart.
+
+Record the Linux boot ID on each lease and reservation. Two valid,
+different boot IDs prove the host rebooted. No process from the earlier
+boot can still hold the lease, own a reservation or run a station.
+On the same boot, require the current PID 1 to have started strictly after
+the dead driver. Linux ends all remaining processes when the namespace
+loses PID 1. Compare start ticks only in the same time namespace and with
+an unchanged boot epoch. Never infer ordering from wall time. Refuse and
+alert once if either boot ID is missing or invalid or the restart evidence
+is inconclusive.
 Check the holder under the same write lock used to take the lease.
 
-A clean halt that released its lease stays stopped for manual review.
+Record a clean verdict and release its lease in one ownership check.
+If the release fails, persist a stop with the verdict when possible.
+A clean halt stays stopped for manual review.
 Require unfinished cards, no held card and no recorded park.
-If all work waits on rate limits, wait until the first release. A launch that seeded no card stays under the
-launch retry cap. Only the parent drives a subflow child. If child recovery
+If all work waits on rate limits, wait until the first release. A launch
+that seeded no card stays under the launch retry cap. Only the parent
+drives a subflow child. Reserve an interrupted child separately and apply
+the same containment check even on a manual parent resume. If child recovery
 is refused or leaves a pending effect on hold, hold the parent too. A new
 child attempt would lose the original child's outbox protection. Wait for a
 surviving driver only within the parent's remaining time. If the child
@@ -710,8 +721,11 @@ the exact child when holding a parent. A manual parent resume may release
 that hold once the child has completed. Verify the input and workspace
 fingerprint even for a completed child. Deduct the interrupted child's
 journaled spend from its remaining allowance before dispatch. Enforce
-both parent and child ceilings. Count cumulative usage once per child
-run ID, including when a held child completes after manual review.
+each caller's ceiling with its own token weights when resuming a child.
+Fresh children keep the numeric cap passed by the parent.
+Count cumulative usage once per child run ID. Keep the weighted amount
+deducted per child when computing the allowance. Charge only the increase
+if the child finishes after that calculation.
 
 Start `conduit resume <flow> --run <id>` in event order, without waiting for
 exit. Require a free run slot and suppress concurrent launches or resumes
@@ -719,8 +733,10 @@ for that event or run. Reserve the attempt durably before spawning. The
 child must still own the reservation when it acquires the lease. Parked
 runs and human replies also reserve their resumes. A reply records the pick
 but cannot override a stop or the attempt limit. Log any suppressed resume.
-Charge a parked
-preflight against the interruption limit and return the attempt on lease
+If a driver or reservation is busy, keep the selection pending across
+listener restarts. Recheck the card, station and attempt on each sweep.
+Resume only if that selection still waits on a ready, ungated card.
+Charge a parked preflight against the interruption limit and return the attempt on lease
 acquisition. A shared version pin alone cannot authorize automatic
 recovery. Check every selected flow version
 before driving a bare resume. Appending a pass must preserve the version
@@ -1399,7 +1415,8 @@ write-lock contention at batch scale (rev-1 M1).
 | `station_outputs` | checkpointed typed output per `(card, station, attempt)` + **binding stamp** (§5) |
 | `outbox` | effectful-side-effect intent log + idempotency keys (§5) |
 | `active_workers` | claimed slots + **heartbeat lease** (`lease_until`) (§9, rev-1 H8) |
-| `runs` | per-run lease including clock identity (`holder_clock`), workspace, flow version, status, outcome and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
+| `runs` | per-run lease including clock and cgroup identity (`holder_clock`, `holder_cgroup`), workspace, flow version, status, outcome and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
+| `pending_hitl_resumes` | selections waiting for a busy driver or reservation to finish |
 | `resume_notices` | pending operator notifications for stopped recoveries |
 | `subflow_holds` | child run and attempt that a held parent must recheck |
 | `ingress_events` | ingress dedup log and launch ledger, keyed on `event_id` — prevents a listener restart from re-triggering billed runs (§4A). Each row also carries `spawn_state` (`accepted`, `spawned`, `failed`; for keyed runs, `coalesced` into a pending pass or `refused`), `spawn_attempts`, and the attribution the re-drive relaunches from (`flow_id`, `flow_path`, `run_id`, `substrate_json`). Only `accepted` and `failed` rows below the launch cap can retry a launch. For seeded runs with a dead recorded holder, `spawned` and `failed` events use the separate resume limit (§4A, Interrupted runs). |

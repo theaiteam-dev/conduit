@@ -4,10 +4,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
-import { acquireResumeLease } from '../run/interruption';
+import { leaseClock } from '../run/run-lock';
+import { acquireResumeLease, claimIsLive } from '../run/interruption';
 import { getRunState } from '../run/run-state';
 import { processStartTime } from '../worker/cgroup-containment';
-import { runGatedHitlResume, startGatedResume } from './gated-resume';
+import { reserveResume, runGatedHitlResume, startGatedResume } from './gated-resume';
 import { resumeInterruptedRuns } from './interrupted';
 import type { ParkedResumeDeps } from './parked';
 import { redriveOnBoot } from './recovery';
@@ -65,11 +66,13 @@ test('v13 migration preserves a dead lease and starts the run with three resumes
   seed('a');
   db.close();
   const raw = new Database(paths().stateDbPath);
-  raw.exec(`ALTER TABLE runs DROP COLUMN holder_clock;
+  raw.exec(`ALTER TABLE runs DROP COLUMN holder_cgroup;
+    ALTER TABLE runs DROP COLUMN holder_clock;
     ALTER TABLE runs DROP COLUMN resume_attempts;
     ALTER TABLE runs DROP COLUMN resume_claim;
     ALTER TABLE runs DROP COLUMN resume_stopped;
     ALTER TABLE runs DROP COLUMN flow_version;
+    DROP TABLE pending_hitl_resumes;
     DROP TABLE subflow_holds;
     DROP TABLE resume_notices;
     PRAGMA user_version = 13;`);
@@ -77,7 +80,7 @@ test('v13 migration preserves a dead lease and starts the run with three resumes
   deps.db = db = openConduitDB(paths());
   expect(db.getRun('a')?.holder_pid).toBe(2147483647);
   expect(db.getStateDb().query('SELECT holder_clock FROM runs').get()).toEqual({ holder_clock: null });
-  for (const table of ['subflow_holds', 'resume_notices']) {
+  for (const table of ['subflow_holds', 'resume_notices', 'pending_hitl_resumes']) {
     expect(db.getStateDb().query('SELECT 1 FROM sqlite_master WHERE name = ?').get(table)).toBeTruthy();
   }
   expect(attempts('a')).toBe(0);
@@ -94,10 +97,48 @@ test('a live driver appearing during containment detection retains its lease', (
   expect(db.getRun('r')?.holder_pid).toBe(process.pid);
 });
 
-test('cgroup recovery can take a dead lease with no clock evidence', () => {
+test('a parent reserves its child independently and cannot skip the cleanup check', () => {
+  seed('parent');
+  seed('child');
+  const parent = reserveResume(db, 'parent', 'subflow');
+  const child = reserveResume(db, 'child', 'subflow');
+  if (!('claim' in child) || !('claim' in parent)) throw new Error('missing reservation');
+  expect(acquireResumeLease(db, 'child', now, 1, parent.claim)).toBeNull();
+  expect(acquireResumeLease(db, 'child', now, 1, child.claim)).toEqual({ acquired: false, unsafe: true });
+  expect(db.getRun('child')?.holder_pid).toBe(2147483647);
+  expect(attempts('child')).toBe(0);
+  expect(acquireResumeLease(db, 'child', now, 1, child.claim, false, 'new')).toMatchObject({ unsafe: true });
+  db.getStateDb().exec("UPDATE runs SET holder_cgroup = 'old' WHERE run_id = 'child'");
+  expect(acquireResumeLease(db, 'child', now, 1, child.claim, false, 'new')).toMatchObject({ unsafe: true });
+  expect(acquireResumeLease(db, 'child', now, 1, child.claim, false, 'old')).toEqual({ acquired: true });
+});
+
+test.skipIf(!leaseClock())('a reboot clears reused driver and reservation PIDs even with a changed cgroup', () => {
+  const holderClock = JSON.stringify([crypto.randomUUID(), null, null]);
+  const holderStartTime = processStartTime(process.pid) ?? null;
+  const stale = JSON.stringify({ id: 'prior', parked: false, holderPid: process.pid, holderStartTime, holderClock });
+  expect(claimIsLive(stale)).toBe(false);
+  for (const cgroup of [null, 'new']) {
+    const id = cgroup ?? 'process-group';
+    seed(id);
+    db.getStateDb().query(`UPDATE runs SET holder_pid = ?, holder_start_time = ?, holder_clock = ?,
+      holder_cgroup = 'old', resume_claim = ? WHERE run_id = ?`).run(process.pid, holderStartTime, holderClock, stale, id);
+    const child = reserveResume(db, id, 'subflow');
+    if (!('claim' in child)) throw new Error('missing reservation');
+    expect(acquireResumeLease(db, id, now, 1, child.claim, false, cgroup)).toEqual({ acquired: true });
+  }
+});
+
+test('a child that released its lease before reservation stays stopped', () => {
+  seed('child');
+  db.getStateDb().exec("UPDATE runs SET status = 'halted', outcome = 'halted', holder_pid = NULL");
+  expect(reserveResume(db, 'child', 'subflow')).toEqual({ reason: 'unavailable' });
+});
+
+test('the same cgroup parent can reclaim a dead lease with no clock evidence', () => {
   seed('r');
   const claim = JSON.stringify({ id: 'cgroup', parked: false, holderPid: process.pid, holderStartTime: null });
-  db.getStateDb().query('UPDATE runs SET resume_claim = ?').run(claim);
+  db.getStateDb().query("UPDATE runs SET resume_claim = ?, holder_cgroup = 'cgroup'").run(claim);
   expect(acquireResumeLease(db, 'r', now, 1, claim, false, 'cgroup')).toEqual({ acquired: true });
   expect(db.getRun('r')?.holder_pid).toBe(process.pid);
 });
@@ -252,6 +293,22 @@ test('a manual resume invalidates an automatic child still loading its flow', ()
   expect(alerts).toEqual([]);
 });
 
+test('a selection recorded after the final resume poll survives the exit supervisor', async () => {
+  seed('r', now, 'ready');
+  deps.resumeSpawn = async () => {
+    db.getStateDb().exec(`
+      INSERT INTO pending_hitl_resumes VALUES ('r', 'c', 'work', 0);
+      UPDATE runs SET holder_pid = NULL, status = 'halted', outcome = 'halted'
+    `);
+    return { ok: true };
+  };
+  resumeInterruptedRuns(deps);
+  await Bun.sleep(0);
+  expect(alerts).toEqual([]);
+  expect(db.getStateDb().query('SELECT resume_stopped FROM runs').get()).toEqual({ resume_stopped: 0 });
+  expect(db.getStateDb().query('SELECT * FROM pending_hitl_resumes').all()).toHaveLength(1);
+});
+
 test('a literal listener marker cannot bypass another reservation', () => {
   seed('r');
   resumeInterruptedRuns(deps);
@@ -390,6 +447,7 @@ for (const canResume of [true, false]) {
 test('deleting a run clears pending notices and dependencies before the ID can be reused', () => {
   seed('r');
   db.getStateDb().exec(`
+    INSERT INTO pending_hitl_resumes VALUES ('r', 'c', 'ask', 0);
     INSERT INTO resume_notices VALUES ('r', 'interrupted-resume', 'r', 'a', 'old failure');
     INSERT INTO subflow_holds VALUES ('r', 'c', 'call', 'child', 0);
     INSERT INTO subflow_holds VALUES ('other', 'c', 'call', 'r', 0);
@@ -398,4 +456,5 @@ test('deleting a run clears pending notices and dependencies before the ID can b
   resumeInterruptedRuns(deps);
   expect(alerts).toEqual([]);
   expect(db.getStateDb().query('SELECT * FROM subflow_holds').all()).toEqual([]);
+  expect(db.getStateDb().query('SELECT * FROM pending_hitl_resumes').all()).toEqual([]);
 });

@@ -470,7 +470,7 @@ export async function routeHitlThreadReply(
     return true; // it WAS a reply at our ask — never spawn a trigger for it
   }
 
-  const result = applyHitlReply(db, ask.correlationId, selection, ask.runId);
+  const result = recordSelection(db, ask.correlationId, selection, ask.runId, !!onHitlResumed);
   db.appendIngressLog({
     source: 'slack-hitl-reply',
     eventId: null,
@@ -543,7 +543,7 @@ export async function processSlackInteractive(
     return;
   }
 
-  const result = applyHitlReply(db, actionId, value, runId);
+  const result = recordSelection(db, actionId, value, runId, !!onHitlResumed);
   db.appendIngressLog({
     source: 'slack-interactive',
     eventId: null,
@@ -555,6 +555,24 @@ export async function processSlackInteractive(
   if (result.resumed && onHitlResumed !== undefined) {
     await onHitlResumed(runId);
   }
+}
+
+// Queue before trying the slot gate. A reply can arrive between the
+// driver's last poll and its exit, or while another resume owns the slot.
+function recordSelection(
+  db: SpawnPathDeps['db'], correlation: string, value: string, runId: string, autoResume: boolean,
+) {
+  const state = db.getStateDb();
+  return state.transaction(() => {
+    const result = applyHitlReply(db, correlation, value, runId);
+    if (result.resumed && result.cardId && autoResume && db.getFlowPathForRun(runId)) {
+      state.query(`
+        INSERT OR REPLACE INTO pending_hitl_resumes (run_id, card_id, station, attempt)
+        SELECT run_id, id, lane, attempt FROM cards WHERE run_id = ? AND id = ?
+      `).run(runId, result.cardId);
+    }
+    return result;
+  }).immediate();
 }
 
 /** Seam that spawns `conduit resume <flowPath> --run <runId>` (the original HITL reply-and-resume work). */
@@ -578,6 +596,7 @@ export async function resumeAfterHitlReply(
   db: SpawnPathDeps['db'],
   runId: string,
   spawnResume: HitlResumeSpawn,
+  allowedFlows?: ReadonlyMap<string, string>,
 ): Promise<void> {
   const flowPath = db.getFlowPathForRun(runId);
   if (flowPath === null) {
@@ -591,10 +610,12 @@ export async function resumeAfterHitlReply(
     });
     return;
   }
-  const reservation = reserveResume(db, runId, 'hitl');
+  const reservation = reserveResume(db, runId, 'hitl', allowedFlows && { allowedFlows, flowPath });
   if ('reason' in reservation) {
+    if (reservation.reason === 'consumed') return;
     const busy = reservation.reason === 'busy';
     const detail = busy ? 'a driver or resume is already in flight'
+      : reservation.reason === 'unbound' ? 'the flow is outside the listener allowlist'
       : reservation.reason === 'stopped' ? 'automatic recovery stopped' : 'the run is unavailable';
     db.appendIngressLog({
       source: 'slack-hitl-reply', eventId: null, outcome: busy ? 'duplicate' : 'spawn_failed',
