@@ -275,6 +275,35 @@ describe('subflow failure semantics', () => {
 });
 
 describe('subflow budget attribution (one ceiling per user intent)', () => {
+  it('journals a completed child without charging it again when the allowance already includes it', async () => {
+    const flow = setupFlow(100);
+    seedEntryCard();
+    const { seam } = makeSeam(() => {
+      writeFileSync(join(dir, 'work', 'out.json'), '{}');
+      return { outcome: 'done', tokens: 200, deductedTokens: 200 };
+    });
+    await runExecutor({ db, flow, now: () => 1000, adapter: stubAdapter, io, runSubflow: seam });
+    expect(db.getCard(DEFAULT_RUN_ID, 'card-1')?.lane).toBe('done');
+    expect(db.getRunUsageTotals(DEFAULT_RUN_ID).tokens).toBe(200);
+  });
+
+  for (const budget of [99, 101]) {
+    it(`counts the 100 new weighted tokens of a repaired child against a budget of ${budget}`, async () => {
+      const flow = setupFlow(budget);
+      seedEntryCard();
+      const { seam } = makeSeam(() => {
+        writeFileSync(join(dir, 'work', 'out.json'), '{}');
+        return { outcome: 'done', tokens: 1100, deductedTokens: 100, byAdapter: [{
+          adapter: 'claude-headless', cacheSplit: true,
+          breakdown: { inputTokens: 100, outputTokens: 0, cacheReadInputTokens: 1000, cacheCreationInputTokens: 0 },
+        }] };
+      });
+      await runExecutor({ db, flow, now: () => 1000, adapter: stubAdapter, io, runSubflow: seam });
+      expect(db.getCard(DEFAULT_RUN_ID, 'card-1')?.lane === 'done').toBe(budget > 100);
+      expect(db.getRunUsageTotals(DEFAULT_RUN_ID).tokens).toBe(1100);
+    });
+  }
+
   it("the child's reported spend folds into the parent's run budget and can trip the andon", async () => {
     // Parent run budget 40 tokens; the child reports 42 — the gateless
     // consumption-andon check after the fold must trip, halting the run
@@ -499,4 +528,33 @@ stations:
     expect(span?.cacheReadInputTokens).toBeNull();
     expect(span?.cacheCreationInputTokens).toBeNull();
   });
+});
+
+describe('subflow progress after a listener interruption', () => {
+  for (const outcome of ['done', 'held', 'scrap'] as const) {
+    it(`child ${outcome} records the correct attempt count and crash streak`, async () => {
+      const flow = setupFlow();
+      db.insertRun({ run_id: DEFAULT_RUN_ID, flow: 'parent', input_fingerprint: 'fp', status: 'running' });
+      db.getStateDb().exec('UPDATE runs SET resume_attempts = 2');
+      seedEntryCard();
+      const { seam, invocations } = makeSeam(() => {
+        if (outcome === 'done') {
+          writeFileSync(join(dir, 'work', 'out.json'), '{}');
+          return { outcome };
+        }
+        return { outcome, reason: 'child needs review' };
+      });
+      await runExecutor({ db, flow, now: () => 1000, adapter: stubAdapter, io, runSubflow: seam });
+      expect(db.getCard(DEFAULT_RUN_ID, 'card-1')?.lane).toBe(outcome === 'held' ? 'hold' : outcome);
+      expect(invocations).toHaveLength(outcome === 'scrap' ? 3 : 1);
+      expect(db.getStateDb().query('SELECT run_id, card_id, station, child_run_id, attempt FROM subflow_holds').all())
+        .toEqual(outcome === 'held' ? [{
+          run_id: DEFAULT_RUN_ID, card_id: 'card-1', station: 'call-child',
+          child_run_id: deriveSubflowRunId(DEFAULT_RUN_ID, 'call-child', 0), attempt: 0,
+        }] : []);
+      expect(db.getStateDb().query('SELECT resume_attempts FROM runs').get()).toEqual({
+        resume_attempts: outcome === 'done' ? 0 : 2,
+      });
+    });
+  }
 });

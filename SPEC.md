@@ -352,7 +352,7 @@ Each station declares its `kind` in `flow.yaml` below (critics are implicitly
 ```yaml
 flow: studio-ad-factory
 project_root: ./campaign-2026
-flow_version: 7                # bumped on any edit; pinned at run start (§5)
+flow_version: 7                # bumped on any edit, pinned at the start of each pass (§5)
 
 budgets:
   run:                         # consumption andon (§8)
@@ -657,11 +657,13 @@ rework guard: it bounds how often the subject may re-enter the line, not how oft
 may be reworked inside a pass.
 
 The listener routes an accepted keyed event by the state of its run (ingress/keyed-runs.ts):
-no run yet, or a run whose launch failed before seeding, launches pass 1; a concluded run takes a new pass; a pass in flight, a parked
+no run yet, or a run whose launch failed before seeding, launches pass 1; a concluded run takes a new pass; a pass in flight, a parked or interrupted
 run, or a run holding a card for a human **coalesces** the event into the run's single
 pending pass, which launches once the run is free (the in-flight pass exits, or the
-resume finishes), so N events during one pass cost one trailing pass rather than N; a run at `max_passes`, stopped with unfinished cards, or crashed mid-pass
-takes no pass. A pass that ran and concluded unsuccessfully is logged `pass_failed` and
+resume finishes), so N events during one pass cost one trailing pass rather than N; a run at `max_passes` or stopped outside recovery with unfinished cards
+takes no pass. Once automatic recovery stops, refuse new events as
+`run_not_appendable`. Keep the existing pending pass until manual recovery.
+A pass that ran and concluded unsuccessfully is logged `pass_failed` and
 alerted, and its event is not re-driven: it was not a launch failure. The channel hears
 about a refusal, or about events waiting on a held run, once per run. Passes draw from the listener's run
 slots like any launch, under a per-run slot id, and never bypass them.
@@ -676,6 +678,95 @@ events, `events_truncated` is true and the flow must fetch what it needs. The li
 `--pass-event`, and before launching any event it checks `run_pass_events`: an event a pass
 already consumed is marked spawned and logged `already_applied`, never launched again,
 even when the listener lost that pass's exit.
+
+**Interrupted runs.** At startup and after every launch sweep, the listener
+resumes due parks and then interrupted runs before draining pending passes.
+Validation alone starts nothing. A `spawned` ingress event with a flow path
+qualifies when its recorded lease holder is dead, regardless of run status.
+Check PID and process start time where available. A `failed` event needs the
+same recorded dead holder. The original flow name and path must match
+a binding that passed validation at this boot. Refuse automatic recovery
+if the binding is missing.
+
+Keep each state database on [one host with one active PID namespace](docs/single-host-concurrency.md#explicit-non-goals).
+For a driver using delegated cgroup v2, record the parent path, device,
+inode, cgroup and mount namespaces, and cgroup mount identity on its lease.
+A replacement in the same parent sweeps stale station cgroups before
+dispatch. Before sending work to a pooled worker, record its PID and
+start ticks if available. When the driver uses cgroups, the worker must
+use the same parent. Under the lease write lock, refuse automatic takeover
+in that parent if a recorded worker survives or a station cgroup owned by
+the dead driver or its workers cannot be confirmed empty after the sweep.
+Keep the worker rows for inspection on refusal.
+
+For a different parent, check the old path in the same namespaces and mount
+view. Allow recovery if the directory is gone or a new inode replaced it.
+Cgroup v2 forbids renames and removal of a populated subtree. If the same
+directory survives, require `populated 0` in its `cgroup.events`. Missing
+mounts, obscured paths, changed namespaces and unreadable evidence cannot
+prove cleanup. Require separate restart evidence when the cgroup check
+cannot prove cleanup or the old driver used process groups.
+
+Record the Linux boot ID on each lease and reservation. Two valid,
+different boot IDs prove the host rebooted. No process from the earlier
+boot can still hold the lease, own a reservation or run a station.
+For restart evidence on the same boot, require PID 1 to have started after
+the dead driver. Linux ends all remaining processes when the namespace
+loses PID 1. Compare start ticks only in the same time namespace and with
+an unchanged boot epoch. Never infer ordering from wall time. Refuse and
+alert once if either boot ID is missing or invalid or the restart evidence
+is inconclusive.
+Check the holder under the same write lock used to take the lease.
+
+Record a clean verdict, its halt cause and the lease release in one
+ownership check. A normal request for a human selection stays eligible
+for a reply even after the supervisor exits. Check the held card's
+station and attempt against the request. An escalation still requires
+manual review. A reply cannot restart a budget halt or override a
+refusal or the interruption limit. If the release fails, persist a stop
+with the verdict when possible.
+Require unfinished cards, no held card and no recorded park.
+If all work waits on rate limits, wait until the first release. A launch
+that seeded no card stays under the launch retry cap. Only the parent
+drives a subflow child. Reserve an interrupted child separately and apply
+the same containment check even on a manual parent resume. If child recovery
+is refused or leaves a pending effect on hold, hold the parent too. A new
+child attempt would lose the original child's outbox protection. Wait for a
+surviving driver only within the parent's remaining time. If the child
+committed all its cards to done before dying, keep that result. Record
+the exact child when holding a parent. A manual parent resume may release
+that hold once the child has completed. Verify the input and workspace
+fingerprint even for a completed child. Deduct the interrupted child's
+journaled spend from its remaining allowance before dispatch. Enforce
+each caller's ceiling with its own token weights when resuming a child.
+Fresh children keep the numeric cap passed by the parent.
+Count cumulative usage once per child run ID. Keep the weighted amount
+deducted per child when computing the allowance. Charge only the increase
+if the child finishes after that calculation.
+
+Start `conduit resume <flow> --run <id>` in event order, without waiting for
+exit. Require a free run slot and suppress concurrent launches or resumes
+for that event or run. Reserve the attempt durably before spawning. The
+child must still own the reservation when it acquires the lease. Parked
+runs and human replies also reserve their resumes. A reply records the pick
+but cannot override a stop or the attempt limit. Log any suppressed resume.
+If a driver or reservation is busy, keep the selection pending across
+listener restarts. Recheck the card, station and attempt on each sweep.
+Resume only if that selection still waits on a ready, ungated card.
+Keep valid pending selections until the child acquires the lease. Clear
+obsolete requests and stop on a permanent refusal. Charge a park or queued
+reply provisionally against the interruption limit. Return that attempt
+on lease acquisition. A shared version pin alone cannot authorize automatic
+recovery. Check every selected flow version before driving a bare resume.
+A new event on a concluded keyed run may start a pass under a different
+version (§5). Preserve the pass budget, checkpoint and pending outbox rules.
+Never rebind automatically. Log each attempt as `interrupted-resume` and a successful
+completion as `interrupted-resume-complete`. Stop and alert once
+with the manual command on refusal or after three interrupted resumes
+without a completed station. Persist the count and stop decision across
+restarts. Record the pending notice with the stop so a restart can
+dispatch it. A station commit resets the count. A manual resume clears both.
+Run status reports pending recovery or the stop and manual command.
 
 ```yaml
 channels:
@@ -748,8 +839,15 @@ is never skipped, so each check renders the critic's current `prompt_file`.
 On resume, a completed station is skipped **only if its binding stamp matches the
 current config.** On mismatch the checkpoint is **invalidated and the invalidation
 cascades downstream** (any station whose `resolved_input_artifact_hashes` changed is
-also invalid). `flow_version` is pinned at run start; resuming against a different
-`flow.yaml` requires an explicit `--rebind` and re-validates every stamp.
+also invalid). Pin `flow_version` at run start and again when each appended
+pass starts. After the previous pass concludes, the next pass can use the
+current version even if it changed or the older run has only a shared pin.
+Update the run's pin in the transaction that seeds the entry card and records
+the pass events. Clear the previous resume reservation in that transaction
+so a delayed supervisor cannot stop the new pass. A refusal, duplicate
+delivery or rollback leaves both the pin and reservation unchanged.
+Resuming a pass under a different version requires an explicit `--rebind`
+and re-validates every stamp.
 
 A station passed over by `skip_when` (§4) writes **no checkpoint**: it produced no
 output, so there is nothing to stamp or replay. Resume needs no way to tell "skipped"
@@ -1324,8 +1422,8 @@ is identical to A(i)-Team's; only *where the loop runs* differs.
 state and exits. `conduit resume` re-attaches to an interrupted run. An **always-on
 multi-flow service** (`conduitd` accepting a queue of runs across a fleet) is deferred — it
 hits the multi-host boundary (§17 F1) and the SQLite single-writer ceiling (§11). The thin
-**trigger-listener** (§4A) is the only always-on component the MVP might add, and it merely
-shells out to `conduit run`.
+**trigger-listener** (§4A) launches `conduit run` and recovers interrupted or parked
+runs with `conduit resume`.
 
 ---
 
@@ -1341,8 +1439,12 @@ write-lock contention at batch scale (rev-1 M1).
 | `cards` | `id, parent_id, lane, status, attempt, wave, owned_paths` |
 | `station_outputs` | checkpointed typed output per `(card, station, attempt)` + **binding stamp** (§5) |
 | `outbox` | effectful-side-effect intent log + idempotency keys (§5) |
-| `active_workers` | claimed slots + **heartbeat lease** (`lease_until`) (§9, rev-1 H8) |
-| `ingress_events` | ingress dedup log and launch ledger, keyed on `event_id` — prevents a listener restart from re-triggering billed runs (§4A). Each row also carries `spawn_state` (`accepted`, `spawned`, `failed`; for keyed runs, `coalesced` into a pending pass or `refused`), `spawn_attempts`, and the attribution the re-drive relaunches from (`flow_id`, `flow_path`, `run_id`, `substrate_json`). Only `accepted` and `failed` rows under the attempt cap are re-driven |
+| `active_workers` | claimed slots, pooled worker identity (`pid`, `pid_start_time`) and **heartbeat lease** (`lease_until`) (§9, rev-1 H8) |
+| `runs` | per-run lease including clock and cgroup identity (`holder_clock`, `holder_cgroup`), workspace, flow version, status, outcome, halt cause and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
+| `pending_hitl_resumes` | selections awaiting lease acquisition by the next driver |
+| `resume_notices` | pending operator notifications for stopped recoveries |
+| `subflow_holds` | child run and attempt that a held parent must recheck |
+| `ingress_events` | ingress dedup log and launch ledger, keyed on `event_id` — prevents a listener restart from re-triggering billed runs (§4A). Each row also carries `spawn_state` (`accepted`, `spawned`, `failed`; for keyed runs, `coalesced` into a pending pass or `refused`), `spawn_attempts`, and the attribution the re-drive relaunches from (`flow_id`, `flow_path`, `run_id`, `substrate_json`). Only `accepted` and `failed` rows below the launch cap can retry a launch. For seeded runs with a dead recorded holder, `spawned` and `failed` events use the separate resume limit (§4A, Interrupted runs). |
 | `ingress_keyed_runs` | per-run state for a `run_key` ingress binding: the subject key, `max_passes`, the pending event, and the alert-once flag, so a pending pass survives a listener restart (§4A) |
 | `run_pass_events` | which pass of a run consumed each ingress event, written by the kernel with the pass's entry card, so no event is launched twice and a pass lists every event it covers (§4A) |
 

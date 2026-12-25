@@ -49,14 +49,14 @@ per-run advisory lease:
   one transaction, so exactly one launch creates the row and takes the lease, and the other
   reads that row. If the first launch has already finished by then, the second reports the
   run's state and exits 0.
-- A stale lease left by a **dead** holder is reclaimed automatically — a crashed holder doesn't
-  permanently wedge the run. The holder is identified by pid and process start time, so a pid
-  the kernel has since given to another process does not count as the holder.
+- A dead holder's lease can be reclaimed. The Linux boot ID identifies
+  leases from a previous boot even when a new process has the same PID
+  and start ticks. On the same boot the process start time distinguishes
+  the holder from a different process using its PID.
 
-This is advisory, single-host locking: it depends on reading pid liveness and
-`/proc/<pid>/stat` on the same host as the lease holder. Where the start time cannot be read
-(no `/proc`, or a lease recorded before schema v12), the check falls back to pid liveness
-alone. It is not a distributed lock.
+The lease check reads PID liveness and `/proc/<pid>/stat` on the same host
+as the holder. If it cannot prove a reboot and either start time is missing,
+a live PID protects the lease. This includes leases recorded before schema v12.
 
 ## What you still own
 
@@ -81,12 +81,13 @@ Conduit doesn't queue or bound run dispatch for you. As the integrator:
   for `conduit.sqlite` on a network filesystem shared across hosts. An always-on, multi-host,
   multi-flow service (`conduitd`) is a deferred future-watch item — see SPEC §10A and SPEC §17
   F1 / build-order F1.
-- **Containers with separate pid namespaces sharing one volume-mounted DB.** Pid-liveness
-  reclaim reads pids from the local pid namespace. Two containers each with their own pid
-  namespace, both mounting the same `conduit_data` volume, can each see pid 1 as "alive" for
-  what is actually a dead process in the *other* container — defeating stale-lease reclaim.
-  Run overlapping `conduit run`/`resume` processes for the same run id in the **same**
-  container (or same host pid namespace), not split across containers.
+- **Containers with separate PID namespaces sharing one volume-mounted DB.**
+  Lease checks see only local PIDs. An unrelated process can make a dead
+  driver look alive and block recovery. A live driver in another namespace
+  can also look dead. A second driver could then take its lease and repeat
+  work while the first is still running. Use one active PID namespace per
+  state database. To replace a container, stop it and its processes before
+  starting the next container with that volume.
 
 ## Under contention
 

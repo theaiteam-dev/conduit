@@ -8,12 +8,17 @@ sig = "0752ba2f8b5d7a01"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/controller/executor.ts#runExecutor"
-sig = "b93d3221a55a3426"
+sig = "e3f3d8e0ba7c1016"
 
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/persistence/db.ts#SCHEMA_VERSION"
-sig = "d51578253ab7b571"
+sig = "6fd09104272cb66a"
+
+[[bindings]]
+doc = "CLAUDE.md"
+target = "src/run/interruption.ts#acquireResumeLease"
+sig = "15f24793f03e0af5"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -24,6 +29,21 @@ sig = "c285309b07a9de1d"
 doc = "SPEC.md"
 target = "src/checkpoint/checkpoint.ts#computePromptContentAwarePromptTemplateVersion"
 sig = "f266c90d1416d66d"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/cli/main.ts#admitAppendPass"
+sig = "7ba2d03458815767"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/cli/main.ts#cmdRun"
+sig = "50a0560faf89868d"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/cli/main.ts#recordRunExit"
+sig = "54c3229ccd9fb9a6"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -52,8 +72,18 @@ sig = "619f4e1b2b5dbf22"
 
 [[bindings]]
 doc = "SPEC.md"
+target = "src/ingress/gated-resume.ts#reserveResume"
+sig = "651c6cf8db093fe8"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/ingress/interrupted.ts#resumeInterruptedRuns"
+sig = "052d2ed2f92b5ee0"
+
+[[bindings]]
+doc = "SPEC.md"
 target = "src/ingress/keyed-runs.ts#routeKeyedEvent"
-sig = "692e844779431be5"
+sig = "a856610a06ca54b1"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -72,8 +102,58 @@ sig = "9e1b191a9ef4e321"
 
 [[bindings]]
 doc = "SPEC.md"
+target = "src/run/interruption.ts#interruptedRun"
+sig = "6989069864457eb9"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/run/interruption.ts#sweptRunIsClear"
+sig = "b9df1d46ce1ee043"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/run/run-lock.ts#cgroupCleared"
+sig = "9905746d2215a32a"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/run/run-lock.ts#cgroupIdentity"
+sig = "e4a5fae1a9ca4615"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/run/run-lock.ts#cgroupView"
+sig = "11cf3d2f93021bf3"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/run/run-lock.ts#initStartedAfterHolder"
+sig = "10a931cd4d3ba8e7"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/run/run-lock.ts#isLeaseHolderAlive"
+sig = "5fe4dde1c9c9ef72"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/run/run-lock.ts#leaseClock"
+sig = "ae94b6544f21c170"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/run/run-lock.ts#stationGroupsEmpty"
+sig = "2f4cae9de1ccff32"
+
+[[bindings]]
+doc = "SPEC.md"
 target = "src/run/run-passes.ts#checkRunAppendable"
 sig = "ffc4f3ef78e5b7ae"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/run/run-passes.ts#runBudgetTokens"
+sig = "bff2a76f7baeba42"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -101,11 +181,71 @@ target = "src/worker/landlock-confinement.ts#detectWriteConfinement"
 sig = "789d8a3c7b448ad9"
 
 [[bindings]]
+doc = "SPEC.md"
+target = "src/worker/worker-entry.ts#makeRunStation"
+sig = "67998990539ed35f"
+
+[[bindings]]
+doc = "docs/ingress-listener.md"
+target = "src/ingress/adapters/slack-events.ts#recordSelection"
+sig = "9057f61c976af39c"
+
+[[bindings]]
+doc = "docs/ingress-listener.md"
+target = "src/ingress/adapters/slack-events.ts#resumeAfterHitlReply"
+sig = "76c0f77a7c4c4cbf"
+
+[[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/ingress/binding.ts#parseIngressBinding"
 sig = "bd240b0922e20e22"
 
 [[bindings]]
+doc = "docs/ingress-listener.md"
+target = "src/ingress/gated-resume.ts#hasPendingSelection"
+sig = "ba851ffe35300907"
+
+[[bindings]]
+doc = "docs/ingress-listener.md"
+target = "src/ingress/interrupted.ts#supervise"
+sig = "641119fdac3faa36"
+
+[[bindings]]
+doc = "docs/ingress-listener.md"
+target = "src/ingress/parked.ts#stopRecovery"
+sig = "20a568a58a74f010"
+
+[[bindings]]
+doc = "docs/ingress-listener.md"
+target = "src/ingress/parked.ts#waitingForSelection"
+sig = "cac9413b9b8f0090"
+
+[[bindings]]
+doc = "docs/ingress-listener.md"
+target = "src/run/run-lock.ts#cgroupCleared"
+sig = "9905746d2215a32a"
+
+[[bindings]]
+doc = "docs/ingress-listener.md"
+target = "src/run/run-lock.ts#initStartedAfterHolder"
+sig = "10a931cd4d3ba8e7"
+
+[[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "bb5825fdc6152dcf"
+sig = "1afc9453179f1ab0"
+
+[[bindings]]
+doc = "docs/installation.md"
+target = "src/run/interruption.ts#sweptRunIsClear"
+sig = "b9df1d46ce1ee043"
+
+[[bindings]]
+doc = "docs/installation.md"
+target = "src/run/run-lock.ts#cgroupCleared"
+sig = "9905746d2215a32a"
+
+[[bindings]]
+doc = "docs/single-host-concurrency.md"
+target = "src/run/run-lock.ts#isLeaseHolderAlive"
+sig = "5fe4dde1c9c9ef72"

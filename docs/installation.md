@@ -590,7 +590,56 @@ failed before seeding). Check the
 run's own state with `conduit run status --run job-1` rather than the resume
 exit code. A run that stopped with unfinished cards and no process driving it
 reports `halted with N unfinished cards; resume with: conduit resume ...`; while
-a resume holds it, it reports `running`. A `conduit run` that failed after
+a resume holds it, it reports `running`. For an interrupted ingress run,
+status says the listener will resume it. If a resume is refused or three
+automatic resumes are interrupted without a completed station, status
+says the listener stopped trying and shows the manual command. Review
+the run before using it. A manual resume resets the count. Older databases
+may only have a shared version pin. Check the flow and resume unfinished
+runs manually to establish their per-run versions.
+
+For automatic interruption recovery, keep the recorded flow name and
+path in the listener allowlist. Keep each state database on
+[one host with one active PID namespace](./single-host-concurrency.md#explicit-non-goals).
+Check `conduit doctor` for delegated cgroup v2. A systemd unit can
+restart in a new cgroup. The listener checks the old directory in the
+same cgroup and mount namespaces with the same mount view. Recovery can
+proceed if the old directory was removed, replaced or left empty. A
+replacement in the same directory sweeps stale stations. It checks
+that the previous driver's pooled workers have exited and their station
+cgroups are empty or gone. If a worker survives, check its commands and
+their effects before resuming manually.
+
+With process groups or inconclusive cgroup evidence, recovery needs
+proof of a restart. With the default Docker or Podman process groups,
+stop the old container before starting another with its state volume.
+
+The listener can recover after a host reboot if the saved and current
+Linux boot IDs are valid and different. On the same boot, the new PID 1
+must have started after the dead driver. Restarting only the listener
+leaves PID 1 unchanged. A changed time namespace or boot epoch, or
+unreadable start times, prevent this comparison. Missing or malformed
+boot IDs cannot establish either kind of restart. On refusal
+the listener alerts once. Check for surviving station processes and stop
+them before resuming by hand.
+
+If a child needs review, the parent status reads `held`. This includes
+a child that halted with unfinished work and released its lease before
+the parent resumed. Inspect both runs. Reconcile any uncertain effects
+and complete the original child.
+Then run `conduit resume <parent-flow> --run <parent-id>`. The parent
+rechecks that specific child before continuing. A parent cannot bypass
+the child's cleanup check. Resumed children enforce each caller's
+remaining token budget with that caller's cache weights. A bare resume checks all
+selected flow versions before driving the first run. Review a changed
+flow before using `conduit resume --rebind`. After a pass concludes,
+`conduit run --append-pass` can use a new flow version without a rebind.
+It records that version and clears the previous resume reservation when
+it seeds the new pass.
+See [Crash recovery](./ingress-listener.md#crash-recovery) for containment
+requirements and rate limits.
+
+A `conduit run` that failed after
 registering the run but before seeding its entry card (or was killed during
 seeding) leaves the run on record with no cards, and `run status` reports
 `launch failed before any card was seeded; re-run the same conduit run command

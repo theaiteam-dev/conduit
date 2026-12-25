@@ -82,7 +82,7 @@ export function parseColumn(cardId: string, column: string, raw: string): unknow
 // Schema version — stored as PRAGMA user_version on the state DB.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 export const DEFAULT_RUN_ID = 'default';
 
@@ -216,7 +216,8 @@ CREATE TABLE IF NOT EXISTS active_workers (
   worker_id   TEXT NOT NULL,
   started_at  INTEGER NOT NULL DEFAULT (unixepoch()),
   lease_until INTEGER NOT NULL,
-  pid         INTEGER,              -- nullable: populated after spawn; NULL rows are unconditionally reclaimed on resume
+  pid         INTEGER,              -- START_WORK follows the pid and start time write
+  pid_start_time INTEGER,
   PRIMARY KEY (run_id, card_id, station)
 );
 
@@ -232,7 +233,14 @@ CREATE TABLE IF NOT EXISTS runs (
   lease_acquired_at INTEGER,
   -- v12 (issue #83): the lease holder's process start time, so a pid the
   -- kernel has handed to another process does not read as the holder.
-  holder_start_time INTEGER
+  holder_start_time INTEGER,
+  holder_clock TEXT,
+  halt_cause TEXT,
+  holder_cgroup TEXT,
+  flow_version INTEGER,
+  resume_attempts INTEGER NOT NULL DEFAULT 0,
+  resume_stopped INTEGER NOT NULL DEFAULT 0,
+  resume_claim TEXT
 );
 
 CREATE TABLE IF NOT EXISTS ingress_events (
@@ -418,6 +426,11 @@ CREATE INDEX IF NOT EXISTS idx_card_log_card ON card_log(card_id);
 -- to the single-column index plus a run_id filter. Additive — the single-column
 -- indexes above are kept for any plain card_id-only lookups.
 CREATE INDEX IF NOT EXISTS idx_journal_run_card ON journal(run_id, card_id);
+-- CURRENT_USAGE looks for later cumulative reports of this exact child.
+-- SQLite stores rowid last in this index, so the final range is ordered.
+CREATE INDEX IF NOT EXISTS idx_journal_subflow_child
+  ON journal(run_id, json_extract(attributes_json, '$.child_run_id'))
+  WHERE adapter GLOB 'subflow:*';
 CREATE INDEX IF NOT EXISTS idx_card_log_run_card ON card_log(run_id, card_id);
 CREATE INDEX IF NOT EXISTS idx_card_log_hitl_reason ON card_log(reason) WHERE kind = 'terminal';
 CREATE INDEX IF NOT EXISTS idx_journal_hitl_ask ON journal(name, json_extract(attributes_json, '$.ts')) WHERE name = 'hitl.ask';
@@ -1133,6 +1146,7 @@ export interface RunInput {
   holder_pid?: number | null;
   lease_acquired_at?: number | null;
   holder_start_time?: number | null;
+  holder_clock?: string | null;
 }
 
 export interface ConduitDB {
@@ -1422,6 +1436,15 @@ export const COUNT_QUEUED_INGRESS_FOR_RUN_SQL = `SELECT COUNT(*) AS n FROM ingre
 // Implementation
 // ---------------------------------------------------------------------------
 
+// The journal keeps every observation for diagnostics. A subflow observation
+// reports cumulative spend, so only its latest observation contributes usage.
+const CURRENT_USAGE = `(adapter IS NULL OR adapter NOT GLOB 'subflow:*' OR NOT EXISTS (
+  SELECT 1 FROM journal newer
+  WHERE newer.run_id = journal.run_id AND newer.rowid > journal.rowid
+    AND newer.adapter GLOB 'subflow:*'
+    AND json_extract(newer.attributes_json, '$.child_run_id') = json_extract(journal.attributes_json, '$.child_run_id')
+))`;
+
 class ConduitDBImpl implements ConduitDB {
   constructor(
     private readonly stateDb: Database,
@@ -1498,9 +1521,9 @@ class ConduitDBImpl implements ConduitDB {
     return this.stateDb
       .prepare(
         `INSERT INTO runs (run_id, flow, project_root, input_fingerprint, status, outcome,
-                           holder_pid, lease_acquired_at, holder_start_time)
+                           holder_pid, lease_acquired_at, holder_start_time, holder_clock)
          VALUES ($run_id, $flow, $project_root, $input_fingerprint, $status, $outcome,
-                 $holder_pid, $lease_acquired_at, $holder_start_time)${conflictClause}`,
+                 $holder_pid, $lease_acquired_at, $holder_start_time, $holder_clock)${conflictClause}`,
       )
       .run({
         $run_id: run.run_id,
@@ -1512,6 +1535,7 @@ class ConduitDBImpl implements ConduitDB {
         $holder_pid: run.holder_pid ?? null,
         $lease_acquired_at: run.lease_acquired_at ?? null,
         $holder_start_time: run.holder_start_time ?? null,
+        $holder_clock: run.holder_clock ?? null,
       }).changes;
   }
 
@@ -1912,7 +1936,7 @@ class ConduitDBImpl implements ConduitDB {
          WHERE card_id = $card_id
            AND station = $station
            AND attempt = $attempt
-           AND input_tokens IS NOT NULL`,
+           AND input_tokens IS NOT NULL AND ${CURRENT_USAGE}`,
       )
       .get({ $card_id: cardId, $station: station, $attempt: attempt }) as {
         n: number;
@@ -2003,7 +2027,7 @@ class ConduitDBImpl implements ConduitDB {
            ), 0) AS tokens,
            COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS cost_usd
          FROM journal
-         WHERE run_id = $run_id`,
+         WHERE run_id = $run_id AND ${CURRENT_USAGE}`,
       )
       .get({ $run_id: runId }) as { tokens: number; cost_usd: number };
     return { tokens: row.tokens, costUsd: row.cost_usd };
@@ -2028,7 +2052,7 @@ class ConduitDBImpl implements ConduitDB {
                 COALESCE(cache_creation_input_tokens, 0) AS cache_creation,
                 cache_read_input_tokens IS NOT NULL AS cache_split
          FROM journal
-         WHERE run_id = $run_id
+         WHERE run_id = $run_id AND ${CURRENT_USAGE}
          ORDER BY rowid`,
       )
       .all({ $run_id: runId }) as Array<{
@@ -2094,7 +2118,7 @@ class ConduitDBImpl implements ConduitDB {
         `SELECT card_id, station, name, input_tokens, output_tokens,
                 cache_read_input_tokens, cache_creation_input_tokens
          FROM journal
-         WHERE run_id = $run_id AND input_tokens IS NOT NULL
+         WHERE run_id = $run_id AND input_tokens IS NOT NULL AND ${CURRENT_USAGE}
          ORDER BY id ASC`,
       )
       .all({ $run_id: runId }) as {
@@ -2248,7 +2272,7 @@ class ConduitDBImpl implements ConduitDB {
       .prepare(
         `SELECT flow_path FROM ingress_events
          WHERE run_id = $run_id AND flow_path IS NOT NULL
-         ORDER BY received_at DESC LIMIT 1`,
+         ORDER BY received_at DESC, rowid DESC LIMIT 1`,
       )
       .get({ $run_id: runId }) as { flow_path: string } | null;
     return row?.flow_path ?? null;
@@ -2647,6 +2671,9 @@ class ConduitDBImpl implements ConduitDB {
         this.stateDb.prepare('DELETE FROM checkpoints WHERE run_id = $r').run({ $r: runId });
       }
       this.stateDb.prepare('DELETE FROM active_workers WHERE run_id = $r').run({ $r: runId });
+      this.stateDb.prepare('DELETE FROM pending_hitl_resumes WHERE run_id = $r').run({ $r: runId });
+      this.stateDb.prepare('DELETE FROM resume_notices WHERE run_id = $r').run({ $r: runId });
+      this.stateDb.prepare('DELETE FROM subflow_holds WHERE run_id = $r OR child_run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM runs WHERE run_id = $r').run({ $r: runId });
     })();
   }
@@ -2884,7 +2911,7 @@ export function openConduitDB({
     needsV12ToV13Migration = true;
   } else if (user_version === 12) {
     needsV12ToV13Migration = true;
-  } else if (user_version !== SCHEMA_VERSION) {
+  } else if (user_version !== 13 && user_version !== SCHEMA_VERSION) {
     stateDb.close();
     throw new Error(stateSchemaMismatchMessage(stateDbPath, user_version));
   }
@@ -3185,11 +3212,62 @@ export function openConduitDB({
         PRIMARY KEY (flow, station, session_key)
       );
     `);
+  }
+
+  // Early v14 databases can also lack this evidence. Never infer it for an old lease.
+  if (tableExists('active_workers') && !colExists('active_workers', 'pid_start_time')) {
+    try {
+      stateDb.exec('ALTER TABLE active_workers ADD COLUMN pid_start_time INTEGER');
+    } catch (err) {
+      if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
+    }
+  }
+  for (const column of ['holder_clock', 'holder_cgroup', 'halt_cause']) {
+    if (colExists('runs', column)) continue;
+    try {
+      stateDb.exec(`ALTER TABLE runs ADD COLUMN ${column} TEXT`);
+    } catch (err) {
+      if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
+    }
+  }
+
+  if (user_version >= 2 && user_version < 14) {
+    // v14 (#221). Only manual resumes can use the old shared run_meta version pin.
+    for (const column of [
+      'flow_version INTEGER',
+      'resume_attempts INTEGER NOT NULL DEFAULT 0',
+      'resume_stopped INTEGER NOT NULL DEFAULT 0',
+      'resume_claim TEXT',
+    ]) {
+      try {
+        stateDb.exec(`ALTER TABLE runs ADD COLUMN ${column}`);
+      } catch (err) {
+        if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
+      }
+    }
     // The only stamp on the migration ladder. Every migratable DB passes through this branch, and stamping in an
     // earlier branch would mark the DB current before the later migrations ran, so an interrupted upgrade would
     // never be retried.
     stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
+
+  // v14. Install these on both new and upgraded databases. A hold must
+  // remember the exact child attempt, and a stop must survive a journal outage.
+  stateDb.exec(`
+    CREATE TABLE IF NOT EXISTS subflow_holds (
+      run_id TEXT NOT NULL, card_id TEXT NOT NULL, station TEXT NOT NULL,
+      child_run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+      PRIMARY KEY (run_id, card_id)
+    );
+    CREATE TABLE IF NOT EXISTS pending_hitl_resumes (
+      run_id TEXT NOT NULL, card_id TEXT NOT NULL, station TEXT NOT NULL, attempt INTEGER NOT NULL,
+      PRIMARY KEY (run_id, card_id)
+    );
+    CREATE TABLE IF NOT EXISTS resume_notices (
+      run_id TEXT PRIMARY KEY, source TEXT NOT NULL, event_id TEXT NOT NULL,
+      flow_id TEXT, reason TEXT NOT NULL
+    );
+  `);
 
   // Hot-path partial index (the pre-public ingress-deduplication review), run UNCONDITIONALLY: STATE_DDL only
   // executes on a fresh DB (v0), so an index added there never reaches an

@@ -27,13 +27,16 @@
  *   - halt/escalation reasons — io.out / io.err
  */
 
+import { resetResumeAttempts } from '../run/interruption';
 import { readFileSync, writeFileSync, existsSync, realpathSync, readdirSync, statSync, readlinkSync, mkdirSync, unlinkSync, rmSync, type Dirent } from 'node:fs';
 import { join, resolve, sep, dirname, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Database } from 'bun:sqlite';
 
-import type { RunEngineArgs, SpawnedWorker } from '../cli/main';
+import { processStartTime } from '../worker/owner-tag';
+import { runBudgetTokens } from '../run/run-passes';
+import type { CallerBudget, RunEngineArgs, SpawnedWorker } from '../cli/main';
 import { deriveSubflowRunId } from '../run/run-id';
 import type { StartWorkMessage } from '../worker/ipc-protocol';
 import { sanitizeStderrTail } from '../worker/ipc-protocol';
@@ -107,6 +110,7 @@ import {
   isUsableBreakdown,
   resolveTokenWeights,
   type AdapterUsage,
+  type FlowTokenWeights,
   unaccountedTokens,
   weightedModelResponseTokens,
   weightedUsageTokens,
@@ -478,6 +482,35 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
 
   // ── Mutable run state ─────────────────────────────────────────────────────
   let tokensSpent = 0;
+  // A numeric minimum alone cannot represent budgets with different
+  // cache weights. Keep each caller's balance in its own units.
+  const callers = (args.callerBudgets ?? []).map(({ limit, weights }) => {
+    const deducted = new Map<string, number>();
+    return { weights, deducted, left: limit - runBudgetTokens(db, runId, weights, deducted) };
+  });
+  if (callers.some(c => c.left <= 0)) {
+    args.onHalt?.('budget');
+    io.err('andon: caller token budget exhausted');
+    return;
+  }
+  const getTokensSpent = () => callers.some(c => c.left <= 0) ? Infinity : tokensSpent;
+  const runSubflow: SubflowSeam | undefined = callers.length && args.runSubflow ? async invocation => {
+    if (callers.some(c => c.left <= 0)) return { outcome: 'held', reason: 'caller budget exhausted' };
+    // A grandchild also spends against every ancestor's remaining budget.
+    const callerBudgets = callers.map(c => ({
+      weights: c.weights, limit: Math.max(0, c.left + (c.deducted.get(invocation.runId) ?? 0)),
+    }));
+    const report = await args.runSubflow!({ ...invocation, callerBudgets });
+    if (report.tokens !== undefined) {
+      for (const caller of callers) {
+        const deductedTokens = caller.deducted.get(invocation.runId);
+        for (const { usage, adapter } of subflowFoldParts({ ...report, deductedTokens }, caller.weights)) {
+          caller.left -= weightedUsageTokens(usage.tokens, usage.breakdown, resolveTokenWeights(caller.weights, adapter));
+        }
+      }
+    }
+    return report;
+  } : args.runSubflow;
   const runStartedAt = now();
   let lastLaneChangeAt = runStartedAt;
   // WI-33: last time a synchronous adapter call (transform/gate/rank) COMPLETED,
@@ -602,6 +635,9 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         resolveTokenWeights(tokenWeightOverride, TRANSFORM_ADAPTER_NAME),
       );
       tokensSpent += spent;
+      for (const caller of callers) {
+        caller.left -= weightedModelResponseTokens(result, resolveTokenWeights(caller.weights, TRANSFORM_ADAPTER_NAME));
+      }
       const attributed = attributedCardId();
       if (attributed !== null) {
         cardTokens.set(attributed, (cardTokens.get(attributed) ?? 0) + spent);
@@ -621,7 +657,11 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
   // same way (weightedUsageTokens) with that adapter's weights. A usage with
   // no breakdown counts its whole total at weight 1, and an unknown adapter
   // (null) weighs 1 per class the flow does not set.
-  const foldHarnessUsage = (usage: KnownUsage, adapterName: string | null): void => {
+  const foldHarnessUsage = (usage: KnownUsage, adapterName: string | null, subflow = false): void => {
+    // Subflows above report cumulative usage, with separate credits per caller.
+    if (!subflow) for (const caller of callers) {
+      caller.left -= weightedUsageTokens(usage.tokens, usage.breakdown, resolveTokenWeights(caller.weights, adapterName));
+    }
     const tokens = weightedUsageTokens(
       usage.tokens,
       usage.breakdown,
@@ -696,6 +736,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         const reportedTokens = msg.usage?.tokens ?? 0;
         if (reportedTokens > 0) {
           tokensSpent += reportedTokens;
+          for (const caller of callers) caller.left -= reportedTokens;
           cardTokens.set(msg.cardId, (cardTokens.get(msg.cardId) ?? 0) + reportedTokens);
         }
 
@@ -1072,12 +1113,13 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         // the poolMode block above returns while any worker is live, and
         // in-process transforms complete within their tick.)
         const gateAndon = checkConsumptionAndon(
-          { runStartedAt, now: currentNow, tokensSpent },
+          { runStartedAt, now: currentNow, tokensSpent: getTokensSpent() },
           { wallClockSeconds, maxTokens },
         );
         if (gateAndon.tripped) {
           if (!andonTripped) {
             andonTripped = true;
+            args.onHalt?.('budget');
             io.err(consumptionHaltMessage(gateAndon.reason, soonestRateLimitGate(db, runId, currentNow)));
           }
           halted = true;
@@ -1108,6 +1150,9 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
             `Inspect each card with: conduit journal inspect <cardId>`,
         );
       }
+      // A late reply can already have changed the card to ready. Use the
+      // hold observed before the final poll, not the card state at exit.
+      if (hasHoldAwaitingHuman && !andonTripped) args.onHalt?.('hitl');
       // Exit the loop regardless: either all remaining cards are intentionally held
       // (clean exit) or we just surfaced the stall diagnostic (loud halt). There is
       // no next iteration that could make progress — breaking here avoids a busy-spin
@@ -1157,14 +1202,14 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
       runStartedAt,
       wallClockSeconds,
       maxTokens,
-      getTokensSpent: () => tokensSpent,
+      getTokensSpent,
       onAndonTrip: haltOnStationAndon,
       err: io.err,
       harnessRegistry: args.harnessRegistry,
       foldHarnessUsage,
       stampHarnessActivity,
       sleep,
-      runSubflow: args.runSubflow,
+      runSubflow,
     });
 
     // Issue #30, ADR-0012: apply the dynamic admission conditions to this
@@ -1365,8 +1410,8 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
           // Persist the real pid into the active_workers row so dead-PID reclaim
           // (WI-467) can fire against this slot.
           stateDb
-            .prepare('UPDATE active_workers SET pid = $pid WHERE run_id = $runId AND card_id = $cardId AND station = $station')
-            .run({ $pid: worker.pid, $runId: runId, $cardId: action.cardId, $station: action.station });
+            .prepare('UPDATE active_workers SET pid = $pid, pid_start_time = $start WHERE run_id = $runId AND card_id = $cardId AND station = $station')
+            .run({ $pid: worker.pid, $start: processStartTime(worker.pid) ?? null, $runId: runId, $cardId: action.cardId, $station: action.station });
 
           // Send START_WORK with input references (paths/names), never artifact bytes.
           const inputRefs: string[] = stationConfig.inputs ?? [];
@@ -1479,14 +1524,14 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
           runStartedAt,
           wallClockSeconds,
           maxTokens,
-          getTokensSpent: () => tokensSpent,
+          getTokensSpent,
           onAndonTrip: haltOnStationAndon,
           err: io.err,
           harnessRegistry: args.harnessRegistry,
           foldHarnessUsage,
           stampHarnessActivity,
           sleep,
-          runSubflow: args.runSubflow,
+          runSubflow,
         });
 
         currentCardId = null;
@@ -1540,14 +1585,14 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
               runStartedAt,
               wallClockSeconds,
               maxTokens,
-              getTokensSpent: () => tokensSpent,
+              getTokensSpent,
               onAndonTrip: haltOnStationAndon,
               err: io.err,
               harnessRegistry: args.harnessRegistry,
               foldHarnessUsage,
               stampHarnessActivity,
               sleep,
-              runSubflow: args.runSubflow,
+              runSubflow,
             }),
           );
         }),
@@ -1617,11 +1662,12 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
     //   2. Past-lease reclaims have NOT yet cleared their slots, so planDrain
     //      can hard_kill them (distinguishing planDrain from the reclaim path).
     const consumptionAndon = checkConsumptionAndon(
-      { runStartedAt, now: currentNow, tokensSpent },
+      { runStartedAt, now: currentNow, tokensSpent: getTokensSpent() },
       { wallClockSeconds, maxTokens },
     );
     if (consumptionAndon.tripped && !andonTripped) {
       andonTripped = true;
+      args.onHalt?.('budget');
       // This check follows the action batch, so it — not the release-gate
       // wait — is what usually fires when a card has JUST re-parked past the
       // budget. Both sites report through the same helper.
@@ -5176,6 +5222,11 @@ export interface SubflowInvocation {
   /** Parent's REMAINING run budget — the child's ceiling (min with its own). */
   budgetMaxTokens?: number;
   budgetWallClockSeconds?: number;
+  /** Count a previously interrupted child's spend under the parent's weights. */
+  parentTokenWeights?: FlowTokenWeights;
+  callerBudgets?: CallerBudget[];
+  /** Weighted child spend already taken from the parent allowance. */
+  deductedTokens?: number;
   /** Lineage for the journal (parent run id + calling station). */
   parentRunId: string;
   parentStation: string;
@@ -5189,6 +5240,8 @@ export interface SubflowInvocation {
  * `budgets.token_weights` (issue #125). No breakdown counts `tokens` at 1.
  */
 export interface SubflowSpend {
+  /** Weighted child spend already taken from the parent allowance. */
+  deductedTokens?: number;
   tokens?: number;
   costUsd?: number;
   byAdapter?: AdapterUsage[];
@@ -5211,7 +5264,7 @@ function usableSubflowShares(result: SubflowSpend): AdapterUsage[] {
  * `tokens` the parts do not account for at weight 1. With no usable
  * `byAdapter`, the whole of `tokens` under an unknown adapter, at weight 1.
  */
-function subflowFoldParts(result: SubflowSpend): Array<{ usage: KnownUsage; adapter: string | null }> {
+function subflowFoldParts(result: SubflowSpend, weights: FlowTokenWeights | undefined): Array<{ usage: KnownUsage; adapter: string | null }> {
   const tokens = result.tokens ?? 0;
   const parts: Array<{ usage: KnownUsage; adapter: string | null }> = usableSubflowShares(result).map(({ adapter, breakdown }) => ({
     adapter,
@@ -5224,6 +5277,13 @@ function subflowFoldParts(result: SubflowSpend): Array<{ usage: KnownUsage; adap
   }));
   const covered = parts.reduce((n, p) => n + p.usage.tokens, 0);
   if (tokens > covered) parts.push({ adapter: null, usage: { tokens: tokens - covered, cost: 0 } });
+  if (result.deductedTokens) {
+    // The credit is already weighted. Fold only new budget tokens at weight
+    // one. The diagnostic span still reports the full raw child usage.
+    const cumulative = parts.reduce((sum, { usage, adapter }) =>
+      sum + weightedUsageTokens(usage.tokens, usage.breakdown, resolveTokenWeights(weights, adapter)), 0);
+    return [{ adapter: null, usage: { tokens: Math.max(0, cumulative - result.deductedTokens), cost: 0 } }];
+  }
   return parts;
 }
 
@@ -5247,7 +5307,7 @@ function subflowJournalBreakdown(result: SubflowSpend): UsageBreakdown | undefin
 
 export type SubflowOutcome =
   | ({ outcome: 'done' } & SubflowSpend)
-  | ({ outcome: 'scrap' | 'halted' | 'error'; reason: string } & SubflowSpend);
+  | ({ outcome: 'scrap' | 'halted' | 'held' | 'error'; reason: string } & SubflowSpend);
 
 export type SubflowSeam = (invocation: SubflowInvocation) => Promise<SubflowOutcome>;
 
@@ -5274,7 +5334,7 @@ interface SubflowArgs {
   /** See ExecuteStationArgs.onAndonTrip. */
   onAndonTrip: () => void;
   harnessRegistry?: HarnessRegistry;
-  foldHarnessUsage: (usage: KnownUsage, adapterName: string | null) => void;
+  foldHarnessUsage: (usage: KnownUsage, adapterName: string | null, subflow?: boolean) => void;
   stampHarnessActivity: () => void;
   runSubflow?: SubflowSeam;
   err: (msg: string) => void;
@@ -5376,6 +5436,7 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
           projectRoot,
           ...(Number.isFinite(remainingTokens) && { budgetMaxTokens: Math.max(0, Math.floor(remainingTokens)) }),
           ...(Number.isFinite(remainingWallClock) && { budgetWallClockSeconds: Math.max(0, Math.floor(remainingWallClock)) }),
+          ...(flow.budgets?.token_weights && { parentTokenWeights: flow.budgets.token_weights }),
           parentRunId: runId,
           parentStation: stationId,
         });
@@ -5394,7 +5455,9 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
       // accumulators exactly once, on every outcome that reports it — a failed
       // child still spent real tokens.
       const usageKnown = result.tokens !== undefined;
-      if (result.tokens !== undefined) for (const part of subflowFoldParts(result)) foldHarnessUsage(part.usage, part.adapter);
+      if (result.tokens !== undefined) {
+        for (const part of subflowFoldParts(result, flow.budgets?.token_weights)) foldHarnessUsage(part.usage, part.adapter, true);
+      }
       // With the child's per-adapter shares (issue #125), each usable and
       // each with a cache split, the span records their summed split for
       // reporting, plus any part of the total they do not cover as uncached
@@ -5422,6 +5485,13 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
           adapter: `subflow:${childFlowPath}`, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
           attributes: { child_run_id: childRunId, outcome: scrapReason },
         });
+        if (result.outcome === 'held') {
+          // A new attempt would use a fresh child id and lose the original
+          // child's pending intents and flow version guard.
+          escalateToHold(stateDb, db, cardId, stationId, card, scrapReason, err, runId, true,
+            { childRunId, attempt: attemptIndex });
+          return false;
+        }
         continue;
       }
 
@@ -5624,6 +5694,7 @@ function escalateToHold(
    * parked at the station.
    */
   moveToHoldLane: boolean = false,
+  subflow?: { childRunId: string; attempt: number },
 ): void {
   const destLane = moveToHoldLane ? 'hold' : card.lane;
   db.appendCardLog({
@@ -5652,6 +5723,10 @@ function escalateToHold(
   // the run hung until the wall-clock andon instead of surfacing the hold.
   stateDb
     .transaction(() => {
+      if (subflow) {
+        stateDb.query(`INSERT OR REPLACE INTO subflow_holds (run_id, card_id, station, child_run_id, attempt)
+                       VALUES (?, ?, ?, ?, ?)`).run(runId, cardId, stationId, subflow.childRunId, subflow.attempt);
+      }
       if (moveToHoldLane) {
         stateDb.prepare("UPDATE cards SET lane = 'hold', status = 'held' WHERE run_id = $runId AND id = $id").run({ $runId: runId, $id: cardId });
       } else {
@@ -6123,6 +6198,9 @@ function advanceCard(
   // ── State-db commit ───────────────────────────────────────────────────────
   stateDb
     .transaction(() => {
+      // Only a committed station result breaks a crash streak. Reclaiming a
+      // worker, retrying an attempt or parking a card is not progress.
+      if (nextLane !== 'scrap') resetResumeAttempts(stateDb, runId);
       if (reworkDelta > 0) {
         // Bump attempt alongside rework_count so the next execution at this
         // station writes card_log entries and a checkpoint at a distinct
@@ -6916,6 +6994,7 @@ function handleFanOutComplete(args: FanOutCompleteArgs): boolean {
   // ── Persist parent: status → awaiting_children, lane unchanged; release slot ─
   stateDb
     .transaction(() => {
+      resetResumeAttempts(stateDb, runId);
       stateDb
         .prepare("UPDATE cards SET status = 'awaiting_children' WHERE run_id = $runId AND id = $id")
         .run({ $runId: runId, $id: cardId });

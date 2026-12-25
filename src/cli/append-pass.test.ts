@@ -33,7 +33,10 @@ import { openConduitDB, type ConduitDB } from '../persistence/db';
 import type { ModelAdapter, ModelCall } from '../worker/adapter';
 import { runExecutor } from '../controller/executor';
 import { EXIT_PASS_REFUSED, EXIT_RUN_LEASE_CONFLICT } from '../run/run-passes';
-import { main, type CliDeps, type CliIO, type RunEngineArgs } from './main';
+import { resumeInterruptedRuns } from '../ingress/interrupted';
+import { createRunSlots } from '../ingress/run-slots';
+import { runFlowVersion } from '../run/interruption';
+import { getPinnedFlowVersion, main, type CliDeps, type CliIO, type RunEngineArgs } from './main';
 import { peekRunLeaseHolder } from '../run/run-lock';
 import { getRunState } from '../run/run-state';
 
@@ -126,6 +129,52 @@ async function runPass1(flowPath: string, deps: CliDeps): Promise<number> {
 async function appendPass(flowPath: string, deps: CliDeps, input = '{"n":2}'): Promise<number> {
   return main(['run', flowPath, '--run-id', RUN, '--input-inline', input, '--append-pass'], deps);
 }
+
+it('records a real token halt on run and resume even when a pick arrives during exit', async () => {
+  const flowPath = writeFlow(2);
+  const deps = makeDeps({ runEngine: async args => {
+    await runExecutor(args);
+    db.getStateDb().exec(`INSERT OR REPLACE INTO pending_hitl_resumes
+      SELECT run_id, id, lane, attempt FROM cards`);
+  } });
+  expect(await runPass1(flowPath, deps)).toBe(1);
+  const verdict = () => db.getStateDb().query('SELECT halt_cause, holder_pid FROM runs').get();
+  expect(verdict()).toEqual({ halt_cause: 'budget', holder_pid: null });
+  expect(db.getCard(RUN, `entry-${RUN}`)?.lane).toBe('only');
+  expect(await main(['resume', '--run', RUN, flowPath], deps)).toBe(0);
+  expect(verdict()).toEqual({ halt_cause: 'budget', holder_pid: null });
+  expect(db.getCard(RUN, `entry-${RUN}`)?.status).toBe('ready');
+  expect(io.errors.filter(line => line.includes('tokens budget exceeded'))).toHaveLength(2);
+});
+
+it('publishes a clean halt and lease release together', async () => {
+  db.getStateDb().exec(`
+    CREATE TRIGGER require_verdict BEFORE UPDATE OF holder_pid ON runs
+    WHEN NEW.holder_pid IS NULL AND NEW.outcome IS NOT 'halted'
+    BEGIN SELECT RAISE(ABORT, 'lease released before verdict'); END
+  `);
+  expect(await runPass1(writeFlow(), makeDeps())).toBe(1);
+  expect(db.getRun(RUN)).toMatchObject({ holder_pid: null, status: 'halted', outcome: 'halted' });
+});
+
+it('blocks automatic recovery of a deliberate halt when lease release fails', async () => {
+  db.getStateDb().exec(`
+    CREATE TRIGGER fail_release BEFORE UPDATE OF holder_pid ON runs
+    WHEN NEW.holder_pid IS NULL BEGIN SELECT RAISE(ABORT, 'release failed'); END
+  `);
+  expect(await runPass1(writeFlow(), makeDeps())).toBe(1);
+  expect(db.getRun(RUN)).toMatchObject({ holder_pid: process.pid, status: 'halted', outcome: 'halted' });
+  expect(db.getStateDb().query('SELECT resume_stopped FROM runs').get()).toEqual({ resume_stopped: 1 });
+  expect(io.errors.join(' ')).toContain('release failed');
+});
+
+it('does not overwrite a replacement driver on exit', async () => {
+  const deps = makeDeps({ runEngine: async () => {
+    db.getStateDb().exec("UPDATE runs SET holder_pid = 123456, status = 'running', outcome = NULL");
+  } });
+  await runPass1(writeFlow(), deps);
+  expect(db.getRun(RUN)).toMatchObject({ holder_pid: 123456, status: 'running', outcome: null });
+});
 
 describe('conduit run --append-pass: happy path', () => {
   it('seeds entry-<run>-p2, rewrites the seed, drives the engine, and records the run done', async () => {
@@ -578,6 +627,8 @@ describe('conduit run --pass-event: the kernel records which events a pass consu
       const seedPath = join(flowRoot, 'in.json');
       expect(readFileSync(seedPath, 'utf-8')).toBe('{"n":1}');
 
+      setVersion(flowPath, 2);
+      db.getStateDb().exec("UPDATE runs SET resume_claim = 'previous'");
       const raced = racedGetPassForEvent(db, 'ev-race');
       db.recordPassEvents('other-run', 1, ['ev-race']);
 
@@ -588,6 +639,8 @@ describe('conduit run --pass-event: the kernel records which events a pass consu
       );
 
       expect(exitCode).toBe(0);
+      expect(runFlowVersion(db, RUN)).toBe(1);
+      expect(db.getStateDb().query('SELECT resume_claim FROM runs').get()).toEqual({ resume_claim: 'previous' });
       // The refused pass's own seed write, done before the rolled-back
       // transaction, must not stick: the file must still hold what pass 1
       // (the last pass that actually committed) consumed.
@@ -648,6 +701,40 @@ describe('conduit resume: a run that has taken passes spends from one budget', (
 
     expect(engine.calls).toHaveLength(3);
     expect(engine.calls[2]!.budgetMaxTokens).toBe(300);
+  });
+
+  it('tracks the exact child spend included in the pass allowance before a repair finishes', async () => {
+    const flowPath = writeFlow(300);
+    const engine = completingEngine();
+    const deps = makeDeps({ runEngine: engine.runEngine, runSubflow: async () => ({ outcome: 'done', tokens: 200 }) });
+    await haltedPass2(flowPath, deps);
+    db.insertRun({ run_id: 'child', status: 'running', input_fingerprint: 'fp', flow: 'child.yaml' });
+    db.appendJournalSpan({ runId: RUN, cardId: `entry-${RUN}-p2`, station: 'call', attempt: 0,
+      name: 'call.subflow', adapter: 'subflow:child.yaml', attributes: { child_run_id: 'child' },
+      usage: { model: '', inputTokens: 100, outputTokens: 0, costUsd: 0 } });
+    db.appendJournalSpan({ runId: 'child', cardId: 'c', station: 'draft', attempt: 0, name: 'draft.transform',
+      usage: { model: 'm', inputTokens: 100, outputTokens: 0, costUsd: 0 } });
+
+    expect(await main(['resume', '--run', RUN, flowPath], deps)).toBe(0);
+    const resumed = engine.calls[2]!;
+    expect(resumed.budgetMaxTokens).toBe(200);
+    db.appendJournalSpan({ runId: 'child', cardId: 'c', station: 'finish', attempt: 0, name: 'finish.transform',
+      usage: { model: 'm', inputTokens: 100, outputTokens: 0, costUsd: 0 } });
+    db.getStateDb().exec("UPDATE runs SET status = 'done', outcome = 'complete' WHERE run_id = 'child'");
+    const report = await resumed.runSubflow!({ flowPath: 'child.yaml', projectRoot: flowRoot, runId: 'child',
+      parentRunId: RUN, parentStation: 'call' });
+    expect(report).toMatchObject({ tokens: 200, deductedTokens: 100 });
+  });
+
+  it('deducts prior child usage from its own ceiling before accepting a parent allowance', async () => {
+    const flowPath = writeFlow(1000);
+    const engine = completingEngine();
+    const deps = makeDeps({ runEngine: engine.runEngine });
+    await runPass1(flowPath, deps);
+    db.getStateDb().exec("UPDATE cards SET lane = 'only', status = 'ready'");
+    spend(700);
+    expect(await main(['resume', '--run', RUN, flowPath, '--budget-tokens', '500'], deps)).toBe(0);
+    expect(engine.calls[1]!.budgetMaxTokens).toBe(300);
   });
 
   it('leaves a single-pass run with its per-invocation budget', async () => {
@@ -1270,5 +1357,124 @@ describe('conduit run --append-pass: the pre-staged-overwrite guard', () => {
     rmSync(join(flowRoot, 'in.json'));
     expect(await main(['run', flowPath, '--run-id', RUN, '--input-inline', '{"n":2}'], deps)).toBe(1);
     expect(io.errors.join('\n')).toContain('run-id conflict');
+  });
+});
+
+function setVersion(path: string, version: number) {
+  writeFileSync(path, readFileSync(path, 'utf8').replace(/flow_version: \d+/, 'flow_version: ' + version));
+}
+
+describe('pass version', () => {
+  it('a delayed supervisor cannot stop a successor that died after seeding', async () => {
+    const path = writeFlow();
+    const state = db.getStateDb();
+    expect(await runPass1(path, makeDeps())).toBe(1);
+    db.acceptIngressEvent('old', 1, { runId: RUN, flowId: 'a', flowPath: path, substrateJson: '{}' });
+    db.markIngressSpawned('old');
+    state.exec("UPDATE runs SET holder_pid = 2147483647, status = 'running'");
+    const slots = createRunSlots();
+    const exit = Promise.withResolvers<void>();
+    const sweep = () => resumeInterruptedRuns({
+      db, slots, now: Date.now,
+      resumeSpawn: async () => {
+        state.exec(`
+          UPDATE cards SET lane = 'done', status = 'complete';
+          UPDATE runs SET holder_pid = NULL, status = 'done', outcome = 'complete', resume_attempts = 0
+        `);
+        await exit.promise;
+        return { ok: true };
+      },
+    });
+
+    expect(sweep().resumed).toEqual([RUN]);
+    // The CLI can append between verdict publication and child exit.
+    expect(await appendPass(path, makeDeps({ runEngine: async () => {
+      state.exec('UPDATE runs SET holder_pid = 2147483647');
+    } }))).toBe(1);
+    exit.resolve();
+    await Bun.sleep(0);
+    expect(db.getIngressLog({ outcome: 'spawn_failed' })).toEqual([]);
+    expect(state.query('SELECT resume_stopped FROM runs').get()).toEqual({ resume_stopped: 0 });
+    expect(sweep().resumed).toEqual([RUN]);
+    await Bun.sleep(0);
+  });
+
+  it('pins the new version when a concluded run takes another pass', async () => {
+    const path = writeFlow();
+    const engine = completingEngine();
+    const deps = makeDeps({ runEngine: engine.runEngine });
+    expect(await runPass1(path, deps)).toBe(0);
+    expect(runFlowVersion(db, RUN)).toBe(1);
+    setVersion(path, 2);
+    expect(await appendPass(path, deps)).toBe(0);
+    expect(engine.calls.map(call => call.flow.version)).toEqual([1, 2]);
+    expect(runFlowVersion(db, RUN)).toBe(2);
+    expect(db.getCard(RUN, `entry-${RUN}-p2`)?.lane).toBe('done');
+  });
+
+  it('protects an unfinished second pass against another append and a changed resume', async () => {
+    const path = writeFlow();
+    const deps = makeDeps({ runEngine: completingEngine().runEngine });
+    expect(await runPass1(path, deps)).toBe(0);
+    setVersion(path, 2);
+    expect(await appendPass(path, makeDeps())).toBe(1);
+    setVersion(path, 3);
+    expect(await appendPass(path, deps)).toBe(EXIT_PASS_REFUSED);
+    expect(await main(['resume', path, '--run', RUN], deps)).toBe(1);
+    expect(io.errors.join(' ')).toContain('pinned=2, current=3');
+    expect(runFlowVersion(db, RUN)).toBe(2);
+    setVersion(path, 2);
+    expect(await main(['resume', path, '--run', RUN], deps)).toBe(0);
+    expect(db.getCard(RUN, `entry-${RUN}-p2`)?.lane).toBe('done');
+  });
+
+  it('leaves the pin and input alone when recovery has stopped', async () => {
+    const path = writeFlow();
+    const deps = makeDeps({ runEngine: completingEngine().runEngine });
+    expect(await runPass1(path, deps)).toBe(0);
+    db.getStateDb().query('UPDATE runs SET resume_stopped = 1 WHERE run_id = ?').run(RUN);
+    setVersion(path, 2);
+    expect(await appendPass(path, deps)).toBe(EXIT_PASS_REFUSED);
+    expect(io.errors.join(' ')).toContain('stopped');
+    expect(runFlowVersion(db, RUN)).toBe(1);
+    expect(readFileSync(join(flowRoot, 'in.json'), 'utf8')).toBe('{"n":1}');
+    expect(peekRunLeaseHolder(db, RUN)).toBeNull();
+  });
+
+  it('ignores a different flow’s shared pin when appending after a v13 upgrade', async () => {
+    const paths = { stateDbPath: join(flowRoot, 'state.sqlite'), journalDbPath: join(flowRoot, 'journal.sqlite') };
+    db.close();
+    db = openConduitDB(paths);
+    const a = writeFlow();
+    const b = join(flowRoot, 'other.yaml');
+    writeFileSync(b, readFileSync(a, 'utf8').replace('pr-loop', 'other').replace('in.json', 'other.json').replace('p.md', 'other.md'));
+    writeFileSync(join(flowRoot, 'other.md'), 'Echo: {{other.json}}');
+    setVersion(b, 2);
+    const engine = completingEngine();
+    const deps = makeDeps({ runEngine: engine.runEngine });
+    expect(await runPass1(a, deps)).toBe(0);
+    expect(await main(['run', b, '--run-id', 'other', '--input-inline', '{"n":2}'], deps)).toBe(0);
+
+    // Reopen the two concluded runs with the v13 schema and its sole shared pin.
+    db.getStateDb().exec(`ALTER TABLE active_workers DROP COLUMN pid_start_time;
+      ALTER TABLE runs DROP COLUMN halt_cause;
+      ALTER TABLE runs DROP COLUMN holder_cgroup;
+      ALTER TABLE runs DROP COLUMN holder_clock;
+      ALTER TABLE runs DROP COLUMN resume_attempts;
+      ALTER TABLE runs DROP COLUMN resume_claim;
+      ALTER TABLE runs DROP COLUMN resume_stopped;
+      ALTER TABLE runs DROP COLUMN flow_version;
+      DROP TABLE pending_hitl_resumes;
+      DROP TABLE subflow_holds;
+      DROP TABLE resume_notices;
+      PRAGMA user_version = 13;`);
+    db.close();
+    db = openConduitDB(paths);
+    expect(getPinnedFlowVersion(db)).toBe(2);
+    expect(runFlowVersion(db, RUN)).toBeNull();
+    expect(await appendPass(a, makeDeps({ runEngine: engine.runEngine }))).toBe(0);
+    expect(runFlowVersion(db, RUN)).toBe(1);
+    expect(runFlowVersion(db, 'other')).toBeNull();
+    expect(getPinnedFlowVersion(db)).toBe(2);
   });
 });

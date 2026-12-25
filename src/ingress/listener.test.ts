@@ -77,6 +77,7 @@ import {
   type ListenerDeps,
   type ListenerConfig,
 } from './listener';
+import { acquireResumeLease } from '../run/interruption';
 import { createRunSlots } from './run-slots';
 import { deriveIngressRunId } from './run-id';
 import type { HitlResumeSpawn } from './adapters/slack-events';
@@ -462,6 +463,70 @@ describe('separation from the per-run kernel (AC5, FR-1, NFR-1)', () => {
 // ===========================================================================
 
 describe('slack adapter wiring', () => {
+  for (const after of ['ready', 'advanced', 'stopped', 'limit', 'removed', 'budget', 'refused', 'resume-budget', 'crash'] as const) {
+    it(`rechecks a busy reply at boot only for the same eligible selection (${after})`, async () => {
+      const runId = 'reply-run';
+      const path = '/flows/s.yaml';
+      db.acceptIngressEvent('first', NOW, { flowId: 'flowS', flowPath: path, runId, substrateJson: '{}' });
+      db.markIngressSpawned('first');
+      db.insertRun({ run_id: runId, flow: path, input_fingerprint: 'fp', status: 'running', holder_pid: process.pid });
+      db.insertCard({ run_id: runId, id: 'ask', parent_id: null, lane: 'select', status: 'held',
+        wave: 0, attempt: 0, owned_paths: [], rework_count: 0 });
+      db.appendJournalSpan({ runId, cardId: 'ask', station: 'select', attempt: 0, name: 'hitl.ask',
+        attributes: { correlation_id: 'hitl::ask::select::0', channel: 'C-DEPLOY', ts: '123.456', short_list: ['red', 'blue'] } });
+      const calls: string[] = [];
+      const notices: string[] = [];
+      const boot = async () => expectStarted(await startListener(makeDeps({
+        alert: async notice => { notices.push(notice.reason); },
+        loadFlow: loadFlowFrom({ [path]: makeFlow(slackIngress('C-DEPLOY'), '#s-alerts') }),
+        resumeSpawn: async req => {
+          calls.push(req.runId);
+          if (after === 'crash') return { ok: false, interrupted: true };
+          if (after === 'refused') return { ok: false, error: 'version mismatch' };
+          expect(acquireResumeLease(db, runId, NOW, 1, req.claim)).toEqual({ acquired: true });
+          if (after === 'resume-budget') db.getStateDb().exec(`
+            UPDATE runs SET holder_pid = NULL, status = 'halted', outcome = 'halted', halt_cause = 'budget';
+            INSERT INTO pending_hitl_resumes SELECT run_id, id, lane, attempt FROM cards
+          `);
+          return { ok: true };
+        },
+      }), baseConfig({ allowlist: { flowS: path } })));
+      const listener = await boot();
+      await listener.handleSlack({
+        headers: { 'X-Slack-Signature': 'v0=stub', 'X-Slack-Request-Timestamp': '1700000000' },
+        rawBody: JSON.stringify({ event_id: 'Ev1', event: {
+          type: 'message', channel: 'C-DEPLOY', user: 'U1', thread_ts: '123.456', text: '1',
+        } }),
+      }).processed;
+      expect(db.getCard(runId, 'ask')?.status).toBe('ready');
+      expect(calls).toEqual([]);
+      db.getStateDb().exec("UPDATE runs SET holder_pid = NULL, status = 'halted', outcome = 'halted'");
+      if (after === 'budget') db.getStateDb().exec("UPDATE runs SET halt_cause = 'budget'");
+      if (after === 'removed') db.getStateDb().exec("UPDATE ingress_events SET flow_id = 'removed'");
+      if (after === 'advanced') db.getStateDb().exec("UPDATE cards SET lane = 'publish'");
+      if (after === 'stopped') db.getStateDb().exec('UPDATE runs SET resume_stopped = 1');
+      if (after === 'limit') db.getStateDb().exec('UPDATE runs SET resume_attempts = 3');
+      db.close();
+      db = openConduitDB({ stateDbPath: join(dir, 'state.sqlite'), journalDbPath: join(dir, 'journal.sqlite') });
+      await boot();
+      await Bun.sleep(0);
+      await boot();
+      if (after === 'crash') {
+        for (let i = 0; i < 3; i++) {
+          await Bun.sleep(0);
+          await boot();
+        }
+        expect(calls).toEqual([runId, runId, runId]);
+        expect(notices).toHaveLength(1);
+      } else {
+        const stopped = after === 'refused' || after === 'resume-budget';
+        expect(calls).toEqual(after === 'ready' || stopped ? [runId] : []);
+        expect(notices).toHaveLength(stopped || after === 'limit' ? 1 : 0);
+      }
+      expect(db.getStateDb().query('SELECT * FROM pending_hitl_resumes').all()).toEqual([]);
+    });
+  }
+
   it('wires the slack adapter so a signed event in an allowlisted channel spawns a run', async () => {
     const flows = { '/flows/s.yaml': makeFlow(slackIngress('C-DEPLOY'), '#s-alerts') };
     const deps = makeDeps({ loadFlow: loadFlowFrom(flows) });
@@ -1238,10 +1303,27 @@ describe('parked-run resume (issue #7)', () => {
     return runId;
   }
 
-  function recordingResume(): { seam: HitlResumeSpawn; calls: Array<{ flowPath: string; runId: string }> } {
-    const calls: Array<{ flowPath: string; runId: string }> = [];
+  function recordingResume(): { seam: HitlResumeSpawn; calls: Array<{ flowPath: string; runId: string; claim: string }> } {
+    const calls: Array<{ flowPath: string; runId: string; claim: string }> = [];
     // Never resolves: the resumed run is "still executing" for the whole test.
     return { calls, seam: (req) => { calls.push(req); return new Promise(() => {}); } };
+  }
+
+  for (const [name, path] of [['removed', '/flows/a.yaml'], ['flowA', '/old/a.yaml']] as const) {
+    it(`stops an interrupted run outside the active allowlist (${name}, ${path})`, async () => {
+      const runId = seedParkedIngressRun('old', NOW_S - 30);
+      db.getStateDb().query('UPDATE ingress_events SET flow_id = ?, flow_path = ?').run(name, path);
+      db.getStateDb().exec("UPDATE runs SET holder_pid = 2147483647, status = 'running', outcome = NULL");
+      const resume = recordingResume();
+      const deps = makeDeps({
+        loadFlow: loadFlowFrom({ '/flows/a.yaml': makeFlow(webhookIngress('/hooks/a'), '#a') }),
+        resumeSpawn: resume.seam,
+      });
+      expectStarted(await startListener(deps, baseConfig({ allowlist: { flowA: '/flows/a.yaml' } })));
+      expect(resume.calls).toEqual([]);
+      expect(db.getIngressLog({ outcome: 'spawn_failed' })[0]?.reason).toContain('allowlist');
+      expect(db.getRun(runId)?.holder_pid).toBe(2147483647);
+    });
   }
 
   it('resumes a run that was parked at boot, once its gate has passed, on the boot sweep', async () => {
@@ -1259,7 +1341,7 @@ describe('parked-run resume (issue #7)', () => {
 
     // `conduit resume`, not a re-driven `conduit run --run-id` (which only
     // prints the run state and exits 0 for an existing run).
-    expect(resume.calls).toEqual([{ flowPath: '/flows/a.yaml', runId }]);
+    expect(resume.calls).toEqual([{ flowPath: '/flows/a.yaml', runId, claim: expect.any(String) }]);
     expect(respawned).toEqual([]);
     expect(spawnCalls).toEqual([]);
     expect(db.getIngressEvent('evt-parked')).toMatchObject({ spawn_state: 'spawned', spawn_attempts: 1 });
@@ -1288,7 +1370,7 @@ describe('parked-run resume (issue #7)', () => {
     clock = NOW + 601_000;
     tick!();
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    expect(resume.calls).toEqual([{ flowPath: '/flows/a.yaml', runId }]);
+    expect(resume.calls).toEqual([{ flowPath: '/flows/a.yaml', runId, claim: expect.any(String) }]);
     listener.redrive.stop();
   });
 

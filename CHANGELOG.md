@@ -13,6 +13,14 @@ historical context, not public releases or public repository history.
 
 ### Added
 
+- `conduit listen` resumes interrupted ingress runs at startup and on each
+  sweep. This needs a matching flow name and path in the active allowlist
+  and evidence of cgroup cleanup, a host reboot or a newer PID 1. A
+  systemd restart can replace the old cgroup directory. The listener
+  alerts once on refusal or after three interrupted resumes
+  without a completed station. `conduit run status` shows recovery progress
+  and the manual command when needed (#221, #46, #49).
+
 - Harness stations can run their child as a second login, set per station
   with `worker.run_as` or for every station with `CONDUIT_HARNESS_USER`
   ([#181](https://github.com/theaiteam-dev/conduit/issues/181)). The child
@@ -70,8 +78,11 @@ historical context, not public releases or public repository history.
   Operation not permitted`. Declare `worker.switch_caps: keep` on that station
   ([#191](https://github.com/theaiteam-dev/conduit/issues/191)). Deployments
   that do not grant the capabilities are not affected.
-- The state DB schema is version 13 (adds `harness_sessions`). An older DB is
-  migrated on open; a binary older than this one refuses a version 13 DB.
+- The state DB schema is version 14. It adds `harness_sessions`, per-run flow
+  versions, resume reservations, attempt counts, stop notices and held
+  subflow dependencies. Older databases migrate on open. Older binaries
+  refuse a version 14 database. Runs without a per-run version need manual
+  review before their first resume.
 
 ## [2.1.0] - 2026-11-10
 

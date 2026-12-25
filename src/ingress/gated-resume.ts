@@ -2,22 +2,100 @@
  * Slot-gated `conduit resume` (the pre-public run-slot and HITL review; issue #7).
  *
  * A resume is a real process against the same serial model box as a launch, so
- * it draws from the listener's run-slot pool — but two callers want different
+ * it draws from the listener's run-slot pool — but callers want different
  * behaviour when the pool is saturated:
  *
  *   - a HITL reply (runGatedHitlResume) BYPASSES the gate: a human's pick
  *     resumes work that was already admitted once, arrives at human latency,
  *     and queueing it behind a photo backlog reads as a broken reply loop.
- *   - a parked-run resume (ingress/parked.ts) must NOT bypass: a provider rate
+ *   - a parked or interrupted resume must NOT bypass: a provider rate
  *     limit is exactly the moment a stampede of resumes is wrong, and nothing
  *     is waiting on the other end.
  *
- * Both suppress a resume for a run whose resume is already in flight (the
+ * All suppress a resume for a run whose resume is already in flight (the
  * double-driver failure mode — the run lease would reject the loser anyway,
  * so suppression only saves the doomed spawn).
  */
 import type { ConduitDB } from '../persistence/db';
 import type { RunSlots } from './run-slots';
+import { leaseClaimFor, leaseClock } from '../run/run-lock';
+import { claimIsLive, hasLiveDriver, RESUME_LIMIT } from '../run/interruption';
+
+export function newResumeClaim(parked = false, selection = false): string {
+  const owner = leaseClaimFor(process.pid, Date.now());
+  return JSON.stringify({ parked, selection, holderPid: owner.pid, holderStartTime: owner.startTime, holderClock: leaseClock(), id: crypto.randomUUID() });
+}
+
+export function hasResumeReservation(db: ConduitDB, runId: string): boolean {
+  const row = db.getStateDb().query('SELECT resume_claim FROM runs WHERE run_id = ?')
+    .get(runId) as { resume_claim: string | null } | null;
+  return claimIsLive(row?.resume_claim ?? null);
+}
+
+export function hasPendingSelection(db: ConduitDB, runId: string): boolean {
+  return !!db.getStateDb().query(`
+    SELECT 1 FROM pending_hitl_resumes p JOIN cards c ON c.run_id = p.run_id AND c.id = p.card_id
+    WHERE p.run_id = ? AND c.lane = p.station AND c.attempt = p.attempt
+      AND c.status = 'ready' AND c.release_at IS NULL LIMIT 1
+  `).get(runId);
+}
+
+/** A park or queued selection reserves an attempt only until the child takes its lease. */
+export function reserveResume(
+  db: ConduitDB, runId: string, source: 'parked' | 'hitl' | 'subflow',
+  selection?: { allowedFlows: ReadonlyMap<string, string>; flowPath: string },
+): { claim: string } | { reason: 'busy' | 'stopped' | 'unavailable' | 'consumed' | 'unbound' }
+  | { reason: 'limit'; priorClaim: string | null; eventId: string; flowId: string } {
+  const state = db.getStateDb();
+  return state.transaction(() => {
+    if (hasLiveDriver(db, runId) || hasResumeReservation(db, runId)) return { reason: 'busy' as const };
+    const run = db.getRun(runId);
+    if (!run || (source === 'parked' && (run.status !== 'halted' || run.outcome !== 'parked'))) return { reason: 'unavailable' as const };
+    if (source === 'subflow' && (run.holder_pid == null || run.status === 'done' || run.outcome === 'parked' ||
+        state.query("SELECT 1 FROM cards WHERE run_id = ? AND status = 'held'").get(runId))) {
+      return { reason: 'unavailable' as const };
+    }
+    if (selection) {
+      // A dead holder belongs to bounded interruption recovery. A clean
+      // exit after the final poll leaves no holder and needs this queue.
+      if (run.holder_pid != null) return { reason: 'busy' as const };
+      const ready = hasPendingSelection(db, runId);
+      const binding = state.query(`
+        SELECT event_id, flow_id, flow_path FROM ingress_events WHERE run_id = ? AND flow_path IS NOT NULL
+        ORDER BY received_at DESC, rowid DESC LIMIT 1
+      `).get(runId) as { event_id: string; flow_id: string | null; flow_path: string } | null;
+      if (!ready || run.status === 'done' || !binding?.flow_id || binding.flow_path !== selection.flowPath ||
+          selection.allowedFlows.get(binding.flow_id) !== selection.flowPath) {
+        state.query('DELETE FROM pending_hitl_resumes WHERE run_id = ?').run(runId);
+        return { reason: !ready || run.status === 'done' ? 'consumed' as const : 'unbound' as const };
+      }
+      // Losing both processes before lease acquisition leaves the selection
+      // queued. Bound repeated preflight deaths across listener restarts.
+      const exhausted = state.query(`
+        SELECT resume_claim FROM runs WHERE run_id = ? AND resume_stopped = 0 AND resume_attempts >= ?
+      `).get(runId, RESUME_LIMIT) as { resume_claim: string | null } | null;
+      if (exhausted) return { reason: 'limit' as const, priorClaim: exhausted.resume_claim,
+        eventId: binding.event_id, flowId: binding.flow_id };
+    }
+    const parked = source === 'parked';
+    const claim = newResumeClaim(parked, !!selection);
+    const changed = state.query(`
+      UPDATE runs SET resume_claim = ?, resume_attempts = resume_attempts + ?
+      WHERE run_id = ? AND resume_stopped = 0 AND resume_attempts < ?
+        AND (? != 'hitl' OR halt_cause IS NOT 'budget')
+    `).run(claim, Number(parked || !!selection), runId, RESUME_LIMIT, source).changes;
+    if (!changed && selection) state.query('DELETE FROM pending_hitl_resumes WHERE run_id = ?').run(runId);
+    return changed ? { claim } : { reason: 'stopped' as const };
+  }).immediate();
+}
+
+export function releaseResume(db: ConduitDB, runId: string, claim: string): void {
+  db.getStateDb().query('UPDATE runs SET resume_claim = NULL WHERE run_id = ? AND resume_claim = ?').run(runId, claim);
+}
+
+export function resumeInFlight(slots: RunSlots, runId: string): boolean {
+  return ['hitl-resume', 'parked-resume', 'interrupted-resume'].some(source => slots.inFlight(`${source}:${runId}`));
+}
 
 export interface GatedResumeOptions {
   /** Slot registration id, e.g. `hitl-resume:<runId>`. */
@@ -25,7 +103,7 @@ export interface GatedResumeOptions {
   runId: string;
   /** ingress_log source for the suppression entry. */
   source: string;
-  /** Run anyway when every slot is busy (unregistered — see the header). */
+  /** Run even when every slot is busy. */
   bypassWhenSaturated: boolean;
 }
 
@@ -48,7 +126,9 @@ export function startGatedResume(
   opts: GatedResumeOptions,
   resume: () => Promise<void>,
 ): GatedResumeStart {
-  const acquisition = slots.tryAcquire(opts.slotId);
+  const acquisition = resumeInFlight(slots, opts.runId)
+    ? 'duplicate'
+    : slots.tryAcquire(opts.slotId, opts.bypassWhenSaturated);
   if (acquisition === 'duplicate') {
     db.appendIngressLog({
       source: opts.source,
@@ -75,7 +155,6 @@ export function startGatedResume(
     throw err;
   }
   const done = running.finally(() => {
-    // A bypassed resume was never registered, so there is nothing to free.
     if (acquisition === 'acquired') slots.release(opts.slotId);
   });
   return { outcome: 'ran', done };
@@ -89,9 +168,8 @@ export function startGatedResume(
  *     accounting stays honest in the common case.
  *   - Saturated   → the resume proceeds ANYWAY (bypass). Under saturation
  *     `max_concurrent_runs` can therefore be exceeded by in-flight resumes —
- *     bounded by the number of parked runs. (Bypassed resumes are not
- *     registered, so saturation-time duplicates still fall through to the run
- *     lease — same protection, one step later.)
+ *     bounded by the number of held runs. Keep the registration so sweeps
+ *     and other replies still see a bypassed resume.
  *   - A resume for the SAME run already in flight → suppressed (logged as
  *     'duplicate').
  */

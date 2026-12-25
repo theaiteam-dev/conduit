@@ -150,7 +150,7 @@ const MUTANTS: Mutant[] = [
   {
     id: 'subflow-fold',
     file: 'src/controller/executor.ts',
-    find: 'if (result.tokens !== undefined) for (const part of subflowFoldParts(result)) foldHarnessUsage(part.usage, part.adapter);',
+    find: 'for (const part of subflowFoldParts(result, flow.budgets?.token_weights)) foldHarnessUsage(part.usage, part.adapter, true);',
     replace: '/* MUTATION-CHECK: subflow fold deleted */',
     guards: ['src/controller/executor-subflow.test.ts'],
     why:

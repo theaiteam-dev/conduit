@@ -107,10 +107,10 @@ function recordingAlert(): { seam: (a: SpawnFailedAlert) => Promise<void>; alert
 /** A resume seam that records requests and lets the test decide when each child exits. */
 function launchingResume(): {
   seam: HitlResumeSpawn;
-  calls: Array<{ flowPath: string; runId: string }>;
+  calls: Array<{ flowPath: string; runId: string; claim: string }>;
   finish(runId: string, result?: { ok: boolean; error?: string }): void;
 } {
-  const calls: Array<{ flowPath: string; runId: string }> = [];
+  const calls: Array<{ flowPath: string; runId: string; claim: string }> = [];
   const ends = new Map<string, (r: { ok: boolean; error?: string }) => void>();
   const seam: HitlResumeSpawn = (req) => {
     calls.push(req);
@@ -304,7 +304,11 @@ describe('resumeDueParkedRuns', () => {
 
     const report = await resumeDueParkedRuns(d);
 
-    expect(resume.calls).toEqual([{ flowPath: '/flows/a.yaml', runId: 'run-1' }]);
+    const row = db.getStateDb().query('SELECT resume_claim FROM runs').get() as { resume_claim: string };
+    expect(row.resume_claim).toBeString();
+    expect(resume.calls).toEqual([{ flowPath: '/flows/a.yaml', runId: 'run-1', claim: row.resume_claim }]);
+    await resumeDueParkedRuns({ ...d, slots: createRunSlots() });
+    expect(resume.calls).toHaveLength(1);
     expect(report.resumed).toEqual(['run-1']);
     // The resumed run is a real process against the model box: it owns a slot
     // for as long as it runs.
@@ -533,6 +537,23 @@ describe('resumeDueParkedRuns', () => {
     expect(db.getIngressEvent('e1')!.spawn_state).toBe('spawned');
   });
 
+  it('stops once when a late pick races a token halt after a park', async () => {
+    seedIngressRun('e1', 'run-1');
+    parkRun('run-1', NOW_S - 1);
+    const { deps: d, resume, alert } = deps();
+    await resumeDueParkedRuns(d);
+    db.getStateDb().exec(`
+      UPDATE cards SET release_at = NULL;
+      INSERT INTO pending_hitl_resumes SELECT run_id, id, lane, attempt FROM cards;
+      UPDATE runs SET outcome = 'halted', halt_cause = 'budget'
+    `);
+    resume.finish('run-1', { ok: true });
+    await settle();
+    await resumeDueParkedRuns(d);
+    expect(alert.alerts).toHaveLength(1);
+    expect(db.getStateDb().query('SELECT resume_stopped FROM runs').get()).toEqual({ resume_stopped: 1 });
+  });
+
   it('after the resume: a completed run is logged as accepted, the way a HITL resume is', async () => {
     seedIngressRun('e1', 'run-1');
     parkRun('run-1', NOW_S - 1);
@@ -550,4 +571,22 @@ describe('resumeDueParkedRuns', () => {
     expect(alert.alerts).toHaveLength(0);
     expect(d.slots.inFlightCount()).toBe(0);
   });
+});
+
+it('bounds repeated parked child deaths before lease acquisition', async () => {
+  seedIngressRun('e1', 'run-1');
+  parkRun('run-1', NOW_S - 1);
+  let launches = 0;
+  const alert = recordingAlert();
+  for (let i = 0; i < 6; i++) {
+    await resumeDueParkedRuns({
+      db, slots: createRunSlots(), now: () => NOW_MS,
+      alerts: { channels: {}, globalAlertChannel: '#ops', alert: alert.seam },
+      resumeSpawn: async () => { launches++; return { ok: false, interrupted: true }; },
+    });
+    await settle();
+  }
+  expect(launches).toBe(3);
+  expect(alert.alerts).toHaveLength(1);
+  expect(alert.alerts[0]?.reason).toContain('conduit resume');
 });

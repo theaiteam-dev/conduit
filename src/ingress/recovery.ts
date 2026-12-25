@@ -19,7 +19,7 @@
  *      so that listRedrivable skips it on the next boot (no unbounded auto-retry).
  *   5. Every FAILURE outcome fires the alert seam, exactly as the hot spawn path
  *      does (#8) — a launch that fails permanently or transiently, and a launched
- *      child that dies. Alerting is bookkeeping, so it lives here rather than in
+ *      child that fails outside park or interruption recovery. Alerting is bookkeeping, so it lives here rather than in
  *      the launch-only seam (invariant 1), and it is BEST EFFORT: fireRedriveAlert
  *      is started but never awaited, so neither a throwing alert nor one that
  *      never settles can block markIngressFailed, the ingress_log entry, or the
@@ -29,7 +29,7 @@
  *      finishes in milliseconds instead of running as long as the runs it
  *      recovered, and boot no longer waits out a recovered render before the
  *      listener serves. The launched child keeps its run slot until it exits and
- *      is marked failed there if it dies (watchRedrivenChildExit).
+ *      is left spawned if interrupted (watchRedrivenChildExit).
  *
  * Mirrors the increment-before-effect discipline from the kernel outbox
  * (src/checkpoint/checkpoint.ts): the increment is persisted before the launch,
@@ -42,7 +42,10 @@ import {
   UNATTRIBUTED_FLOW_ID,
   type RedriveAlerting,
 } from './alert-channel';
+import { exitFailure, requeueFailedLaunches } from './interrupted';
 import { routeKeyedEvent, type KeyedRunDeps } from './keyed-runs';
+import { interruptedRun, skipFailedRelaunch } from '../run/interruption';
+import { resumeInFlight } from './gated-resume';
 import { inspectParkedRun, recordPark } from './parked';
 import type { RunSlots } from './run-slots';
 import type { SpawnExit } from './spawn';
@@ -90,6 +93,7 @@ export type RespawnSeam = (event: IngressEventRecord) => Promise<RedriveResult |
 export type { RedriveAlerting } from './alert-channel';
 
 export interface RedriveDeps {
+  canResume?: boolean;
   db: ConduitDB;
   respawn: RespawnSeam;
   /**
@@ -180,6 +184,7 @@ export async function redriveOnBoot(deps: RedriveDeps): Promise<RedriveReport> {
   // listRedrivable orders by received_at ASC, so a queued burst launches in
   // arrival order (the original listener-backpressure work).
   // A throw here ends the sweep; the periodic runner catches it (issue #47).
+  if (deps.slots) requeueFailedLaunches(db, deps.slots, cap, source, deps.alerts);
   const redrivable = db.listRedrivable(cap);
 
   for (const [index, event] of redrivable.entries()) {
@@ -214,6 +219,18 @@ async function redriveRow(
   report: RedriveReport,
 ): Promise<'next' | 'stop'> {
   const { db, respawn, cap, source = 'boot-recovery', slots, alerts, now = Date.now } = deps;
+  // An existing pass already has its input. A second 'run' would only
+  // print status. Leave it for the resume phase, even at the launch cap.
+  if (event.run_id && (
+    (slots && resumeInFlight(slots, event.run_id)) ||
+    (event.spawn_state === 'failed' && (
+      (!isKeyedRow(db, event) && skipFailedRelaunch(db, event.run_id)) ||
+      interruptedRun(db, event.run_id)?.eventId === event.event_id
+    ))
+  )) {
+    report.deferred.push(event.event_id);
+    return 'next';
+  }
   // ── Keyed rows (issue #36) ────────────────────────────────────────────
   // Routed, not respawned: see RedriveDeps.keyed. A keyed row is not
   // reported as spawned/failed unless the router launched it; one it folded
@@ -281,7 +298,7 @@ async function redriveRow(
     if (launch.result === 'spawned' && launch.exited !== undefined) {
       slotHandedOff = true;
       void watchRedrivenChildExit(
-        { db, source, now, ...(alerts !== undefined && { alerts }), ...(slots !== undefined && { slots }) },
+        { db, source, now, canResume: !!deps.canResume, ...(alerts !== undefined && { alerts }), ...(slots !== undefined && { slots }) },
         event,
         launch.exited,
       );
@@ -371,7 +388,7 @@ function normalizeRedriveLaunch(value: RedriveResult | RedriveLaunch): RedriveLa
  * test in recovery.test.ts pins the order.
  */
 async function watchRedrivenChildExit(
-  deps: { db: ConduitDB; source: string; now: () => number; alerts?: RedriveAlerting; slots?: RunSlots },
+  deps: { db: ConduitDB; canResume: boolean; source: string; now: () => number; alerts?: RedriveAlerting; slots?: RunSlots },
   event: IngressEventRecord,
   exited: Promise<SpawnExit>,
 ): Promise<void> {
@@ -390,6 +407,8 @@ async function watchRedrivenChildExit(
     if (reason === null) return; // clean exit — the row stays 'spawned'
 
     if (event.run_id !== null) {
+      reason = exitFailure(reason, interruptedRun(db, event.run_id), deps.canResume);
+      if (reason === null) return;
       const parked = inspectParkedRun(db, event.run_id, Math.floor(now() / 1000));
       if (parked !== null) {
         await recordPark(db, alerts?.alert, {
@@ -570,6 +589,7 @@ export function startPeriodicRedrive(deps: PeriodicRedriveDeps): PeriodicRedrive
     let report: RedriveReport | null = null;
     try {
       report = await redriveOnBoot({
+        canResume: !!deps.canResume,
         db,
         respawn,
         cap,

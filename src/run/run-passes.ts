@@ -87,8 +87,9 @@ export function remainingRunTokens(
   runId: string,
   maxTokens: number,
   override: FlowTokenWeights | undefined,
+  deductedByChild?: Map<string, number>,
 ): number {
-  return Math.floor(maxTokens - runBudgetTokens(db, runId, override));
+  return Math.floor(maxTokens - runBudgetTokens(db, runId, override, deductedByChild));
 }
 
 /** A journal span's classes, with the adapter that billed it. */
@@ -108,23 +109,28 @@ function rawTokens(row: LeafRow): number {
  * executor's roll-up fold counted it (ADR-0014: tokens the data does not
  * account for count at 1).
  */
-function leafRows(db: ConduitDB, runId: string, seen: ReadonlySet<string>): LeafRow[] {
+function leafRows(
+  db: ConduitDB, runId: string, seen: ReadonlySet<string>,
+  observeChild?: (child: string, rows: LeafRow[]) => void,
+): LeafRow[] {
   const out: LeafRow[] = [];
   for (const row of db.getSpanBudgetRows(runId)) {
     const child = row.childRunId;
     if (row.adapter?.startsWith('subflow:') && child !== null && !seen.has(child)) {
       const childRows = leafRows(db, child, new Set([...seen, child]));
       if (childRows.length > 0) {
-        out.push(...childRows);
         const uncovered = rawTokens(row) - childRows.reduce((n, r) => n + rawTokens(r), 0);
         if (uncovered > 0) {
-          out.push({
+          childRows.push({
             adapter: null, childRunId: null, inputTokens: uncovered, outputTokens: 0,
             cacheReadInputTokens: 0, cacheCreationInputTokens: 0, cacheSplit: false,
           });
         }
+        observeChild?.(child, childRows);
+        out.push(...childRows);
         continue;
       }
+      observeChild?.(child, [row]);
     }
     out.push(row);
   }
@@ -139,13 +145,17 @@ function leafRows(db: ConduitDB, runId: string, seen: ReadonlySet<string>): Leaf
  * journals a harness call's unaccounted remainder in `input_tokens` and a
  * subflow child's spans are read here rather than its rolled-up span.
  */
-export function runBudgetTokens(db: ConduitDB, runId: string, override: FlowTokenWeights | undefined): number {
-  let total = 0;
-  for (const row of leafRows(db, runId, new Set([runId]))) {
-    const classes = row.inputTokens + row.outputTokens + row.cacheReadInputTokens + row.cacheCreationInputTokens;
-    total += weightedUsageTokens(classes, row, resolveTokenWeights(override, row.adapter));
-  }
-  return total;
+export function runBudgetTokens(
+  db: ConduitDB, runId: string, override: FlowTokenWeights | undefined,
+  deductedByChild?: Map<string, number>,
+): number {
+  const sum = (rows: LeafRow[]) => rows.reduce((total, row) =>
+    total + weightedUsageTokens(rawTokens(row), row, resolveTokenWeights(override, row.adapter)), 0);
+  // Keep exactly the direct child's contribution from this traversal. A
+  // surviving child can add more spans before the parent repairs its hold.
+  return sum(leafRows(db, runId, new Set([runId]), (child, rows) => {
+    deductedByChild?.set(child, sum(rows));
+  }));
 }
 
 /**

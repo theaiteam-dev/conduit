@@ -433,3 +433,103 @@ describe('conduit resume bare — back-compat with default run id (AC6)', () => 
     expect(isDefault).toBe(true);
   });
 });
+
+it('checks all selected version pins before reclaiming or driving the first run', async () => {
+  for (const id of ['first', 'second']) {
+    seedRun(id);
+    seedInFlightCard(id, id);
+  }
+  db.getStateDb().exec("UPDATE runs SET flow_version = 2 WHERE run_id = 'second'");
+  const calls: string[] = [];
+  const deps = makeDeps({ runEngine: async args => { calls.push(args.runId!); } });
+  expect(await main(['resume', flowPath], deps)).toBe(1);
+  expect(calls).toEqual([]);
+  expect(db.getCard('first', 'first')?.status).toBe('working');
+  expect(await main(['resume', flowPath, '--rebind'], deps)).toBe(0);
+  expect(calls.sort()).toEqual(['first', 'second']);
+});
+
+it('a shared version pin alone cannot approve an unattended resume of a migrated run', async () => {
+  seedRun('legacy');
+  seedInFlightCard('legacy', 'c');
+  const claim = JSON.stringify({ id: 'preflight' });
+  db.getStateDb().query('UPDATE runs SET resume_claim = ?').run(claim);
+  const prev = process.env.CONDUIT_RESUME_CLAIM;
+  process.env.CONDUIT_RESUME_CLAIM = claim;
+  try {
+    expect(await main(['resume', flowPath, '--run', 'legacy'], makeDeps())).not.toBe(0);
+    expect(db.getCard('legacy', 'c')?.status).toBe('working');
+    expect(await main(['resume', flowPath, '--run', 'legacy'], makeDeps())).toBe(0);
+  } finally {
+    if (prev === undefined) delete process.env.CONDUIT_RESUME_CLAIM;
+    else process.env.CONDUIT_RESUME_CLAIM = prev;
+  }
+});
+
+it('only a manual resume releases the exact completed child attempt and keeps other holds', async () => {
+  const parentPath = join(flowRoot, 'parent.yaml');
+  writeFileSync(parentPath, `flow: parent
+flow_version: 1
+project_root: .
+terminal_lanes: [done, scrap, hold]
+stations:
+  - id: child
+    worker: { kind: subflow, flow: ./flow.yaml }
+    inputs: [in.json]
+    outputs: [out.json]
+    next: done
+`);
+  db.insertRun({ run_id: 'parent', flow: parentPath, input_fingerprint: 'fp', status: 'halted' });
+  const state = db.getStateDb();
+  for (const id of ['finished', 'busy', 'unfinished', 'failed', 'advanced']) {
+    seedRun(id);
+    db.insertCard({
+      run_id: 'parent', id, parent_id: null, lane: 'hold', status: 'held',
+      attempt: id === 'advanced' ? 3 : 1, wave: 0, owned_paths: [], rework_count: 0,
+    });
+    state.query("INSERT INTO subflow_holds (run_id, card_id, station, child_run_id, attempt) VALUES ('parent', ?, 'child', ?, 2)")
+      .run(id, id);
+  }
+  state.exec("UPDATE runs SET status = 'done', outcome = 'complete' WHERE run_id IN ('finished', 'busy', 'advanced')");
+  state.exec("UPDATE runs SET status = 'done', outcome = 'failed' WHERE run_id = 'failed'");
+  state.query("UPDATE runs SET holder_pid = ? WHERE run_id = 'busy'").run(process.pid);
+  const claim = JSON.stringify({ id: 'test', parked: false, holderPid: process.pid, holderStartTime: null });
+  state.query("UPDATE runs SET flow_version = 1, resume_claim = ? WHERE run_id = 'parent'").run(claim);
+  const argv = ['resume', parentPath, '--run', 'parent'];
+  const prev = process.env.CONDUIT_RESUME_CLAIM;
+  try {
+    process.env.CONDUIT_RESUME_CLAIM = claim;
+    expect(await main(argv, makeDeps())).toBe(0);
+    expect(db.getCard('parent', 'finished')?.status).toBe('held');
+    expect(await main(argv, makeDeps())).toBe(0);
+    expect(db.getCard('parent', 'finished')).toMatchObject({ lane: 'child', status: 'ready', attempt: 2 });
+    expect(db.getCard('parent', 'advanced')).toMatchObject({ lane: 'hold', status: 'held', attempt: 3 });
+    for (const id of ['busy', 'failed', 'unfinished']) expect(db.getCard('parent', id)?.status).toBe('held');
+    expect(state.query('SELECT card_id FROM subflow_holds ORDER BY card_id').all())
+      .toEqual([{ card_id: 'advanced' }, { card_id: 'busy' }, { card_id: 'failed' }, { card_id: 'unfinished' }]);
+  } finally {
+    if (prev === undefined) delete process.env.CONDUIT_RESUME_CLAIM;
+    else process.env.CONDUIT_RESUME_CLAIM = prev;
+  }
+});
+
+it('a listener needs restart evidence to reclaim a dead driver with process groups', async () => {
+  seedRun('orphan');
+  seedInFlightCard('orphan', 'c');
+  const claim = JSON.stringify({ id: 'cleanup', parked: false, holderPid: process.pid, holderStartTime: null });
+  db.getStateDb().query('UPDATE runs SET holder_pid = 2147483647, flow_version = 1, resume_claim = ?').run(claim);
+  const prev = process.env.CONDUIT_RESUME_CLAIM;
+  try {
+    process.env.CONDUIT_RESUME_CLAIM = claim;
+    const deps: CliDeps = { ...makeDeps(), containment: async () => ({ mechanism: 'process-group', reason: 'test' }) };
+    expect(await main(['resume', flowPath, '--run', 'orphan'], deps)).toBe(5);
+    expect(db.getCard('orphan', 'c')?.status).toBe('working');
+    expect(db.getRun('orphan')?.holder_pid).toBe(2147483647);
+    // A manual resume still works after the operator checks the old commands.
+    expect(await main(['resume', flowPath, '--run', 'orphan'], deps)).toBe(0);
+    expect(db.getCard('orphan', 'c')?.status).toBe('interrupted');
+  } finally {
+    if (prev === undefined) delete process.env.CONDUIT_RESUME_CLAIM;
+    else process.env.CONDUIT_RESUME_CLAIM = prev;
+  }
+});

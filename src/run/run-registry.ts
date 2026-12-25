@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { validateRunId } from './run-id';
 import type { ConduitDB, RunRecord } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
-import { isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness, type RunLeaseClaim } from './run-lock';
+import { isLeaseHolderAlive, leaseClock, peekRunLeaseHolder, type LeaseLiveness, type RunLeaseClaim } from './run-lock';
 import { isFailedLaunch } from './run-state';
 
 export type RegisterRunResult =
@@ -62,6 +62,7 @@ export function registerRun(
   validateRunId(runId);
 
   const normalizedProjectRoot = projectRoot ?? null;
+  const clock = holder ? leaseClock() : null;
   const stateDb = db.getStateDb();
   return withBusyRetry(() =>
     stateDb
@@ -82,6 +83,7 @@ export function registerRun(
               holder_pid: holder.pid,
               lease_acquired_at: holder.acquiredAt,
               holder_start_time: holder.startTime,
+              holder_clock: clock,
             }),
           });
           if (inserted) {
@@ -99,7 +101,7 @@ export function registerRun(
             .prepare(
               `UPDATE runs SET flow = $flow, project_root = $project_root, input_fingerprint = $fingerprint,
                  status = 'running', outcome = NULL,
-                 holder_pid = $pid, lease_acquired_at = $acquired_at, holder_start_time = $start_time
+                 holder_pid = $pid, lease_acquired_at = $acquired_at, holder_start_time = $start_time, holder_clock = $clock, holder_cgroup = NULL
                WHERE run_id = $run_id`,
             )
             .run({
@@ -109,6 +111,7 @@ export function registerRun(
               $pid: holder?.pid ?? null,
               $acquired_at: holder?.acquiredAt ?? null,
               $start_time: holder?.startTime ?? null,
+              $clock: clock,
               $run_id: runId,
             });
           return { kind: 'created', run: db.getRun(runId)!, retried: true };

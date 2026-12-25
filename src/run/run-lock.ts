@@ -11,7 +11,7 @@
  * This is a single-host advisory lock, not a distributed one — the holder is
  * identified by OS pid and process start time, stored on the run's own row in
  * the `runs` table (columns `holder_pid` / `lease_acquired_at`, schema v8, and
- * `holder_start_time`, schema v12). Acquisition and
+ * `holder_start_time`, schema v12, and `holder_clock`, schema v14). Acquisition and
  * release run inside a single `BEGIN IMMEDIATE` transaction on the state DB,
  * mirroring the linearization idiom in src/dispatch/claim.ts.
  *
@@ -31,19 +31,21 @@
  * `acquireRunLease` would refuse to reclaim. So a lease records the holder's
  * start time (`processStartTime`, field 22 of /proc/<pid>/stat, the same
  * identity the stale-cgroup sweep uses), and `isLeaseHolderAlive` treats a
- * live pid with a different start time as a dead holder. Every caller that
+ * live pid with a different start time or boot ID as a dead holder. Each caller that
  * decides whether a lease holder is live goes through that one function.
  *
  * REMAINING LIMITATION: where the start time cannot be read (no /proc, as on
  * macOS, or a `hidepid` mount hiding another user's process), and for a lease
- * recorded before schema v12, the check falls back to the pid probe and the
- * old pid-reuse window applies. It fails closed: a holder is never declared
+ * recorded before schema v12, the pid probe decides unless a change in
+ * boot ID proves a reboot. It fails closed: a holder is never declared
  * dead without proof.
  */
 
+import { readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { ConduitDB } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
-import { processStartTime as defaultProcessStartTime } from '../worker/cgroup-containment';
+import { processStartTime as defaultProcessStartTime, type Containment } from '../worker/cgroup-containment';
 
 // ---------------------------------------------------------------------------
 // isPidAlive
@@ -82,26 +84,174 @@ export interface RunLeaseHolder {
   acquiredAt: number;
   /** The holder's start time when the lease was taken; null when unreadable then, or recorded before v12. */
   holderStartTime: number | null;
+  holderClock?: string | null;
 }
 
 /**
  * Is the process that took this lease still running?
  *
- * Dead when its pid is dead. Dead too when the pid is alive but its start time
- * differs from the one the lease recorded: the kernel gave the pid to another
- * process. When either start time is unknown (a pre-v12 lease, or a current
- * one that cannot be read) the pid probe decides alone, so a live holder is
- * never declared dead on missing evidence.
+ * A reused pid cannot keep the lease alive across host reboots. If the
+ * boot ID does not establish a reboot, compare process start times.
+ * When either start time is missing, a live pid protects the lease.
  */
 export function isLeaseHolderAlive(
-  holder: Pick<RunLeaseHolder, 'holderPid' | 'holderStartTime'>,
+  holder: Pick<RunLeaseHolder, 'holderPid' | 'holderStartTime' | 'holderClock'>,
   liveness: LeaseLiveness = {},
 ): boolean {
   const isPidAlive = liveness.isPidAlive ?? defaultIsPidAlive;
   if (!isPidAlive(holder.holderPid)) return false;
+  const boot = parseClock(holder.holderClock)?.boot;
+  if (boot) {
+    const current = readBootId();
+    if (current && current !== boot) return false;
+  }
   if (holder.holderStartTime === null) return true;
   const current = (liveness.processStartTime ?? defaultProcessStartTime)(holder.holderPid);
   return current === undefined || current === holder.holderStartTime;
+}
+
+const CGROUP_ROOT = '/sys/fs/cgroup';
+
+// A bind mount can hide a live subtree even without a namespace change.
+// Only trust an unobstructed cgroup2 mount and the same root directory.
+function cgroupView(parent: string, device: string): string | null {
+  const cgroup = readlinkSync('/proc/self/ns/cgroup');
+  const mount = readlinkSync('/proc/self/ns/mnt');
+  if (!/^cgroup:\[\d+\]$/.test(cgroup) || !/^mnt:\[\d+\]$/.test(mount)) return null;
+  let entry: string | undefined;
+  for (const line of readFileSync('/proc/self/mountinfo', 'utf8').split('\n')) {
+    const path = line.split(' ')[4]?.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
+    if (path?.startsWith(CGROUP_ROOT + '/') &&
+        (path === parent || parent.startsWith(path + '/') || path.startsWith(parent + '/'))) return null;
+    if (path !== CGROUP_ROOT) continue;
+    if (entry || !line.includes(' - cgroup2 ')) return null;
+    entry = line;
+  }
+  if (!entry) return null;
+  const root = statSync(CGROUP_ROOT, { bigint: true });
+  if (String(root.dev) !== device) return null;
+  return [cgroup, mount, entry, root.dev, root.ino].join('\n');
+}
+
+export function cgroupIdentity(containment: Containment): string | null {
+  if (containment.mechanism !== 'cgroup') return null;
+  try {
+    const path = containment.parent;
+    const { dev, ino } = statSync(path, { bigint: true });
+    const view = cgroupView(path, String(dev));
+    return view && JSON.stringify({ path, view, dev: String(dev), ino: String(ino) });
+  } catch {
+    return null;
+  }
+}
+
+// Run under the lease write lock. The same parent was swept at startup.
+// cgroup v2 forbids rename and removing a populated subtree. A systemd
+// restart can therefore remove or replace the old directory only after
+// the old stations have exited. Never infer removal from a failed read
+// of the mount, the namespace or cgroup.events.
+export function cgroupCleared(previous: string | null): boolean {
+  if (!previous) return false;
+  try {
+    const { path, view, dev, ino } = JSON.parse(previous);
+    if (typeof path !== 'string' || !path.startsWith(CGROUP_ROOT + '/') || path !== resolve(path) ||
+        typeof dev !== 'string' || !/^[1-9]\d*$/.test(dev) ||
+        typeof ino !== 'string' || !/^[1-9]\d*$/.test(ino) ||
+        typeof view !== 'string' || view !== cgroupView(path, dev)) return false;
+
+    let old;
+    try {
+      old = statSync(path, { bigint: true });
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'ENOENT' && view === cgroupView(path, dev);
+    }
+    if (!old.isDirectory() || String(old.dev) !== dev) return false;
+    const cleared = String(old.ino) !== ino ||
+      /^populated 0$/m.test(readFileSync(path + '/cgroup.events', 'utf8'));
+    return cleared && view === cgroupView(path, dev);
+  } catch {
+    return false;
+  }
+}
+
+// The stale sweep is best effort. A failed kill or cleanup timeout must
+// not authorize redispatch while a station still owns the workspace.
+export function stationGroupsEmpty(parent: string, owners: ReadonlySet<number>): boolean {
+  try {
+    for (const name of readdirSync(parent)) {
+      const match = /^conduit-(\d+)-/.exec(name);
+      if (!match || !owners.has(Number(match[1]))) continue;
+      if (!/^populated 0$/m.test(readFileSync(resolve(parent, name, 'cgroup.events'), 'utf8'))) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validBootId(id: unknown): id is string {
+  // Linux generates a random v4 UUID at boot.
+  return typeof id === 'string' && /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(id);
+}
+
+function readBootId(): string | null {
+  try {
+    const id = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    return validBootId(id) ? id.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Start ticks are relative to a boot and can be offset by a Linux time
+ * namespace. Also veto a changed boot epoch (a wall clock step). Never
+ * use wall time to establish which process started first.
+ */
+export function leaseClock(): string | null {
+  const boot = readBootId();
+  if (!boot) return null;
+  try {
+    const time = readlinkSync('/proc/self/ns/time');
+    const epoch = /^btime ([1-9]\d*)$/m.exec(readFileSync('/proc/stat', 'utf8'))?.[1];
+    return JSON.stringify([boot, time, epoch]);
+  } catch {
+    // The boot ID alone can prove a reboot, but cannot order start ticks.
+    return JSON.stringify([boot, null, null]);
+  }
+}
+
+function parseClock(clock?: string | null) {
+  if (!clock) return null;
+  try {
+    const fields = JSON.parse(clock);
+    if (!Array.isArray(fields) || fields.length !== 3 || !validBootId(fields[0])) return null;
+    const [boot, time, epoch] = fields;
+    return { boot: boot.toLowerCase(), time, epoch };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A host reboot ends all processes. On one boot, Linux kills the rest
+ * of a PID namespace when its PID 1 exits. Both proofs require a single
+ * host and one active PID namespace per state database.
+ */
+export function initStartedAfterHolder(
+  holderStart: number | null,
+  holderClock: string | null,
+  initStart = defaultProcessStartTime(1) ?? null,
+  clock = leaseClock(),
+): boolean {
+  const prior = parseClock(holderClock);
+  const current = parseClock(clock);
+  if (!prior || !current) return false;
+  if (prior.boot !== current.boot) return true;
+  return typeof prior.time === 'string' && /^time:\[[1-9]\d*\]$/.test(prior.time) && prior.time === current.time &&
+    typeof prior.epoch === 'string' && /^[1-9]\d*$/.test(prior.epoch) && prior.epoch === current.epoch &&
+    holderStart !== null && Number.isSafeInteger(holderStart) && holderStart > 0 &&
+    initStart !== null && Number.isSafeInteger(initStart) && initStart > holderStart;
 }
 
 /**
@@ -136,9 +286,10 @@ interface RunHolderRow {
   holder_pid: number | null;
   lease_acquired_at: number | null;
   holder_start_time: number | null;
+  holder_clock: string | null;
 }
 
-const SELECT_HOLDER = 'SELECT holder_pid, lease_acquired_at, holder_start_time FROM runs WHERE run_id = $run_id';
+const SELECT_HOLDER = 'SELECT holder_pid, lease_acquired_at, holder_start_time, holder_clock FROM runs WHERE run_id = $run_id';
 
 function toHolder(row: RunHolderRow | undefined): RunLeaseHolder | null {
   if (!row || row.holder_pid === null) return null;
@@ -146,6 +297,7 @@ function toHolder(row: RunHolderRow | undefined): RunLeaseHolder | null {
     holderPid: row.holder_pid,
     acquiredAt: row.lease_acquired_at ?? 0,
     holderStartTime: row.holder_start_time ?? null,
+    holderClock: row.holder_clock,
   };
 }
 
@@ -177,9 +329,11 @@ export function acquireRunLease(
   pid: number,
   now: number,
   liveness: LeaseLiveness = {},
+  cgroup: string | null = null,
 ): AcquireRunLeaseResult {
   const stateDb = db.getStateDb();
   const claim = leaseClaimFor(pid, now, liveness.processStartTime);
+  const clock = leaseClock();
 
   return withBusyRetry(() =>
     stateDb
@@ -192,10 +346,11 @@ export function acquireRunLease(
 
         stateDb
           .prepare(
-            `UPDATE runs SET holder_pid = $pid, lease_acquired_at = $now, holder_start_time = $start_time
+            `UPDATE runs SET holder_pid = $pid, lease_acquired_at = $now, holder_start_time = $start_time, holder_clock = $clock,
+               holder_cgroup = $cgroup
              WHERE run_id = $run_id`,
           )
-          .run({ $pid: claim.pid, $now: claim.acquiredAt, $start_time: claim.startTime, $run_id: runId });
+          .run({ $pid: claim.pid, $now: claim.acquiredAt, $start_time: claim.startTime, $clock: clock, $cgroup: cgroup, $run_id: runId });
 
         return { acquired: true };
       })
@@ -228,7 +383,7 @@ export function releaseRunLease(db: ConduitDB, runId: string, pid: number): bool
     withBusyRetry(() =>
       stateDb
         .prepare(
-          `UPDATE runs SET holder_pid = NULL, lease_acquired_at = NULL, holder_start_time = NULL
+          `UPDATE runs SET holder_pid = NULL, lease_acquired_at = NULL, holder_start_time = NULL, holder_clock = NULL, holder_cgroup = NULL
            WHERE run_id = $run_id AND holder_pid = $pid`,
         )
         .run({ $run_id: runId, $pid: pid }),

@@ -807,6 +807,27 @@ describe('restart and re-drive', () => {
     });
   }
 
+  it('refuses new events after recovery stops but keeps the pending pass for manual recovery', async () => {
+    seedFinishedRun();
+    acceptRow('old', NOW - 30, {});
+    db.markIngressSpawned('old');
+    acceptRow('pending', NOW - 20, {});
+    db.markIngressCoalesced('pending');
+    db.setKeyedRunPending(RUN, 'pending');
+    db.getStateDb().exec(`UPDATE runs SET status = 'halted', outcome = 'halted', resume_stopped = 1;
+      UPDATE cards SET lane = 'work', status = 'ready'`);
+    const listener = await boot(makeFlow(keyedIngress()));
+    for (const seq of [1, 2]) {
+      const res = await listener.handleWebhook(prEvent({ repo: 'acme/widgets', pr: 7, seq }));
+      expect(JSON.parse(res.body!).outcome).toBe('run_not_appendable');
+    }
+    expect(db.getKeyedRun(RUN)?.pending_event_id).toBe('pending');
+    expect(db.getIngressEvent('pending')?.spawn_state).toBe('coalesced');
+    expect(launches).toHaveLength(0);
+    expect(alerts).toHaveLength(1);
+    listener.redrive.stop();
+  });
+
   it('covers an older pending event in a launch from a newer one, so it never becomes a pass of its own', async () => {
     seedFinishedRun();
     acceptRow('ev-a', NOW - 20, { round: 'a' });

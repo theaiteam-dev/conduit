@@ -128,6 +128,34 @@ function makeIO(): { io: { out(l: string): void; err(l: string): void }; lines: 
   return { io: { out: (l) => lines.push(l), err: (l) => lines.push(l) }, lines };
 }
 
+describe('resumed subflow callers with different token weights', () => {
+  for (const previous of [0, 5]) {
+    it(`stops on the caller's heavier cache weight after ${previous} prior tokens`, async () => {
+      const flow = setupFlow(projectDir, 100);
+      flow.budgets!.token_weights = { cache_read: 0.1 };
+      seedCard(db!, { id: 'entry', lane: 'ideate' });
+      if (previous) db!.appendJournalSpan({
+        runId: DEFAULT_RUN_ID, cardId: 'entry', station: 'prior', attempt: 0, name: 'prior.transform',
+        usage: { model: MODEL, inputTokens: previous, outputTokens: 0, costUsd: 0 },
+      });
+      const { io, lines } = makeIO();
+      await runExecutor({ db: db!, flow, now: () => 1000, adapter: adapterReturning(SPLIT_RESPONSE), io,
+        callerBudgets: [{ limit: 50 }, { limit: 20 + previous, weights: { cache_read: 1 } }] });
+      expect(lines.some(l => l.includes('tokens budget exceeded'))).toBe(true);
+      expect(db!.getCard(DEFAULT_RUN_ID, 'entry')?.lane).not.toBe('done');
+    });
+  }
+
+  it('keeps a cheaper caller allowance separate from the child ceiling', async () => {
+    const flow = setupFlow(projectDir, 21);
+    seedCard(db!, { id: 'entry', lane: 'ideate' });
+    const { io } = makeIO();
+    await runExecutor({ db: db!, flow, now: () => 1000, adapter: adapterReturning(SPLIT_RESPONSE), io,
+      callerBudgets: [{ limit: 12, weights: { cache_read: 0.1 } }] });
+    expect(db!.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('done');
+  });
+});
+
 describe('transform cache-read split (issue #156)', () => {
   it('counts cache reads in the run token budget: a 20-token call trips max_tokens 20', async () => {
     const flow = setupFlow(projectDir, 20);

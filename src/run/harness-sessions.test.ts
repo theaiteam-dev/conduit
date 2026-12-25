@@ -142,7 +142,7 @@ describe('state DB v12 → v13 migration', () => {
         expect(readHarnessSession(migrated, REF)!.sessionId).toBe('sess-1');
         const { user_version } = migrated.getStateDb().query('PRAGMA user_version').get() as { user_version: number };
         expect(user_version).toBe(SCHEMA_VERSION);
-        expect(SCHEMA_VERSION).toBe(13);
+        expect(SCHEMA_VERSION).toBe(14);
       } finally {
         migrated.close();
       }
