@@ -650,6 +650,37 @@ describe('conduit resume: a run that has taken passes spends from one budget', (
     expect(engine.calls[2]!.budgetMaxTokens).toBe(300);
   });
 
+  it('marks a repaired child as already included in the remaining pass allowance', async () => {
+    const flowPath = writeFlow(300);
+    const engine = completingEngine();
+    const deps = makeDeps({ runEngine: engine.runEngine, runSubflow: async () => ({ outcome: 'done', tokens: 200 }) });
+    await haltedPass2(flowPath, deps);
+    db.insertRun({ run_id: 'child', status: 'done', outcome: 'complete', input_fingerprint: 'fp', flow: 'child.yaml' });
+    db.appendJournalSpan({ runId: RUN, cardId: `entry-${RUN}-p2`, station: 'call', attempt: 0,
+      name: 'call.subflow', adapter: 'subflow:child.yaml', attributes: { child_run_id: 'child' },
+      usage: { model: '', inputTokens: 100, outputTokens: 0, costUsd: 0 } });
+    db.appendJournalSpan({ runId: 'child', cardId: 'c', station: 'draft', attempt: 0, name: 'draft.transform',
+      usage: { model: 'm', inputTokens: 200, outputTokens: 0, costUsd: 0 } });
+
+    expect(await main(['resume', '--run', RUN, flowPath], deps)).toBe(0);
+    const resumed = engine.calls[2]!;
+    expect(resumed.budgetMaxTokens).toBe(100);
+    const report = await resumed.runSubflow!({ flowPath: 'child.yaml', projectRoot: flowRoot, runId: 'child',
+      parentRunId: RUN, parentStation: 'call' });
+    expect(report).toMatchObject({ tokens: 200, alreadyCounted: true });
+  });
+
+  it('deducts prior child usage from its own ceiling before accepting a parent allowance', async () => {
+    const flowPath = writeFlow(1000);
+    const engine = completingEngine();
+    const deps = makeDeps({ runEngine: engine.runEngine });
+    await runPass1(flowPath, deps);
+    db.getStateDb().exec("UPDATE cards SET lane = 'only', status = 'ready'");
+    spend(700);
+    expect(await main(['resume', '--run', RUN, flowPath, '--budget-tokens', '500'], deps)).toBe(0);
+    expect(engine.calls[1]!.budgetMaxTokens).toBe(300);
+  });
+
   it('leaves a single-pass run with its per-invocation budget', async () => {
     const flowPath = writeFlow(1_000);
     const engine = completingEngine();

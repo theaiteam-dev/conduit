@@ -324,3 +324,22 @@ describe('checkRunAppendable', () => {
     expect(checkRunAppendable(db, 'r', 1_000)).toMatchObject({ ok: false, state: 'held' });
   });
 });
+
+it('counts one cumulative observation per child and adds distinct retry children', () => {
+  for (const [child, tokens] of [['first', 100], ['first', 200], ['retry', 30]] as const) {
+    db.appendJournalSpan({
+      runId: 'r', cardId: 'entry-r', station: 'call', attempt: child === 'first' ? 0 : 1, name: 'call.subflow',
+      adapter: 'subflow:./child/flow.yaml', attributes: { child_run_id: child },
+      usage: { model: '', inputTokens: tokens, outputTokens: 0, costUsd: tokens / 10 },
+    });
+  }
+  const check = () => {
+    expect(db.getRunUsageTotals('r')).toEqual({ tokens: 230, costUsd: 23 });
+    expect(remainingRunTokens(db, 'r', 300, undefined)).toBe(70);
+    expect(db.getStationUsage('entry-r', 'call', 0)?.['gen_ai.usage.input_tokens']).toBe(200);
+  };
+  check();
+  db.appendJournalSpan({ runId: 'first', cardId: 'c', station: 'work', attempt: 0, name: 'work.transform',
+    usage: { model: '', inputTokens: 200, outputTokens: 0, costUsd: 20 } });
+  check();
+});

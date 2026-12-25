@@ -600,7 +600,10 @@ For launches, the listener follows these steps.
 
 **Interrupted runs.** After launch retries and due parks, the listener
 starts `conduit resume <flow> --run <id>` for interrupted runs, oldest
-event first. It then drains pending keyed passes. Each resume takes one
+event first. Before starting a replacement driver, it checks that the
+recorded flow name and path match a binding that passed validation.
+Removed, changed or quarantined bindings stop recovery and trigger one
+alert. It then drains pending keyed passes. Each resume takes one
 run slot until the child exits. A full pool defers the rest. A launch or
 resume already in flight for this event or run also defers recovery,
 including a human reply that bypassed a full pool. The listener starts
@@ -778,6 +781,9 @@ child only within its remaining time budget. If every child card reached
 done before the crash, the parent uses that result. A parked child keeps
 its own gate. Check any held child, finish it, then resume the parent by
 hand. Only completion of that exact child releases the dependency.
+The parent checks the child fingerprint before accepting its result.
+The child keeps its remaining budget. A parent counts each child's
+cumulative spend once, including after manual repair.
 
 The listener reserves each attempt in the state DB before spawning.
 The child verifies that reservation when it takes the run lease. This
@@ -785,6 +791,8 @@ also applies to parks and human replies. Human replies spend no attempt.
 A Slack reply still records the selection if recovery has stopped or reached
 its limit. It leaves the run for manual review. Check the `slack-hitl-reply`
 log for the manual command or a notice that a driver is already active.
+If the reply process dies before it takes a lease and no driver can
+recover the selection, the log records `spawn_failed` and the command.
 The final attempt remains pending while the reservation is live. The
 `interrupted-resume` log names the run and attempt. A successful resume
 adds an `interrupted-resume-complete` entry for the same event.
@@ -808,9 +816,10 @@ another flow could have written the shared pin.
 With delegated cgroup v2 containment, the new driver sweeps stale station
 cgroups before dispatch. It kills leftover processes from the dead driver.
 The process-group fallback cannot find a dead driver's surviving commands.
-An unfinished command can overlap its retry there. Use delegated cgroups
-for isolation and declare effectful stations so uncertain effects go to
-hold. See `conduit doctor` for the active containment mode.
+On those hosts the replacement driver refuses automatic recovery before
+reclaiming a card. The listener stops and alerts once. Stop any surviving
+commands and check their effects before a manual resume. See
+`conduit doctor` for the active containment mode.
 
 ## Testing
 

@@ -24,6 +24,7 @@
  * substrate field (NFR-5). It flows only into the injected verifyAuth seam.
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { hasLiveDriver, interruptedRun } from '../../run/interruption';
 import { resumeCommand } from '../../run/run-state';
 import { releaseResume, reserveResume } from '../gated-resume';
 import { deriveEventId } from '../event-id';
@@ -609,7 +610,11 @@ export async function resumeAfterHitlReply(
   } finally {
     releaseResume(db, runId, claim);
   }
-  if (result.superseded || result.interrupted) return;
+  if (result.superseded) return;
+  if (result.interrupted) {
+    if (hasLiveDriver(db, runId) || interruptedRun(db, runId)) return;
+    result = { ok: false, error: `Resume interrupted. Check the run before running ${resumeCommand(runId, flowPath)}` };
+  }
   db.appendIngressLog({
     source: 'slack-hitl-reply',
     eventId: null,

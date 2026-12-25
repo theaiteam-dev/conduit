@@ -275,6 +275,18 @@ describe('subflow failure semantics', () => {
 });
 
 describe('subflow budget attribution (one ceiling per user intent)', () => {
+  it('journals a completed child without charging it again when the allowance already includes it', async () => {
+    const flow = setupFlow(100);
+    seedEntryCard();
+    const { seam } = makeSeam(() => {
+      writeFileSync(join(dir, 'work', 'out.json'), '{}');
+      return { outcome: 'done', tokens: 200, alreadyCounted: true };
+    });
+    await runExecutor({ db, flow, now: () => 1000, adapter: stubAdapter, io, runSubflow: seam });
+    expect(db.getCard(DEFAULT_RUN_ID, 'card-1')?.lane).toBe('done');
+    expect(db.getRunUsageTotals(DEFAULT_RUN_ID).tokens).toBe(200);
+  });
+
   it("the child's reported spend folds into the parent's run budget and can trip the andon", async () => {
     // Parent run budget 40 tokens; the child reports 42 — the gateless
     // consumption-andon check after the fold must trip, halting the run

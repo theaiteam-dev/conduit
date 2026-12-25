@@ -1244,6 +1244,23 @@ describe('parked-run resume (issue #7)', () => {
     return { calls, seam: (req) => { calls.push(req); return new Promise(() => {}); } };
   }
 
+  for (const [name, path] of [['removed', '/flows/a.yaml'], ['flowA', '/old/a.yaml']] as const) {
+    it(`stops an interrupted run outside the active allowlist (${name}, ${path})`, async () => {
+      const runId = seedParkedIngressRun('old', NOW_S - 30);
+      db.getStateDb().query('UPDATE ingress_events SET flow_id = ?, flow_path = ?').run(name, path);
+      db.getStateDb().exec("UPDATE runs SET holder_pid = 2147483647, status = 'running', outcome = NULL");
+      const resume = recordingResume();
+      const deps = makeDeps({
+        loadFlow: loadFlowFrom({ '/flows/a.yaml': makeFlow(webhookIngress('/hooks/a'), '#a') }),
+        resumeSpawn: resume.seam,
+      });
+      expectStarted(await startListener(deps, baseConfig({ allowlist: { flowA: '/flows/a.yaml' } })));
+      expect(resume.calls).toEqual([]);
+      expect(db.getIngressLog({ outcome: 'spawn_failed' })[0]?.reason).toContain('allowlist');
+      expect(db.getRun(runId)?.holder_pid).toBe(2147483647);
+    });
+  }
+
   it('resumes a run that was parked at boot, once its gate has passed, on the boot sweep', async () => {
     const runId = seedParkedIngressRun('evt-parked', NOW_S - 30);
     const resume = recordingResume();

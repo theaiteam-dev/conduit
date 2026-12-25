@@ -39,7 +39,12 @@ export function exitFailure(reason: string, interrupted: InterruptedRun | null, 
   return `${reason}. Resume manually with ${resumeCommand(interrupted.runId, interrupted.flowPath)}`;
 }
 
-export function resumeInterruptedRuns(deps: ParkedResumeDeps) {
+interface InterruptedResumeDeps extends ParkedResumeDeps {
+  /** Only bindings that passed validation and quarantine checks at boot. */
+  allowedFlows?: ReadonlyMap<string, string>;
+}
+
+export function resumeInterruptedRuns(deps: InterruptedResumeDeps) {
   flushResumeNotices(deps);
   const { db, slots } = deps;
   const now = Math.floor(deps.now() / 1000);
@@ -61,7 +66,7 @@ export function resumeInterruptedRuns(deps: ParkedResumeDeps) {
   return launchResumes(deps, due, SOURCE, run => supervise(deps, run));
 }
 
-async function supervise(deps: ParkedResumeDeps, run: InterruptedRun): Promise<void> {
+async function supervise(deps: InterruptedResumeDeps, run: InterruptedRun): Promise<void> {
   const { db } = deps;
   const { runId, flowPath, eventId } = run;
   const state = db.getStateDb();
@@ -80,7 +85,11 @@ async function supervise(deps: ParkedResumeDeps, run: InterruptedRun): Promise<v
     db.appendIngressLog({ source: SOURCE, eventId, outcome: 'accepted', reason: `Resuming run '${runId}', attempt ${attempt}` });
     let result;
     try {
-      result = await deps.resumeSpawn({ flowPath, runId, claim });
+      if (deps.allowedFlows && (!run.flowId || deps.allowedFlows.get(run.flowId) !== flowPath)) {
+        result = { ok: false, error: 'The recorded flow name and path do not match the current listener allowlist.' };
+      } else {
+        result = await deps.resumeSpawn({ flowPath, runId, claim });
+      }
     } catch (err) {
       result = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }

@@ -442,6 +442,7 @@ function keyedDepsFor(deps: SpawnPathDeps, flowId: string, flow: FlowConfig): Ke
       alerts: { alert: deps.alert, channels: {}, globalAlertChannel: deps.globalAlertChannel },
       slots: deps.slots ?? createRunSlots(),
       redriveCap: deps.redriveCap,
+      canResume: deps.canResume === true,
       now: deps.now ?? Date.now,
       launching: new Set<string>(),
     };

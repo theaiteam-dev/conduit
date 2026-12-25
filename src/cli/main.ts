@@ -271,6 +271,8 @@ export interface ServeOptions {
 }
 
 export interface CliDeps {
+  /** Test seam for the interrupted driver's pre-dispatch cleanup check. */
+  containment?: () => Promise<Containment>;
   io: CliIO;
   now: () => number;
   db: ConduitDB;
@@ -1901,6 +1903,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
 // Specific to the listener. Manual resumes keep their usual exit codes.
 const EXIT_RESUME_VERSION_MISMATCH = 3;
 const EXIT_RESUME_VERSION_UNKNOWN = 4;
+const EXIT_RESUME_NO_CONTAINMENT = 5;
 
 /**
  * `conduit resume <flow.yaml>` — re-drive a run that stopped before its work
@@ -2082,6 +2085,13 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     // Before ANY mutation for this run — including the orphan reclaim below,
     // which would otherwise yank in-flight workers out from under a genuinely
     // live driving process. Fail fast (no wait/poll) on conflict.
+    // A dead driver may have left a station running. Resolve containment
+    // in the replacement process before reclaiming any of its work.
+    if (listenerClaim && peekRunLeaseHolder(deps.db, runId)) {
+      if (hasLiveDriver(deps.db, runId)) return EXIT_RUN_LEASE_CONFLICT;
+      const containment = await (deps.containment ?? resolveContainment)();
+      if (containment.mechanism !== 'cgroup') return EXIT_RESUME_NO_CONTAINMENT;
+    }
     const leaseResult = acquireResumeLease(deps.db, runId, deps.now(), result.flow.version, listenerClaim, hasRebind);
     if (leaseResult && 'pinned' in leaseResult) return versionMismatch(leaseResult.pinned);
     if (leaseResult === null || (listenerClaim && !leaseResult.acquired)) return EXIT_RUN_LEASE_CONFLICT;
@@ -2104,23 +2114,36 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
 
     // A run that has taken passes (issue #36) has ONE token budget across all
     // of them, so its resume gets only what every earlier invocation left, as
-    // --append-pass does, and is refused when nothing is left: the engine
+    // --append-pass does. A child also retains its own cap when the parent
+    // resumes it. Refuse when nothing is left because the engine
     // checks the andon after a dispatch, so a zero ceiling would still buy one
-    // model call. A single-pass run keeps the per-invocation budget it always had.
+    // model call. A standalone single-pass run keeps its per-invocation budget.
     let passBudgetMaxTokens: number | undefined;
     const runMaxTokens = result.flow.budgets?.run?.max_tokens;
-    if (runMaxTokens !== undefined && hasLaterPasses(deps.db, runId)) {
+    if (runMaxTokens !== undefined &&
+        (hasLaterPasses(deps.db, runId) || parentTokens !== undefined || parentSeconds !== undefined)) {
       passBudgetMaxTokens = remainingRunTokens(
         deps.db, runId, runMaxTokens, result.flow.budgets?.token_weights,
       );
       if (passBudgetMaxTokens <= 0) {
         releaseRunLease(deps.db, runId, process.pid);
         deps.io.err(
-          `error: refusing to resume run ${JSON.stringify(runId)}: its passes have spent the run token budget ` +
+          `error: refusing to resume run ${JSON.stringify(runId)}: earlier work has spent the run token budget ` +
             `(${runMaxTokens})`,
         );
         if (scopedRunId !== undefined) return 1;
         continue;
+      }
+    }
+
+    // An earlier held observation links this parent to the child's entire
+    // journal. The pass allowance above already accounts for that work.
+    const countedChildren = new Set<string>();
+    if (passBudgetMaxTokens !== undefined) {
+      for (const span of deps.db.getSpanBudgetRows(runId)) {
+        if (span.childRunId && span.adapter?.startsWith('subflow:') && deps.db.getRun(span.childRunId)?.status === 'done') {
+          countedChildren.add(span.childRunId);
+        }
       }
     }
 
@@ -2172,7 +2195,10 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       db: deps.db,
       flow: result.flow,
       projectRoot: resumeProjectRoot,
-      ...(deps.runSubflow && { runSubflow: deps.runSubflow }),
+      ...(deps.runSubflow && { runSubflow: async (invocation: SubflowInvocation) => {
+        const report = await deps.runSubflow!(invocation);
+        return countedChildren.has(invocation.runId) ? { ...report, alreadyCounted: true } : report;
+      } }),
       now: deps.now,
       adapter: deps.adapter,
       io: deps.io,
@@ -3400,6 +3426,13 @@ export function buildProductionDeps(): CliDeps {
     if (interrupted && runFlowVersion(db, runId) === null) {
       return { ok: false, interrupted, error: 'child flow version is unknown' };
     }
+    if (interrupted && invocation.budgetMaxTokens !== undefined) {
+      // The parent died before it received this child's usage. Its remaining
+      // allowance must cover the work the child has already journaled too.
+      const remaining = remainingRunTokens(db, runId, invocation.budgetMaxTokens, invocation.parentTokenWeights);
+      if (remaining <= 0) return { ok: false, interrupted, error: 'child spent the remaining parent token budget' };
+      invocation = { ...invocation, budgetMaxTokens: remaining };
+    }
     const command = interrupted ? 'resume' : 'run';
     const args = buildSubflowRunArgv(interrupted ? { ...invocation, seedPath: undefined } : invocation);
     const { code } = await launchConduitRun(args, command).exited;
@@ -3421,6 +3454,9 @@ export function buildProductionDeps(): CliDeps {
       ),
     );
     const exitCode = await proc.exited;
+    if (exitCode === EXIT_RESUME_NO_CONTAINMENT) {
+      return { ok: false, error: 'Process groups cannot confirm station cleanup. Stop any surviving commands before resuming.' };
+    }
     if (exitCode === EXIT_RESUME_VERSION_UNKNOWN) {
       return { ok: false, error: 'This run predates per-run version pins. Verify its flow before resuming manually.' };
     }
@@ -3510,6 +3546,9 @@ export function buildProductionDeps(): CliDeps {
             (spawnResult.ok ? '' : ` (${spawnResult.error})`),
           ...spend,
         };
+      }
+      if (!spawnResult.ok && spawnResult.interrupted) {
+        return { outcome: 'held' as const, reason: `child run '${invocation.runId}' needs review: ${spawnResult.error}`, ...spend };
       }
       if (childRun.status === 'done') {
         return { outcome: 'done' as const, ...spend };

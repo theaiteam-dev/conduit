@@ -590,13 +590,14 @@ export async function startListener(
   // ── Phase 5: Boot re-drive (WI-407) — must complete before serving ────────
   // Slot-gated (the original listener-backpressure work): a backlog of recoverable events re-drives at most
   // maxConcurrentRuns at a time instead of stampeding the model endpoint.
+  const recoveryFlows = new Map(loadedFlows.map(flow => [flow.flowName, flow.flowPath]));
   const afterSweep = async () => {
     if (deps.resumeSpawn) {
       const recovery = {
         db: deps.db, slots: runSlots, resumeSpawn: deps.resumeSpawn, alerts: redriveAlerts, now: deps.now,
       };
       await resumeDueParkedRuns(recovery);
-      resumeInterruptedRuns(recovery);
+      resumeInterruptedRuns({ ...recovery, allowedFlows: recoveryFlows });
     }
     await drainKeyedRuns(keyedDeps);
   };

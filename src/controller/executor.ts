@@ -108,6 +108,7 @@ import {
   isUsableBreakdown,
   resolveTokenWeights,
   type AdapterUsage,
+  type FlowTokenWeights,
   unaccountedTokens,
   weightedModelResponseTokens,
   weightedUsageTokens,
@@ -5177,6 +5178,8 @@ export interface SubflowInvocation {
   /** Parent's REMAINING run budget — the child's ceiling (min with its own). */
   budgetMaxTokens?: number;
   budgetWallClockSeconds?: number;
+  /** Count a previously interrupted child's spend under the parent's weights. */
+  parentTokenWeights?: FlowTokenWeights;
   /** Lineage for the journal (parent run id + calling station). */
   parentRunId: string;
   parentStation: string;
@@ -5190,6 +5193,8 @@ export interface SubflowInvocation {
  * `budgets.token_weights` (issue #125). No breakdown counts `tokens` at 1.
  */
 export interface SubflowSpend {
+  /** The parent has already deducted this completed child from its pass budget. */
+  alreadyCounted?: boolean;
   tokens?: number;
   costUsd?: number;
   byAdapter?: AdapterUsage[];
@@ -5377,6 +5382,7 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
           projectRoot,
           ...(Number.isFinite(remainingTokens) && { budgetMaxTokens: Math.max(0, Math.floor(remainingTokens)) }),
           ...(Number.isFinite(remainingWallClock) && { budgetWallClockSeconds: Math.max(0, Math.floor(remainingWallClock)) }),
+          ...(flow.budgets?.token_weights && { parentTokenWeights: flow.budgets.token_weights }),
           parentRunId: runId,
           parentStation: stationId,
         });
@@ -5395,7 +5401,9 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
       // accumulators exactly once, on every outcome that reports it — a failed
       // child still spent real tokens.
       const usageKnown = result.tokens !== undefined;
-      if (result.tokens !== undefined) for (const part of subflowFoldParts(result)) foldHarnessUsage(part.usage, part.adapter);
+      if (!result.alreadyCounted) {
+        if (result.tokens !== undefined) for (const part of subflowFoldParts(result)) foldHarnessUsage(part.usage, part.adapter);
+      }
       // With the child's per-adapter shares (issue #125), each usable and
       // each with a cache split, the span records their summed split for
       // reporting, plus any part of the total they do not cover as uncached

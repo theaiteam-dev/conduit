@@ -1426,6 +1426,15 @@ export const COUNT_QUEUED_INGRESS_FOR_RUN_SQL = `SELECT COUNT(*) AS n FROM ingre
 // Implementation
 // ---------------------------------------------------------------------------
 
+// The journal keeps every observation for diagnostics. A subflow observation
+// reports cumulative spend, so only its latest observation contributes usage.
+const CURRENT_USAGE = `(adapter IS NULL OR adapter NOT GLOB 'subflow:*' OR NOT EXISTS (
+  SELECT 1 FROM journal newer
+  WHERE newer.run_id = journal.run_id AND newer.rowid > journal.rowid
+    AND newer.adapter GLOB 'subflow:*'
+    AND json_extract(newer.attributes_json, '$.child_run_id') = json_extract(journal.attributes_json, '$.child_run_id')
+))`;
+
 class ConduitDBImpl implements ConduitDB {
   constructor(
     private readonly stateDb: Database,
@@ -1916,7 +1925,7 @@ class ConduitDBImpl implements ConduitDB {
          WHERE card_id = $card_id
            AND station = $station
            AND attempt = $attempt
-           AND input_tokens IS NOT NULL`,
+           AND input_tokens IS NOT NULL AND ${CURRENT_USAGE}`,
       )
       .get({ $card_id: cardId, $station: station, $attempt: attempt }) as {
         n: number;
@@ -2007,7 +2016,7 @@ class ConduitDBImpl implements ConduitDB {
            ), 0) AS tokens,
            COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS cost_usd
          FROM journal
-         WHERE run_id = $run_id`,
+         WHERE run_id = $run_id AND ${CURRENT_USAGE}`,
       )
       .get({ $run_id: runId }) as { tokens: number; cost_usd: number };
     return { tokens: row.tokens, costUsd: row.cost_usd };
@@ -2032,7 +2041,7 @@ class ConduitDBImpl implements ConduitDB {
                 COALESCE(cache_creation_input_tokens, 0) AS cache_creation,
                 cache_read_input_tokens IS NOT NULL AS cache_split
          FROM journal
-         WHERE run_id = $run_id
+         WHERE run_id = $run_id AND ${CURRENT_USAGE}
          ORDER BY rowid`,
       )
       .all({ $run_id: runId }) as Array<{
@@ -2098,7 +2107,7 @@ class ConduitDBImpl implements ConduitDB {
         `SELECT card_id, station, name, input_tokens, output_tokens,
                 cache_read_input_tokens, cache_creation_input_tokens
          FROM journal
-         WHERE run_id = $run_id AND input_tokens IS NOT NULL
+         WHERE run_id = $run_id AND input_tokens IS NOT NULL AND ${CURRENT_USAGE}
          ORDER BY id ASC`,
       )
       .all({ $run_id: runId }) as {
@@ -2651,6 +2660,8 @@ class ConduitDBImpl implements ConduitDB {
         this.stateDb.prepare('DELETE FROM checkpoints WHERE run_id = $r').run({ $r: runId });
       }
       this.stateDb.prepare('DELETE FROM active_workers WHERE run_id = $r').run({ $r: runId });
+      this.stateDb.prepare('DELETE FROM resume_notices WHERE run_id = $r').run({ $r: runId });
+      this.stateDb.prepare('DELETE FROM subflow_holds WHERE run_id = $r OR child_run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM runs WHERE run_id = $r').run({ $r: runId });
     })();
   }

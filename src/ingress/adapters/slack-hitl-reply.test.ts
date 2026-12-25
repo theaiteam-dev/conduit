@@ -386,6 +386,15 @@ describe('resume-after-reply (the original HITL reply-and-resume work — the lo
     });
   }
 
+  it('reports a reply resume killed before it acquired a lease', async () => {
+    db.acceptIngressEvent('Ev-crash', 1784200000000, {
+      flowId: 'studio', flowPath: '/repo/studio.yaml', runId: RUN, substrateJson: '{}',
+    });
+    db.markIngressSpawned('Ev-crash');
+    await resumeAfterHitlReply(db, RUN, async () => ({ ok: false, interrupted: true }));
+    expect(db.getIngressLog({ outcome: 'spawn_failed' })[0]?.reason).toContain('conduit resume /repo/studio.yaml');
+  });
+
   it('a run with NO ingress attribution journals the manual-resume instruction, never guesses a flow path', async () => {
     const spawned: unknown[] = [];
     await resumeAfterHitlReply(db, 'cli-run-1', async (req) => {

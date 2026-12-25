@@ -874,3 +874,33 @@ for (const status of ['ready', 'held'] as const) {
       expect(deps.db.getCard('child', 'c')?.status).toBe(status);
     }));
 }
+
+it('rejects a completed child whose workspace fingerprint changed', () =>
+  withSubflowDeps(async deps => {
+    const path = '/child.yaml';
+    deps.db.insertRun({ run_id: 'child', flow: path, input_fingerprint: computeFingerprint(path, {}, '/old'),
+      status: 'done', outcome: 'complete', project_root: '/old' });
+    const result = await deps.runSubflow!({
+      runId: 'child', flowPath: path, projectRoot: '/new', parentStation: 'station', parentRunId: 'parent',
+    });
+    expect(result.outcome).toBe('held');
+    if (result.outcome === 'held') expect(result.reason).toContain('workspace changed');
+  }));
+
+it('refuses to relaunch an interrupted child that spent the parent allowance before reporting', () =>
+  withSubflowDeps(async deps => {
+    const path = '/child.yaml';
+    deps.db.insertRun({ run_id: 'child', flow: path, input_fingerprint: computeFingerprint(path, {}, '/'),
+      status: 'running', holder_pid: 2147483647, project_root: '/' });
+    deps.db.getStateDb().exec('UPDATE runs SET flow_version = 1');
+    deps.db.insertCard({ run_id: 'child', id: 'c', lane: 'work', status: 'working', parent_id: null,
+      wave: 0, attempt: 0, owned_paths: [], rework_count: 0 });
+    deps.db.appendJournalSpan({ runId: 'child', cardId: 'c', station: 'work', attempt: 0, name: 'work.harness',
+      adapter: 'claude-headless', usage: { model: 'test', inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 100, costUsd: 0 } });
+    const result = await deps.runSubflow!({
+      runId: 'child', flowPath: path, projectRoot: '/', parentStation: 'station', parentRunId: 'parent',
+      budgetMaxTokens: 50, parentTokenWeights: { cache_read: 0.5 },
+    });
+    expect(result.outcome).toBe('held');
+    if (result.outcome === 'held') expect(result.reason).toContain('budget');
+  }));

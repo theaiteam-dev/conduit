@@ -684,7 +684,10 @@ resumes due parks and then interrupted runs before draining pending passes.
 Validation alone starts nothing. A `spawned` ingress event with a flow path
 qualifies when its recorded lease holder is dead, regardless of run status.
 Check PID and process start time where available. A `failed` event needs the
-same recorded dead holder. A clean halt that released its lease stays
+same recorded dead holder. The original flow name and path must match
+a binding that passed validation at this boot. Refuse automatic recovery
+if the binding is missing or the replacement driver has only process
+groups for containment. A clean halt that released its lease stays
 stopped for manual review. Require unfinished cards,
 no held card and no recorded park. If all work waits on rate limits, wait
 until the first release. A launch that seeded no card stays under the
@@ -694,7 +697,11 @@ child attempt would lose the original child's outbox protection. Wait for a
 surviving driver only within the parent's remaining time. If the child
 committed all its cards to done before dying, keep that result. Record
 the exact child when holding a parent. A manual parent resume may release
-that hold once the child has completed.
+that hold once the child has completed. Verify the input and workspace
+fingerprint even for a completed child. Deduct the interrupted child's
+journaled spend from its remaining allowance before dispatch. Enforce
+both parent and child ceilings. Count cumulative usage once per child
+run ID, including when a held child completes after manual review.
 
 Start `conduit resume <flow> --run <id>` in event order, without waiting for
 exit. Require a free run slot and suppress concurrent launches or resumes

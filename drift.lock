@@ -63,7 +63,7 @@ sig = "75abae225f21f505"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/ingress/interrupted.ts#resumeInterruptedRuns"
-sig = "f549896bda848b65"
+sig = "052d2ed2f92b5ee0"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -128,7 +128,7 @@ sig = "bd240b0922e20e22"
 [[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/ingress/interrupted.ts#supervise"
-sig = "dd372b0e9f369f1e"
+sig = "9b9b0a5c8fe4cb6a"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"
@@ -138,4 +138,4 @@ sig = "aed1abff2f896a5a"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "251b2af14d309210"
+sig = "0a2a68b9bdf1384f"

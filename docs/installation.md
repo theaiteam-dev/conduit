@@ -598,6 +598,11 @@ the run before using it. A manual resume resets the count. Older databases
 may only have a shared version pin. Check the flow and resume those runs
 manually to establish their per-run versions.
 
+For automatic interruption recovery, keep the recorded flow name and
+path in the listener allowlist. Check `conduit doctor` for delegated
+cgroup v2. On a process-group host the listener stops and alerts.
+Check for surviving station processes and stop them before resuming by hand.
+
 If a child needs review, the parent status reads `held`. This includes
 a child that halted with unfinished work and released its lease before
 the parent resumed. Inspect both runs. Reconcile any uncertain effects

@@ -95,6 +95,24 @@ async function interrupt(both: boolean) {
   process.kill(pid, "SIGKILL");
 }
 
+// CI requires cgroups. Elsewhere use the binary's own probe to exercise
+// the refusal path on hosts with process groups only.
+async function supportsRecovery() {
+  if (process.env.CONDUIT_REQUIRE_CGROUP_CONTAINMENT === "1") return true;
+  const probe = await startJourneyHarness();
+  try {
+    const doctor = await probe.runConduit(["doctor"]);
+    const report = doctor.stdout + doctor.stderr;
+    expect(report).toContain("process-containment:");
+    return /process-containment: ok .*cgroup v2/.test(report);
+  } finally {
+    await probe.cleanup();
+  }
+}
+
+const hasCgroups = await supportsRecovery();
+const recoveryTest = test.skipIf(!hasCgroups);
+
 for (const both of [true, false]) {
   test(both ? "SIGKILL listener and run, then recover at boot" : "SIGKILL only the run, then recover on sweep", async () => {
     const { id } = await launch(waitOnce);
@@ -105,6 +123,13 @@ for (const both of [true, false]) {
       expect(validation.exitCode).toBe(0);
       expect(attempts()).toHaveLength(0);
       await h.restartListener();
+    }
+    if (!hasCgroups) {
+      await h.waitFor(() => alerts().length > 0);
+      expect(alerts()[0]).toContain("Process groups cannot confirm station cleanup");
+      expect(await status(id)).toContain("stopped trying");
+      expect(read("calls")).toBe("x");
+      return;
     }
     await h.waitFor(async () => (await status(id)).includes("outcome=complete"));
     expect(read("first.txt")).toBe("x");
@@ -117,7 +142,7 @@ for (const both of [true, false]) {
   }, 60_000);
 }
 
-test("three interrupted resumes across restarts, one alert, then a manual reset", async () => {
+recoveryTest("three interrupted resumes across restarts, one alert, then a manual reset", async () => {
   const { id } = await launch(`
     if (count === 2) {
       writeFileSync("waiting", "yes");
@@ -147,7 +172,7 @@ test("three interrupted resumes across restarts, one alert, then a manual reset"
   expect(alerts()).toHaveLength(1);
 }, 60_000);
 
-test("a pending outbox intent holds the interrupted card without a second effect", async () => {
+recoveryTest("a pending outbox intent holds the interrupted card without a second effect", async () => {
   const { id } = await launch(waitOnce, flow.replace("id: second", "id: second\n    effectful: true"));
   await interrupt(false);
   await h.waitFor(async () => (await status(id)).includes("held (1 held card"));
@@ -170,7 +195,7 @@ test("a changed flow version needs manual rebind and alerts once", async () => {
   expect(alerts()).toHaveLength(1);
 }, 60_000);
 
-test("a keyed run finishes its interrupted pass before taking the pending pass", async () => {
+recoveryTest("a keyed run finishes its interrupted pass before taking the pending pass", async () => {
   const { id, deliver } = await launch(waitOnce, flow.replace("    route:", '    run_key: [{ json_path: "$.subject" }]\n    route:'));
   await h.waitFor(() => !!read("driver"));
   expect((await deliver("next")).outcome).toBe("coalesced");
@@ -182,7 +207,7 @@ test("a keyed run finishes its interrupted pass before taking the pending pass",
   expect(alerts()).toEqual([]);
 }, 60_000);
 
-test("committing a station resets the streak before the next crash", async () => {
+recoveryTest("committing a station resets the streak before the next crash", async () => {
   const third = `  - id: third
     next: done
     worker: { kind: deterministic, role: wait, command: bun, args: [second.ts] }
@@ -226,7 +251,7 @@ channels:`);
   return { id, childId };
 }
 
-test("only the parent gets an ingress resume and it recovers its interrupted child", async () => {
+recoveryTest("only the parent gets an ingress resume and it recovers its interrupted child", async () => {
   const { id } = await interruptSubflow();
   await h.waitFor(async () => (await status(id)).includes("outcome=complete"));
   expect(read("first.txt")).toBe("x");
@@ -237,7 +262,7 @@ test("only the parent gets an ingress resume and it recovers its interrupted chi
 }, 60_000);
 
 for (const fault of ["pending effect", "version change"] as const) {
-  test(`a child with a ${fault} holds its parent and alerts once across restarts`, async () => {
+  recoveryTest(`a child with a ${fault} holds its parent and alerts once across restarts`, async () => {
     const { id, childId } = await interruptSubflow(fault);
     await h.waitFor(() => alerts().length > 0);
     expect(await status(id)).toContain("held (1 held card");

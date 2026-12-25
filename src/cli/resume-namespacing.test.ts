@@ -512,3 +512,23 @@ stations:
     else process.env.CONDUIT_RESUME_CLAIM = prev;
   }
 });
+
+it('a listener cannot reclaim a dead driver on a process-group host', async () => {
+  seedRun('orphan');
+  seedInFlightCard('orphan', 'c');
+  const claim = JSON.stringify({ id: 'cleanup', parked: false, holderPid: process.pid, holderStartTime: null });
+  db.getStateDb().query('UPDATE runs SET holder_pid = 2147483647, flow_version = 1, resume_claim = ?').run(claim);
+  const prev = process.env.CONDUIT_RESUME_CLAIM;
+  try {
+    process.env.CONDUIT_RESUME_CLAIM = claim;
+    const deps: CliDeps = { ...makeDeps(), containment: async () => ({ mechanism: 'process-group', reason: 'test' }) };
+    expect(await main(['resume', flowPath, '--run', 'orphan'], deps)).toBe(5);
+    expect(db.getCard('orphan', 'c')?.status).toBe('working');
+    expect(db.getRun('orphan')?.holder_pid).toBe(2147483647);
+    expect(await main(['resume', flowPath, '--run', 'orphan'], deps)).toBe(0);
+    expect(db.getCard('orphan', 'c')?.status).toBe('interrupted');
+  } finally {
+    if (prev === undefined) delete process.env.CONDUIT_RESUME_CLAIM;
+    else process.env.CONDUIT_RESUME_CLAIM = prev;
+  }
+});

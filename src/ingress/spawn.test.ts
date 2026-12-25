@@ -1056,3 +1056,18 @@ it('a clean halt releases its lease and still gets the exit alert with recovery 
   expect(db.getIngressEvent('evt-1')?.spawn_state).toBe('failed');
   expect(db.getIngressLog({ outcome: 'spawn_failed' })).toHaveLength(1);
 });
+
+it('forwards recovery to a keyed exit watcher built by the fallback path', async () => {
+  const spawn = launchingSpawn();
+  const alert = recordingAlert();
+  await runSpawnPath({ db, spawn: spawn.seam, alert: alert.seam, globalAlertChannel: '#ops',
+    redriveCap: 3, canResume: true }, baseInput({ runKey: { parts: ['7'] } }));
+  const runId = db.getIngressEvent('evt-1')!.run_id!;
+  db.insertRun({ run_id: runId, flow: 'flow.yaml', status: 'running', input_fingerprint: 'fp', holder_pid: 2147483647 });
+  db.insertCard({ run_id: runId, id: 'c', lane: 'work', status: 'working', parent_id: null, wave: 0,
+    attempt: 0, owned_paths: [], rework_count: 0 });
+  spawn.exit(137);
+  await settleExitWatcher();
+  expect(alert.alerts).toEqual([]);
+  expect(db.getIngressEvent('evt-1')?.spawn_state).toBe('spawned');
+});

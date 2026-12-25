@@ -368,3 +368,16 @@ for (const canResume of [true, false]) {
     expect(calls).toEqual(['r']);
   });
 }
+
+test('deleting a run clears pending notices and dependencies before the ID can be reused', () => {
+  seed('r');
+  db.getStateDb().exec(`
+    INSERT INTO resume_notices VALUES ('r', 'interrupted-resume', 'r', 'a', 'old failure');
+    INSERT INTO subflow_holds VALUES ('r', 'c', 'call', 'child', 0);
+    INSERT INTO subflow_holds VALUES ('other', 'c', 'call', 'r', 0);
+  `);
+  db.deleteRun('r');
+  resumeInterruptedRuns(deps);
+  expect(alerts).toEqual([]);
+  expect(db.getStateDb().query('SELECT * FROM subflow_holds').all()).toEqual([]);
+});
