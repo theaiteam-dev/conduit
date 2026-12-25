@@ -197,6 +197,13 @@ stations:
 });
 
 describe('checks and protections', () => {
+  it.each(['', 'null', 'false', 'gate', '[]'])('rejects a non-mapping check: %s before defaulting its kind', value => {
+    expect(errors(maker(`check: ${value}`))).toEqual([{
+      code: 'INVALID_CHECK',
+      message: "station 'make' check must be a mapping. Remove the key to run without a quality check.",
+    }]);
+  });
+
   it.each([
     ['rank', 'kind: rank, critic: { model: reviewer, prompt_file: review.md, params: { reasoning_effort: low } }'],
     ['harness gate', 'on_reject: make, critic: { harness: claude-headless, tools: [Read], prompt_file: review.md, params: { reasoning_effort: low } }'],
@@ -222,10 +229,17 @@ describe('checks and protections', () => {
     if (code === 'INVALID_CHECK_KIND') expect(error?.message).toContain("'market' is not implemented");
   });
 
-  it('defaults to gate, accepts a free label and retains the findings guard', () => {
-    const result = load(maker('check: { class: editorial, critic: { prompt_file: review.md }, on_reject: make, progress_signal: findings_hash }'));
-    if (!result.ok) throw new Error(JSON.stringify(result.errors));
-    expect(result.flow.stations.make.gateCheck?.onReject).toBe('make');
+  it('loads an omitted kind as a gate with the same settings as an explicit gate', () => {
+    const station = (fields: string) => {
+      const result = load(maker(`check: { ${fields}, critic: { prompt_file: review.md }, on_reject: make }`));
+      if (!result.ok) throw new Error(JSON.stringify(result.errors));
+      return result.flow.stations.make;
+    };
+    // A free label and the only supported progress signal do not change execution.
+    const implicit = station('class: editorial, progress_signal: findings_hash');
+    expect(implicit.rankCheck).toBeUndefined();
+    expect(implicit.gateCheck).toMatchObject({ onReject: 'make', criticPromptFile: join(dir, 'review.md') });
+    expect(implicit.gateCheck).toEqual(station('kind: gate').gateCheck);
   });
 
   it('checks all budget caps and leaves cache weight zero valid', () => {
@@ -281,6 +295,14 @@ it('loads the shipped flows without unknown keys', () => {
 });
 
 it('checks every documented YAML station example, including flow fragments', () => {
+  // These excerpts deliberately omit pieces of their surrounding flows. All
+  // other examples must load, and no fragment may omit a required check field.
+  const omissions: Record<string, string[]> = {
+    'README.md': ['UNKNOWN_NEXT_TARGET', 'PROMPT_FILE_NOT_FOUND', 'MISSING_OUTPUT_SCHEMA'],
+    'docs/concurrency-demo.md': [
+      'UNKNOWN_NEXT_TARGET', 'MISSING_PROMPT_TEMPLATE', 'MISSING_PROMPT_VERSION', 'MISSING_OUTPUT_SCHEMA',
+    ],
+  };
   const docs = ['SPEC.md', 'README.md', ...new Bun.Glob('docs/**/*.md').scanSync({ cwd: root })];
   let checked = 0;
   for (const file of docs) {
@@ -289,9 +311,8 @@ it('checks every documented YAML station example, including flow fragments', () 
       if (!/^\s*stations:/m.test(body)) continue;
       checked++;
       const result = load(body);
-      // Fragments can lack external templates, adapters or routing context.
       if (result.ok) continue;
-      const invalid = result.errors.filter(e => ['YAML_PARSE_ERROR', 'UNKNOWN_KEY'].includes(e.code));
+      const invalid = result.errors.filter(e => !omissions[file]?.includes(e.code));
       expect(invalid, `${file}\n${fence}`).toEqual([]);
     }
   }

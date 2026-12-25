@@ -855,30 +855,28 @@ function validateProtections(yaml: RawYaml, errors: FlowValidationError[]): void
   }
 }
 
-function validateCheck(station: RawStation, errors: FlowValidationError[]): void {
-  const check = station.check;
-  if (check === undefined) return;
+function validateCheck(stationId: string, check: RawCheckConfig, errors: FlowValidationError[]): void {
   const reject = (code: string, reason: string) => {
-    errors.push({ code, message: `station '${station.id}' check.${reason}` });
+    errors.push({ code, message: `station '${stationId}' check.${reason}` });
   };
-  if (check?.progress_signal !== undefined && check.progress_signal !== 'findings_hash') {
+  if (check.progress_signal !== undefined && check.progress_signal !== 'findings_hash') {
     reject('INVALID_PROGRESS_SIGNAL', "progress_signal must be 'findings_hash'. This guard always runs.");
   }
-  const kind = check?.kind === undefined ? 'gate' : check.kind;
+  const kind = check.kind === undefined ? 'gate' : check.kind;
   if (kind !== 'gate' && kind !== 'rank') {
     reject('INVALID_CHECK_KIND', `kind must be 'gate' or 'rank', got ${JSON.stringify(kind)}. 'market' is not implemented.`);
     return;
   }
-  const hasCritic = isMapping(check?.critic);
+  const hasCritic = isMapping(check.critic);
   if (kind === 'gate') {
     if (!hasCritic) reject('GATE_WITHOUT_CRITIC', 'critic is required for a gate.');
-    if (typeof check?.on_reject !== 'string' || !check.on_reject.trim()) {
+    if (typeof check.on_reject !== 'string' || !check.on_reject.trim()) {
       reject('GATE_WITHOUT_ON_REJECT', 'on_reject must name the lane to return to on rejection.');
     }
   } else if (!hasCritic && check.candidates_from === undefined) {
     reject('RANK_WITHOUT_SOURCE', 'critic or check.candidates_from is required for a rank check.');
   }
-  const prompt = check?.critic?.prompt_file;
+  const prompt = check.critic?.prompt_file;
   if (hasCritic && (typeof prompt !== 'string' || !prompt.trim())) {
     reject('MISSING_CRITIC_PROMPT', 'critic.prompt_file must name a prompt template.');
   }
@@ -1624,8 +1622,15 @@ function collectErrors(
   // must not silently no-op.
   for (const station of stations) {
     const chk = station.check;
-    validateCheck(station, errors);
-    if (chk === undefined || chk === null) continue;
+    if (chk === undefined) continue;
+    if (!isMapping(chk)) {
+      errors.push({
+        code: 'INVALID_CHECK',
+        message: `station '${station.id}' check must be a mapping. Remove the key to run without a quality check.`,
+      });
+      continue;
+    }
+    validateCheck(station.id, chk, errors);
 
     if (chk.kind === 'rank') {
       if (chk.critic !== undefined && chk.candidates_from !== undefined) {

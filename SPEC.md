@@ -916,6 +916,10 @@ strictly separate (rev-1 H7):
   tool-using surface (§4) — it's cheap and safe by construction.
 
 ### Check archetypes (`check.kind`)
+
+Omit `check` for a station without a quality check. When present, `check`
+must be a mapping. An empty `check:` line fails with `INVALID_CHECK`.
+
 - **`gate`** (default) requires `critic` and `on_reject`. A rejection returns
   the card for rework. The findings hash guard always runs, so the only
   supported `progress_signal` is `findings_hash`.
@@ -924,7 +928,8 @@ strictly separate (rev-1 H7):
 - **`market`** (planned, rejected at load) — the real grader is external (clicks, signups, watch-time). Internal
   critics become a cheap **pre-filter**; the fitness function lives downstream (§13).
 
-**Model gate critics.** Set `check.critic.params` to pass inference settings
+**Model gate critics.** The optional `check.critic.role` labels the reviewer.
+Set `check.critic.params` to pass inference settings
 through the same adapter allowlist as `worker.params`. The default is an empty
 mapping. Set `check.critic.timeout_ms` to a positive integer to bound each
 gateway attempt. Omit it to use the gateway default. The loader rejects
@@ -936,6 +941,7 @@ check:
   kind: gate
   on_reject: draft
   critic:
+    role: draft-reviewer
     model: reviewer
     prompt_file: prompts/review.md
     params: { reasoning_effort: low }

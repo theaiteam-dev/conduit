@@ -233,8 +233,8 @@ CHANGELOG upgrade note.
 
 ### Per-flow binding declaration
 
-Declare one `channels.ingress` mapping per flow. A webhook can read a delivery
-ID from a request header.
+Declare one `channels.ingress` mapping per flow. Choose one of the following
+examples. The webhook flow reads a delivery ID from a request header.
 
 ```yaml
 channels:
@@ -245,7 +245,8 @@ channels:
     event_id: { from: header, name: X-GitHub-Delivery }
 ```
 
-For Slack Socket Mode the app token authenticates the outbound connection.
+For a flow using Slack Socket Mode, use this block instead. The app token
+authenticates the outbound connection.
 
 ```yaml
 channels:
