@@ -955,12 +955,16 @@ check:
 
 ### Check classes (`check.class`)
 
-`class` is a free label for flow authors. It changes no engine behavior.
-Two conventions are common.
+`check.class` is a free label. The engine does not change routing or
+enforcement based on its value. Flow authors are responsible for configuring
+the checks their flow requires.
 
-- **`taste`** — market-replaceable; thin as the external signal cheapens.
-- **`risk`** — authors keep brand, safety and compliance checks mandatory
-  even when they relax taste checks.
+- **Taste checks** (`taste`) may be relaxed when market feedback can reliably
+  replace them.
+- **Risk checks** (`risk`) for brand, safety, legal and compliance constraints
+  **are mandatory**. Authors must never weaken or retire them, regardless of
+  the cost or quality of market feedback (§13). An ad can convert well while
+  violating a brand rule, and the first conversion comes after publication.
 
 ### The rework loop and its FOUR bounding guards
 The back-edge makes the flow cyclic, not a DAG — DAG engines structurally cannot
