@@ -9,6 +9,7 @@ import { acquireResumeLease, claimIsLive } from '../run/interruption';
 import { getRunState } from '../run/run-state';
 import { processStartTime } from '../worker/cgroup-containment';
 import { reserveResume, runGatedHitlResume, startGatedResume } from './gated-resume';
+import { processSlackInteractive, resumeAfterHitlReply } from './adapters/slack-events';
 import { resumeInterruptedRuns } from './interrupted';
 import type { ParkedResumeDeps } from './parked';
 import { redriveOnBoot } from './recovery';
@@ -299,6 +300,47 @@ test('a manual resume invalidates an automatic child still loading its flow', ()
   db.getStateDb().exec('UPDATE runs SET holder_pid = NULL');
   expect(acquireResumeLease(db, 'r', now, 1, reservation)).toBeNull();
   expect(alerts).toEqual([]);
+});
+
+test('a reply after the recovery supervisor exits still resumes the waiting card', async () => {
+  seed('r');
+  const correlation = 'hitl::r::c::work::0';
+  deps.resumeSpawn = async () => {
+    db.appendCardLog({ runId: 'r', kind: 'terminal', cardId: 'c', station: 'work', attempt: 0, reason: correlation });
+    db.getStateDb().exec(`
+      UPDATE cards SET status = 'held';
+      UPDATE runs SET holder_pid = NULL, status = 'halted', outcome = 'halted', halt_cause = 'hitl'
+    `);
+    return { ok: true };
+  };
+  resumeInterruptedRuns(deps);
+  await Bun.sleep(0);
+  expect(alerts).toEqual([]);
+  expect(db.getStateDb().query('SELECT resume_claim, resume_stopped FROM runs').get())
+    .toEqual({ resume_claim: null, resume_stopped: 0 });
+  await processSlackInteractive(db, { actions: [{ action_id: correlation, value: 'blue' }] }, runId =>
+    resumeAfterHitlReply(db, runId, async req => {
+      calls.push(req.runId);
+      return { ok: true };
+    }, new Map([['a', '/my flows/a.yaml']]), deps.alerts));
+  expect(calls).toEqual(['r']);
+  expect(db.getCard('r', 'c')?.status).toBe('ready');
+});
+
+test('an earlier selection request cannot hide a later escalation hold', async () => {
+  seed('r');
+  db.appendCardLog({ runId: 'r', kind: 'terminal', cardId: 'c', station: 'work', attempt: 0, reason: 'hitl::r::c::work::0' });
+  deps.resumeSpawn = async () => {
+    db.getStateDb().exec(`
+      UPDATE cards SET status = 'held', attempt = 1;
+      UPDATE runs SET holder_pid = NULL, status = 'halted', outcome = 'halted', halt_cause = 'hitl'
+    `);
+    return { ok: true };
+  };
+  resumeInterruptedRuns(deps);
+  await Bun.sleep(0);
+  expect(alerts).toHaveLength(1);
+  expect(db.getStateDb().query('SELECT resume_stopped FROM runs').get()).toEqual({ resume_stopped: 1 });
 });
 
 test('a selection recorded after the final resume poll survives the exit supervisor', async () => {

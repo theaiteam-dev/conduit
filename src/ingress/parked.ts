@@ -368,6 +368,19 @@ export function reportResumeFailure(deps: Pick<ParkedResumeDeps, 'db' | 'alerts'
   }
 }
 
+// The executor reports held cards as 'hitl' even for an escalation.
+// Only an ask for this station and attempt can be answered by a later pick.
+function waitingForSelection(db: ConduitDB, runId: string): boolean {
+  const held = db.getStateDb().query("SELECT id, lane, attempt FROM cards WHERE run_id = ? AND status = 'held'")
+    .all(runId) as Array<{ id: string; lane: string; attempt: number }>;
+  if (!held.length) return hasPendingSelection(db, runId);
+  return held.every(card => {
+    const entry = db.getCardLogForRun(runId, card.id).at(-1);
+    return entry?.kind === 'terminal' && entry.station === card.lane &&
+      entry.attempt === card.attempt && entry.reason.startsWith('hitl::');
+  });
+}
+
 /** Save the operator handoff with the decision, before touching the separate journal. */
 export function stopRecovery(
   deps: Pick<ParkedResumeDeps, 'db' | 'alerts'>, run: ResumeTarget, source: string, claim: string | null,
@@ -377,10 +390,10 @@ export function stopRecovery(
   const reason = `Listener stopped trying to resume run '${run.runId}'. ${detail} Check the run before running ${resumeCommand(run.runId, run.flowPath)}`;
   state.transaction(() => {
     if (hasLiveDriver(deps.db, run.runId)) return;
-    // A pick committed after the driver's last poll belongs to the next
-    // sweep. A preflight refusal or exhausted limit must still stop it.
-    if (cause === 'halt' && hasPendingSelection(deps.db, run.runId) &&
-        state.query("SELECT 1 FROM runs WHERE run_id = ? AND halt_cause = 'hitl'").get(run.runId)) return;
+    // The reply can arrive on either side of this transaction.
+    if (cause === 'halt' &&
+        state.query("SELECT 1 FROM runs WHERE run_id = ? AND halt_cause = 'hitl'").get(run.runId) &&
+        waitingForSelection(deps.db, run.runId)) return;
     const changed = state.query(`
       UPDATE runs SET resume_stopped = 1, resume_claim = NULL,
         outcome = CASE WHEN outcome = 'parked' THEN 'halted' ELSE outcome END

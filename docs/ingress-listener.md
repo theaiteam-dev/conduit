@@ -610,6 +610,13 @@ including a human reply that bypassed a full pool. The listener starts
 serving without waiting for the children to finish. `listen --validate`
 skips all these steps.
 
+Automatic recovery uses the same budgets as `conduit resume`. For a
+standalone run with one pass, each invocation starts a fresh token and
+wall-clock budget. Interrupted attempts can therefore spend more in total
+than one invocation allows. The three-attempt limit counts consecutive
+interruptions without progress. Once a run has taken multiple passes,
+resumes deduct journaled usage from the shared run token budget.
+
 **A sweep error does not stop the listener.** The periodic sweep and the sweep
 a freed run slot kicks run detached from any request, so each has an error
 boundary. A row that throws (for example `incrementSpawnAttempts` failing with
@@ -804,9 +811,10 @@ The flow name and path must still match the allowlist. A listener restart
 preserves the request even if it happens after reservation and before
 the child takes the lease. Taking the lease consumes the request.
 An obsolete selection is discarded. A refusal stops recovery.
-A reply that arrived after the driver's final poll can resume a run
-that was waiting for human input. A budget halt still requires manual
-review. A pick cannot grant a new budget.
+A reply can resume a run waiting for a selection even after the driver
+and its supervisor have exited. The request must match the held card's
+station and attempt. An escalation or budget halt still requires manual
+review.
 The final attempt remains pending while the reservation is live. The
 `interrupted-resume` log names the run and attempt. A successful resume
 adds an `interrupted-resume-complete` entry for the same event.
@@ -830,8 +838,9 @@ needs a manual resume because another flow could have written the shared pin.
 Once a pass concludes, the next event with the same `run_key` can start a
 pass under the current flow version. The listener can do this after an
 upgrade even if the run has only a shared pin. The new pass records its
-version with its entry card. A refused or duplicate event leaves the pin
-unchanged.
+version with its entry card and clears the previous resume reservation.
+A late exit from the earlier pass cannot stop recovery of the new one.
+A refused or duplicate event leaves the pin and reservation unchanged.
 
 Keep each state database on [one host with one active PID namespace](./single-host-concurrency.md#explicit-non-goals).
 Stop the old container before attaching its volume to a replacement.

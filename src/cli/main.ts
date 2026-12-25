@@ -1724,8 +1724,9 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       try {
         deps.db.getStateDb().transaction(() => {
           // A concluded pass can be followed by a new version. A failed seed must keep the previous pin.
+          // Invalidate the previous supervisor before it can mistake this pass for its own.
           const pin = deps.db.getStateDb().query(`
-            UPDATE runs SET flow_version = ?, holder_cgroup = ?, halt_cause = NULL
+            UPDATE runs SET flow_version = ?, holder_cgroup = ?, halt_cause = NULL, resume_claim = NULL
             WHERE run_id = ? AND holder_pid = ?
           `).run(flow.version, cgroup, effectiveRunId, process.pid);
           if (pin.changes !== 1) throw new Error('lost the run lease before seeding the pass');

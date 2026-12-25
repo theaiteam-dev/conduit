@@ -38,7 +38,7 @@ sig = "7ba2d03458815767"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/cli/main.ts#cmdRun"
-sig = "f86565b3d919a47a"
+sig = "50a0560faf89868d"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -213,7 +213,12 @@ sig = "641119fdac3faa36"
 [[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/ingress/parked.ts#stopRecovery"
-sig = "f2da8e36d2b97b51"
+sig = "20a568a58a74f010"
+
+[[bindings]]
+doc = "docs/ingress-listener.md"
+target = "src/ingress/parked.ts#waitingForSelection"
+sig = "cac9413b9b8f0090"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"
@@ -228,7 +233,7 @@ sig = "10a931cd4d3ba8e7"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "cd45b10e8c30e99e"
+sig = "1afc9453179f1ab0"
 
 [[bindings]]
 doc = "docs/installation.md"

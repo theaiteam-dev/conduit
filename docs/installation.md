@@ -634,7 +634,8 @@ remaining token budget with that caller's cache weights. A bare resume checks al
 selected flow versions before driving the first run. Review a changed
 flow before using `conduit resume --rebind`. After a pass concludes,
 `conduit run --append-pass` can use a new flow version without a rebind.
-It records that version when it seeds the new pass.
+It records that version and clears the previous resume reservation when
+it seeds the new pass.
 See [Crash recovery](./ingress-listener.md#crash-recovery) for containment
 requirements and rate limits.
 

@@ -719,10 +719,12 @@ is inconclusive.
 Check the holder under the same write lock used to take the lease.
 
 Record a clean verdict, its halt cause and the lease release in one
-ownership check. A reply cannot restart a budget halt. Only a normal
-wait for a human reply may defer the stop for a late selection.
-If the release fails, persist a stop with the verdict when possible.
-A clean halt stays stopped for manual review.
+ownership check. A normal request for a human selection stays eligible
+for a reply even after the supervisor exits. Check the held card's
+station and attempt against the request. An escalation still requires
+manual review. A reply cannot restart a budget halt or override a
+refusal or the interruption limit. If the release fails, persist a stop
+with the verdict when possible.
 Require unfinished cards, no held card and no recorded park.
 If all work waits on rate limits, wait until the first release. A launch
 that seeded no card stays under the launch retry cap. Only the parent
@@ -841,9 +843,11 @@ also invalid). Pin `flow_version` at run start and again when each appended
 pass starts. After the previous pass concludes, the next pass can use the
 current version even if it changed or the older run has only a shared pin.
 Update the run's pin in the transaction that seeds the entry card and records
-the pass events. A refusal, duplicate delivery or rollback leaves the pin
-unchanged. Resuming a pass under a different version requires an explicit
-`--rebind` and re-validates every stamp.
+the pass events. Clear the previous resume reservation in that transaction
+so a delayed supervisor cannot stop the new pass. A refusal, duplicate
+delivery or rollback leaves both the pin and reservation unchanged.
+Resuming a pass under a different version requires an explicit `--rebind`
+and re-validates every stamp.
 
 A station passed over by `skip_when` (§4) writes **no checkpoint**: it produced no
 output, so there is nothing to stamp or replay. Resume needs no way to tell "skipped"

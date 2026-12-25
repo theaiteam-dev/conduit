@@ -33,6 +33,8 @@ import { openConduitDB, type ConduitDB } from '../persistence/db';
 import type { ModelAdapter, ModelCall } from '../worker/adapter';
 import { runExecutor } from '../controller/executor';
 import { EXIT_PASS_REFUSED, EXIT_RUN_LEASE_CONFLICT } from '../run/run-passes';
+import { resumeInterruptedRuns } from '../ingress/interrupted';
+import { createRunSlots } from '../ingress/run-slots';
 import { runFlowVersion } from '../run/interruption';
 import { getPinnedFlowVersion, main, type CliDeps, type CliIO, type RunEngineArgs } from './main';
 import { peekRunLeaseHolder } from '../run/run-lock';
@@ -626,6 +628,7 @@ describe('conduit run --pass-event: the kernel records which events a pass consu
       expect(readFileSync(seedPath, 'utf-8')).toBe('{"n":1}');
 
       setVersion(flowPath, 2);
+      db.getStateDb().exec("UPDATE runs SET resume_claim = 'previous'");
       const raced = racedGetPassForEvent(db, 'ev-race');
       db.recordPassEvents('other-run', 1, ['ev-race']);
 
@@ -637,6 +640,7 @@ describe('conduit run --pass-event: the kernel records which events a pass consu
 
       expect(exitCode).toBe(0);
       expect(runFlowVersion(db, RUN)).toBe(1);
+      expect(db.getStateDb().query('SELECT resume_claim FROM runs').get()).toEqual({ resume_claim: 'previous' });
       // The refused pass's own seed write, done before the rolled-back
       // transaction, must not stick: the file must still hold what pass 1
       // (the last pass that actually committed) consumed.
@@ -1361,6 +1365,40 @@ function setVersion(path: string, version: number) {
 }
 
 describe('pass version', () => {
+  it('a delayed supervisor cannot stop a successor that died after seeding', async () => {
+    const path = writeFlow();
+    const state = db.getStateDb();
+    expect(await runPass1(path, makeDeps())).toBe(1);
+    db.acceptIngressEvent('old', 1, { runId: RUN, flowId: 'a', flowPath: path, substrateJson: '{}' });
+    db.markIngressSpawned('old');
+    state.exec("UPDATE runs SET holder_pid = 2147483647, status = 'running'");
+    const slots = createRunSlots();
+    const exit = Promise.withResolvers<void>();
+    const sweep = () => resumeInterruptedRuns({
+      db, slots, now: Date.now,
+      resumeSpawn: async () => {
+        state.exec(`
+          UPDATE cards SET lane = 'done', status = 'complete';
+          UPDATE runs SET holder_pid = NULL, status = 'done', outcome = 'complete', resume_attempts = 0
+        `);
+        await exit.promise;
+        return { ok: true };
+      },
+    });
+
+    expect(sweep().resumed).toEqual([RUN]);
+    // The CLI can append between verdict publication and child exit.
+    expect(await appendPass(path, makeDeps({ runEngine: async () => {
+      state.exec('UPDATE runs SET holder_pid = 2147483647');
+    } }))).toBe(1);
+    exit.resolve();
+    await Bun.sleep(0);
+    expect(db.getIngressLog({ outcome: 'spawn_failed' })).toEqual([]);
+    expect(state.query('SELECT resume_stopped FROM runs').get()).toEqual({ resume_stopped: 0 });
+    expect(sweep().resumed).toEqual([RUN]);
+    await Bun.sleep(0);
+  });
+
   it('pins the new version when a concluded run takes another pass', async () => {
     const path = writeFlow();
     const engine = completingEngine();
