@@ -21,8 +21,10 @@ historical context, not public releases or public repository history.
 - **Before upgrading**, run `conduit explain <flow.yaml>` with the new binary
   for each flow. Unknown keys and YAML merge keys now fail at load. Remove
   unused keys, correct misspellings, and move station timeouts under
-  `worker.timeout_seconds`. Omit `check` on unchecked stations instead of
-  leaving it empty. A gate needs a critic and `on_reject`, a rank
+  `worker.timeout_seconds`. Each `image_inputs` entry now accepts only
+  `path`. Remove previously tolerated fields such as `detail`. Use mappings
+  for `worker.params` and `check.critic.params`. Omit `check` on unchecked
+  stations instead of leaving it empty. A gate needs a critic and `on_reject`, a rank
   check needs one source, and every critic needs `prompt_file`. Remove
   `params` and `timeout_ms` from rank and harness critics. Use positive
   finite budget limits and YAML booleans for `effectful` and

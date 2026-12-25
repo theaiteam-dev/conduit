@@ -301,6 +301,10 @@ mapping. Authors choose the names inside `worker.params`, `check.critic.params`
 and `channels.ingress.substrate`. The loader checks `skip_when.equals` as a
 scalar value. Child flow errors appear under `SUBFLOW_INVALID`.
 
+Each `image_inputs` entry accepts only `path`, for example
+`image_inputs: [{ path: frame.png }]`. Earlier releases tolerated extra
+fields such as `detail`. Remove them before upgrading.
+
 Use YAML booleans for `effectful` and `defaults.enforce_owned_paths`. Budget
 limits must be finite numbers greater than zero. Cache weights have their own
 ranges (§8). Deterministic commands always reject shell metacharacters, so
@@ -929,10 +933,11 @@ must be a mapping. An empty `check:` line fails with `INVALID_CHECK`.
   critics become a cheap **pre-filter**; the fitness function lives downstream (§13).
 
 **Model gate critics.** The optional `check.critic.role` labels the reviewer.
-Set `check.critic.params` to pass inference settings
-through the same adapter allowlist as `worker.params`. The default is an empty
-mapping. Set `check.critic.timeout_ms` to a positive integer to bound each
-gateway attempt. Omit it to use the gateway default. The loader rejects
+Both `check.critic.params` and `worker.params` must be mappings when present.
+The adapter filters both through the same allowlist. A model gate critic
+defaults to an empty params mapping. Set `check.critic.timeout_ms` to a
+positive integer to bound each gateway attempt. The default is 300,000 ms
+per attempt, with up to three retries after a timeout. The loader rejects
 `params` and `timeout_ms` on rank critics and harness gate critics. A harness
 gate critic uses `check.critic.timeout_seconds` for the whole invocation.
 

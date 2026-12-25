@@ -14,9 +14,11 @@ accepted synonyms. Cross-references point at the SPEC section that owns the conc
 checks, budgets, terminal lanes). The flow is config, not code; the kernel validates it
 at load and refuses to run an illegal one. (SPEC §2, §4)
 
-**flow_version** — an integer the author bumps whenever the flow definition
-changes. The kernel pins it at the start of each pass and includes it in every
-checkpoint stamp. Deleting only ignored keys needs no bump. (SPEC §5)
+**flow_version** — an integer supplied by the author. The loader uses the
+declared value or defaults to `1`. It does not calculate a version from the
+YAML. The kernel pins the version at the start of each pass and includes it
+in every checkpoint stamp. Bump it whenever the flow definition changes.
+Deleting only previously ignored keys needs no bump. (SPEC §5)
 
 **card** — the unit of work moving through a flow; the kanban card. Carries `goal`,
 `outputs` (owned paths), `depends_on[]`, `attempt`, plus the kernel fields `lane`,

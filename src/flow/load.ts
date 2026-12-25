@@ -1252,12 +1252,20 @@ function collectErrors(
         });
       }
     }
+    if (station.worker?.params !== undefined && !isMapping(station.worker.params)) {
+      errors.push({
+        code: 'INVALID_WORKER_PARAMS',
+        message: `Station '${station.id}' worker.params must be a mapping.`,
+      });
+    }
     const critic = station.check?.critic;
     const modelGate = critic?.harness === undefined && station.check?.kind !== 'rank';
-    if (critic?.params !== undefined && !modelGate) {
+    if (critic?.params !== undefined && (!modelGate || !isMapping(critic.params))) {
       errors.push({
         code: 'INVALID_CRITIC_PARAMS',
-        message: `Station '${station.id}' check.critic.params applies to a model gate critic only.`,
+        message: modelGate
+          ? `Station '${station.id}' check.critic.params must be a mapping.`
+          : `Station '${station.id}' check.critic.params applies to a model gate critic only.`,
       });
     }
     if (critic?.timeout_ms !== undefined &&

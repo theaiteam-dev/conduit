@@ -197,6 +197,19 @@ stations:
 });
 
 describe('checks and protections', () => {
+  it.each(['null', 'low', '3', '[{ reasoning_effort: low }]'])('requires params mappings, got %s', value => {
+    const result = errors(`stations:
+  - id: make
+    worker: { kind: transform, params: ${value} }
+    check:
+      critic: { prompt_file: review.md, params: ${value} }
+      on_reject: make`);
+    expect(result).toEqual([
+      { code: 'INVALID_WORKER_PARAMS', message: "Station 'make' worker.params must be a mapping." },
+      { code: 'INVALID_CRITIC_PARAMS', message: "Station 'make' check.critic.params must be a mapping." },
+    ]);
+  });
+
   it.each(['', 'null', 'false', 'gate', '[]'])('rejects a non-mapping check: %s before defaulting its kind', value => {
     expect(errors(maker(`check: ${value}`))).toEqual([{
       code: 'INVALID_CHECK',

@@ -83,7 +83,7 @@ const UNUSED_MODEL_ADAPTER: ModelAdapter = {
   },
 };
 
-describe('runGateRework — criticTimeoutMs threads into the harness invocation', () => {
+describe('runGateRework — harness and model critic settings', () => {
   let dir: string;
   let db: ConduitDB | null;
 
@@ -129,22 +129,27 @@ describe('runGateRework — criticTimeoutMs threads into the harness invocation'
     };
   }
 
+  function loadModelGate(settings: string[] = []) {
+    const yaml = gatedFlow(null, { harness: false }).replace('      on_reject:', [
+      ...settings.map(line => `        ${line}`),
+      '      on_reject:',
+    ].join('\n'));
+    mkdirSync(join(dir, 'prompts'));
+    for (const [file, text] of Object.entries(PROMPTS)) writeFileSync(join(dir, file), text);
+    writeFileSync(join(dir, 'flow.yaml'), yaml);
+    const loaded = loadFlow(join(dir, 'flow.yaml'));
+    if (!loaded.ok) throw new Error(JSON.stringify(loaded.errors));
+    seedCard(db!, 'card-1');
+    writeFileSync(join(dir, 'idea.json'), '{}');
+    return loaded.flow.stations.ideate!.gateCheck!;
+  }
+
   for (const configured of [true, false]) {
     it(`sends the loaded model critic settings through the gateway (configured=${configured})`, async () => {
-      const flow = gatedFlow(null, { harness: false });
-      const yaml = configured ? flow.replace('      on_reject:', [
-        '        params: { reasoning_effort: low, unsupported: ignored }',
-        '        timeout_ms: 1250',
-        '      on_reject:',
-      ].join('\n')) : flow;
-      mkdirSync(join(dir, 'prompts'));
-      for (const [file, text] of Object.entries(PROMPTS)) writeFileSync(join(dir, file), text);
-      writeFileSync(join(dir, 'flow.yaml'), yaml);
-      const loaded = loadFlow(join(dir, 'flow.yaml'));
-      if (!loaded.ok) throw new Error(JSON.stringify(loaded.errors));
-      const gateConfig = loaded.flow.stations.ideate!.gateCheck!;
-      seedCard(db!, 'card-1');
-      writeFileSync(join(dir, 'idea.json'), '{}');
+      const gateConfig = loadModelGate(configured ? [
+        'params: { reasoning_effort: low, unsupported: ignored }',
+        'timeout_ms: 1250',
+      ] : []);
       const calls: ModelCall[] = [];
       const bodies: Record<string, unknown>[] = [];
       const gateway = createOpenAiAdapter({
@@ -167,6 +172,33 @@ describe('runGateRework — criticTimeoutMs threads into the harness invocation'
       expect(calls[0]?.timeoutMs).toBe(configured ? 1250 : undefined);
       expect(bodies[0]?.reasoning_effort).toBe(configured ? 'low' : undefined);
       expect(bodies[0]).not.toHaveProperty('unsupported');
+    });
+
+    it(`bounds every model critic fetch attempt (configured=${configured})`, async () => {
+      const gateConfig = loadModelGate(configured ? ['timeout_ms: 25'] : []);
+      const signals: AbortSignal[] = [];
+      const adapter = createOpenAiAdapter({
+        env: { CONDUIT_API_KEY: 'test', CONDUIT_BASE_URL: 'https://example.invalid' },
+        sleepFn: async () => {},
+        fetchFn: (async (_url, init) => {
+          const signal = init?.signal;
+          if (!signal) throw new Error('Unbounded critic request');
+          signals.push(signal);
+          // Simulate expiry for the five-minute default only. With an explicit
+          // bound, keep the request pending until the real signal aborts it.
+          if (!configured) throw new DOMException('Expired', 'TimeoutError');
+          return new Promise<Response>((_, reject) => {
+            signal.throwIfAborted();
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }) as typeof fetch,
+      });
+      const call = runGateRework({ ...buildInput(recordingAdapter([])), gateConfig, adapter });
+      await expect(call).rejects.toThrow(configured
+        ? '25ms timeout (configured) after 4 attempts'
+        : '300000ms timeout (engine default) after 4 attempts');
+      expect(new Set(signals).size).toBe(4);
+      if (configured) expect(signals.every(signal => signal.aborted)).toBe(true);
     });
   }
 
