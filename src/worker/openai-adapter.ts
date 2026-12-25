@@ -111,8 +111,8 @@ const MAX_TRANSIENT_RETRIES = 3;
 const MAX_GATEWAY_ERROR_BODY_CHARS = 500;
 
 /**
- * Explicit engine-default per-call wall-clock timeout, applied when a station
- * declares no `timeout_seconds` (the original transform-timeout work).
+ * Default wall-clock timeout for each gateway attempt when the worker
+ * or model gate critic has no configured timeout.
  *
  * Two things this fixes:
  *  1. "Unbounded" was never unbounded — Bun's `fetch` has a hidden ~300s default
@@ -479,11 +479,10 @@ async function executeModelCall(
   //     never lengthen, so a station's `timeout_seconds > 300` was silently
   //     ignored (measured in transform-timeout work). `timeout: false` is inert under the standard
   //     RequestInit used in tests (an unknown extra field) and real only on Bun.
-  // Absent `timeout_seconds` → the explicit engine default, NOT Bun's hidden one
-  // (so the error below never interpolates `undefinedms` and can name its source).
-  const hasStationTimeout = typeof req.timeoutMs === 'number' && req.timeoutMs > 0;
-  const effectiveTimeoutMs = hasStationTimeout ? req.timeoutMs! : DEFAULT_GATEWAY_TIMEOUT_MS;
-  const timeoutSource = hasStationTimeout ? 'station timeout_seconds' : 'engine default';
+  // Both worker.timeout_seconds and check.critic.timeout_ms arrive in milliseconds.
+  const hasTimeout = typeof req.timeoutMs === 'number' && req.timeoutMs > 0;
+  const effectiveTimeoutMs = hasTimeout ? req.timeoutMs! : DEFAULT_GATEWAY_TIMEOUT_MS;
+  const timeoutSource = hasTimeout ? 'configured' : 'engine default';
   const buildInit = (): RequestInit & { timeout: false } => ({
     method: 'POST',
     headers: {

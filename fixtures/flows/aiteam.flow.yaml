@@ -57,6 +57,7 @@ stations:
       kind: gate
       class: requirements
       critic:
+        prompt_file: prompts/critic.md
         role: Sosa
         model: opus
       on_reject: plan
@@ -126,6 +127,7 @@ stations:
       kind: gate
       class: test-validity
       critic:
+        prompt_file: prompts/critic.md
         role: BA test bug
         model: sonnet
       on_reject: testing
@@ -151,6 +153,7 @@ stations:
       kind: gate
       class: implementation
       critic:
+        prompt_file: prompts/critic.md
         role: Lynch review
         model: sonnet
       on_reject: coding
@@ -176,6 +179,7 @@ stations:
       kind: gate
       class: hidden-impl-bug
       critic:
+        prompt_file: prompts/critic.md
         role: Amy manual test
         model: sonnet
       on_reject: coding
@@ -215,6 +219,7 @@ stations:
       kind: gate
       class: mission-quality
       critic:
+        prompt_file: prompts/critic.md
         role: Stockwell
         model: opus
       on_reject: dispatch

@@ -163,7 +163,7 @@ interface RawWorker {
    * Keyed session (issue #180). Untrusted: validated by validateHarnessSession
    * in collectErrors before buildStationConfig copies it.
    */
-  session?: unknown;
+  session?: RawSession;
   /** Tools allowlist for a harness station's underlying agent-CLI. */
   tools?: string[];
   /** Optional waiver opting a harness station out of the `tools` allowlist. */
@@ -182,6 +182,9 @@ interface RawOutputField {
 
 /** Parsed critic block inside a station's check config. */
 interface RawCritic {
+  params?: RawWorker['params'];
+  /** Per-attempt timeout for a model gate critic. */
+  timeout_ms?: unknown;
   role?: string;
   model?: string;
   prompt_file?: string;
@@ -262,28 +265,10 @@ interface RawStation {
   child_stagger_seconds?: unknown;
   /** Output write scope ('project_root' | 'owned_dir'). Validated in collectErrors. */
   output_scope?: unknown;
-  /**
-   * Card-scoped input declaration (issue #51). Typed as `unknown` so
-   * collectErrors can validate the block shape and the owned_dir list before
-   * buildStationConfig casts it onto StationConfig.input_scope.
-   */
-  input_scope?: unknown;
-  /**
-   * YAML image_inputs list (WI-414). Typed as `unknown[]` so collectErrors can
-   * validate each entry's shape before buildStationConfig casts them safely.
-   */
-  image_inputs?: unknown[];
-  /**
-   * YAML deliver block (WI-596). Typed as `unknown` so collectErrors can
-   * validate its shape (non-empty files list, delivery-capable egress channel)
-   * before buildStationConfig casts it onto StationConfig.deliver.
-   */
-  deliver?: unknown;
-  /**
-   * Issue #32: kernel-evaluated skip predicate. Untrusted: validated by
-   * validateSkipWhen in collectErrors before buildStationConfig copies it.
-   */
-  skip_when?: unknown;
+  input_scope?: RawInputScope;
+  image_inputs?: RawImageInput[];
+  deliver?: RawDeliver;
+  skip_when?: RawSkipWhen;
 }
 
 /** Parsed security block from flow.yaml. */
@@ -312,10 +297,92 @@ interface RawYaml {
   };
   terminal_lanes?: string[];
   stations?: RawStation[];
-  channels?: FlowChannels;
+  channels?: Omit<FlowChannels, 'ingress'> & { ingress?: RawIngress };
   security?: RawSecurity;
   prerequisites?: unknown;
 }
+
+interface RawSession { key?: unknown }
+interface RawInputScope { owned_dir?: unknown }
+interface RawImageInput { path?: unknown }
+interface RawDeliver { files?: unknown; thread_from?: unknown; caption?: unknown }
+interface RawSkipWhen { source?: unknown; station?: unknown; field?: unknown; equals?: unknown }
+
+// Union across transports. The listener owns per-type requirements and routing.
+interface RawIngress {
+  type?: string;
+  route?: unknown;
+  channel?: unknown;
+  transport?: unknown;
+  app_token_env?: unknown;
+  auth?: { type?: unknown; secret_env?: unknown };
+  event_id?: { from?: unknown; name?: unknown; path?: unknown };
+  substrate?: Record<string, unknown>;
+  run_key?: { header?: unknown; json_path?: unknown }[];
+  when?: { header?: unknown; json_path?: unknown; in?: unknown; not_in?: unknown; present?: unknown }[];
+  max_passes?: unknown;
+}
+
+// A mapping has a required entry for every declared key, including optional
+// ones. Lists use the shape of one element. Scalars and open dictionaries
+// (params and substrate) are leaves, as is the opaque skip_when.equals.
+type MappingOf<T> = Extract<T extends readonly (infer Item)[] ? Item : T, object>;
+type KeyTable<T> = [MappingOf<T>] extends [never] ? true
+  : string extends keyof MappingOf<T> ? true
+  : { [K in keyof MappingOf<T>]-?: KeyTable<MappingOf<T>[K]> };
+
+export const FLOW_KEYS = {
+  flow: true, project_root: true, flow_version: true, terminal_lanes: true, prerequisites: true,
+  defaults: {
+    cap_policy: true, on_dep_scrap: true, enforce_owned_paths: true, concurrency: true,
+    skill_content_max_bytes: true, workspace: true,
+  },
+  budgets: {
+    run: { wall_clock_minutes: true, max_tokens: true },
+    per_wave: { max_tokens: true, max_dispatches: true },
+    per_card: { max_execution_attempts: true },
+    liveness: { no_progress_minutes: true },
+    token_weights: { cache_read: true, cache_creation: true },
+  },
+  security: { bash: { allow: true, deny_shell_metachars: true }, network_egress: true },
+  channels: {
+    egress: { type: true, target: true, uses: true, hold_timeout_seconds: true, on_timeout: true },
+    ingress: {
+      type: true, route: true, channel: true, transport: true, app_token_env: true,
+      auth: { type: true, secret_env: true },
+      event_id: { from: true, name: true, path: true },
+      substrate: true, max_passes: true,
+      run_key: { header: true, json_path: true },
+      when: { header: true, json_path: true, in: true, not_in: true, present: true },
+    },
+  },
+  stations: {
+    id: true, effectful: true, wip: true, overlap: true, inputs: true, outputs: true,
+    depends_on: true, next: true, fan_out: true, child_entry: true, child_terminal: true,
+    resume_at: true, child_stagger_seconds: true, output_scope: true,
+    fan_in: { policy: true, k: true },
+    input_scope: { owned_dir: true },
+    image_inputs: { path: true },
+    deliver: { files: true, thread_from: true, caption: true },
+    skip_when: { source: true, station: true, field: true, equals: true },
+    worker: {
+      kind: true, role: true, model: true, command: true, args: true, timeout_seconds: true,
+      idle_timeout_seconds: true, prompt_file: true, prompt_version: true, params: true,
+      output_schema: { fields: { name: true, type: true, required: true } },
+      uses: true, harness: true, agent: true, run_as: true, service: true, switch_caps: true,
+      flow: true, session: { key: true }, tools: true, unrestricted_tools: true,
+    },
+    check: {
+      kind: true, class: true, on_reject: true, rework_cap: true, progress_signal: true,
+      no_selection_policy: true, on_timeout: true, candidates_from: true, ask_template: true,
+      ask_attach: true, selection_out: true,
+      critic: {
+        role: true, model: true, prompt_file: true, prompt_version: true, params: true,
+        timeout_ms: true, harness: true, tools: true, agent: true, timeout_seconds: true,
+      },
+    },
+  },
+} satisfies KeyTable<RawYaml>;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -539,7 +606,7 @@ function buildStationConfig(
   // absolute here (the executor, WI-599, resolves them against the card's
   // owned paths at delivery time).
   if (raw.deliver !== null && typeof raw.deliver === 'object') {
-    const rawDeliver = raw.deliver as Record<string, unknown>;
+    const rawDeliver = raw.deliver;
     const deliver: StationDeliverConfig = { files: rawDeliver.files as string[] };
     if (rawDeliver.thread_from !== undefined) deliver.thread_from = rawDeliver.thread_from as string;
     if (rawDeliver.caption !== undefined) deliver.caption = rawDeliver.caption as string;
@@ -598,6 +665,8 @@ function buildStationConfig(
       reworkCap: (chk.rework_cap as number | undefined) ?? 0,
       criticInputScope: [...(raw.inputs ?? []), ...(raw.outputs ?? [])],
     };
+    if (chk.critic.params !== undefined) gateCheck.criticParams = chk.critic.params;
+    if (chk.critic.timeout_ms !== undefined) gateCheck.criticTimeoutMs = chk.critic.timeout_ms as number;
     // WI-442: preserve the critic's human-readable role label (omit when absent).
     if (chk.critic.role !== undefined) gateCheck.criticRole = chk.critic.role;
     // WI-570: an agentic (harness) critic (omit when absent, never a false '').
@@ -652,6 +721,167 @@ function extractTemplateRefs(template: string): Set<string> {
 // Validation
 // ---------------------------------------------------------------------------
 
+interface KeyBlock { [key: string]: true | KeyBlock }
+
+function closestKey(key: string, candidates: string[]): string | undefined {
+  // Levenshtein distance with a tighter limit for short keys. Skip long
+  // user input before allocating a row or computing any distances.
+  let best = key.length < 5 ? 1 : 2;
+  let match: string | undefined;
+  for (const candidate of candidates) {
+    if (Math.abs(candidate.length - key.length) > best) continue;
+    let row = Array.from({ length: candidate.length + 1 }, (_, i) => i);
+    for (let i = 0; i < key.length; i++) {
+      const next = [i + 1];
+      for (let j = 0; j < candidate.length; j++) {
+        next.push(Math.min(next[j] + 1, row[j + 1] + 1, row[j] + Number(key[i] !== candidate[j])));
+      }
+      row = next;
+    }
+    if (row[candidate.length] <= best) {
+      match = candidate;
+      best = row[candidate.length] - 1;
+    }
+  }
+  return match;
+}
+
+function ownerOf(key: string, block: KeyBlock, path: string): string | undefined {
+  if (Object.hasOwn(block, key)) return path;
+  for (const [name, child] of Object.entries(block)) {
+    if (child === true) continue;
+    const found = ownerOf(key, child, path ? `${path}.${name}` : name);
+    if (found !== undefined) return found;
+  }
+}
+
+function keyHint(key: string, block: KeyBlock, stationPath?: string): string {
+  if (key === '<<') return 'YAML merge keys are not supported. Write the settings explicitly.';
+  const keys = Object.keys(block);
+  const match = closestKey(key, keys);
+  if (match) return `Did you mean '${match}'?`;
+  const owner = (stationPath !== undefined ? ownerOf(key, FLOW_KEYS.stations, 'stations') : undefined)
+    ?? ownerOf(key, FLOW_KEYS, '');
+  if (owner === '') return 'It belongs at the top level.';
+  if (owner === 'stations') return 'It belongs on the station.';
+  if (owner) return `It belongs under '${owner.replace(/^stations\./, '')}'.`;
+  const scope = stationPath ? ` in '${stationPath}'` : '';
+  return `Allowed keys${scope}: ${keys.join(', ')}.`;
+}
+
+function isMapping(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validateKeys(yaml: RawYaml, errors: FlowValidationError[]): void {
+  function visit(value: unknown, block: KeyBlock, path: string, station = ''): void {
+    if (!isMapping(value)) return;
+    for (const [key, field] of Object.entries(value)) {
+      const fullPath = path ? `${path}.${key}` : key;
+      if (!Object.hasOwn(block, key)) {
+        // Only direct station fields are station keys. A nested path such as
+        // check.critc names a flow.yaml key within the station (#218).
+        const where = block === FLOW_KEYS.stations ? 'station' : 'flow.yaml';
+        const hint = keyHint(key, block, station ? path : undefined);
+        errors.push({
+          code: 'UNKNOWN_KEY',
+          message: `${station}${fullPath} is not a ${where} key. ${hint}`,
+        });
+        continue;
+      }
+      const child = block[key];
+      if (child === true) continue;
+      if (Array.isArray(field)) {
+        field.forEach((item, i) => {
+          if (child === FLOW_KEYS.stations && isMapping(item) && typeof item.id === 'string') {
+            visit(item, child, '', `station '${item.id}' `);
+          } else {
+            visit(item, child, `${fullPath}[${i}]`, station);
+          }
+        });
+      } else {
+        visit(field, child, fullPath, station);
+      }
+    }
+  }
+  visit(yaml, FLOW_KEYS, '');
+}
+
+function validateProtections(yaml: RawYaml, errors: FlowValidationError[]): void {
+  function checkBoolean(value: unknown, path: string): void {
+    if (value !== undefined && typeof value !== 'boolean') {
+      errors.push({ code: 'INVALID_BOOLEAN', message: `${path} must be true or false.` });
+    }
+  }
+
+  checkBoolean(yaml.defaults?.enforce_owned_paths, 'defaults.enforce_owned_paths');
+  for (const station of yaml.stations ?? []) {
+    checkBoolean(station.effectful, `station '${station.id}' effectful`);
+  }
+
+  const budgets = yaml.budgets;
+  if (budgets !== undefined && !isMapping(budgets)) {
+    errors.push({ code: 'INVALID_BUDGET', message: 'budgets must be a mapping.' });
+  } else if (budgets) {
+    for (const [name, keys] of Object.entries(FLOW_KEYS.budgets)) {
+      const block = budgets[name];
+      if (name === 'token_weights' || block === undefined) continue;
+      if (!isMapping(block)) {
+        errors.push({ code: 'INVALID_BUDGET', message: `budgets.${name} must be a mapping.` });
+        continue;
+      }
+      for (const key of Object.keys(keys)) {
+        const value = block[key];
+        if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value) || value <= 0)) {
+          errors.push({
+            code: 'INVALID_BUDGET',
+            message: `budgets.${name}.${key} must be a finite number above zero.`,
+          });
+        }
+      }
+    }
+  }
+
+  const network = yaml.security?.network_egress;
+  if (network !== undefined && network !== 'allow' && network !== 'deny') {
+    errors.push({ code: 'INVALID_NETWORK_EGRESS', message: "security.network_egress must be 'allow' or 'deny'." });
+  }
+  const denyShell = yaml.security?.bash?.deny_shell_metachars;
+  if (denyShell !== undefined && denyShell !== true) {
+    errors.push({
+      code: 'INVALID_DENY_SHELL_METACHARS',
+      message: 'security.bash.deny_shell_metachars must be true. Deterministic stations always refuse shell metacharacters.',
+    });
+  }
+}
+
+function validateCheck(stationId: string, check: RawCheckConfig, errors: FlowValidationError[]): void {
+  const reject = (code: string, reason: string) => {
+    errors.push({ code, message: `station '${stationId}' check.${reason}` });
+  };
+  if (check.progress_signal !== undefined && check.progress_signal !== 'findings_hash') {
+    reject('INVALID_PROGRESS_SIGNAL', "progress_signal must be 'findings_hash'. This guard always runs.");
+  }
+  const kind = check.kind === undefined ? 'gate' : check.kind;
+  if (kind !== 'gate' && kind !== 'rank') {
+    reject('INVALID_CHECK_KIND', `kind must be 'gate' or 'rank', got ${JSON.stringify(kind)}. 'market' is not implemented.`);
+    return;
+  }
+  const hasCritic = isMapping(check.critic);
+  if (kind === 'gate') {
+    if (!hasCritic) reject('GATE_WITHOUT_CRITIC', 'critic is required for a gate.');
+    if (typeof check.on_reject !== 'string' || !check.on_reject.trim()) {
+      reject('GATE_WITHOUT_ON_REJECT', 'on_reject must name the lane to return to on rejection.');
+    }
+  } else if (!hasCritic && check.candidates_from === undefined) {
+    reject('RANK_WITHOUT_SOURCE', 'critic or check.candidates_from is required for a rank check.');
+  }
+  const prompt = check.critic?.prompt_file;
+  if (hasCritic && (typeof prompt !== 'string' || !prompt.trim())) {
+    reject('MISSING_CRITIC_PROMPT', 'critic.prompt_file must name a prompt template.');
+  }
+}
+
 function collectErrors(
   yaml: RawYaml,
   flowDir: string,
@@ -663,6 +893,8 @@ function collectErrors(
   const stations = yaml.stations ?? [];
   const stationIds = new Set(stations.map((s) => s.id));
   const terminalLanes = new Set(yaml.terminal_lanes ?? []);
+
+  validateProtections(yaml, errors);
 
   // terminal_lanes, when explicitly declared, must be non-empty. A flow with no
   // terminal lanes has no exits (cards can never reach done/scrap/hold), and an
@@ -917,7 +1149,7 @@ function collectErrors(
       const rawScope = station.input_scope;
       const ownedDir =
         rawScope !== null && typeof rawScope === 'object'
-          ? (rawScope as { owned_dir?: unknown }).owned_dir
+          ? rawScope.owned_dir
           : undefined;
       const declaredInputs = Array.isArray(station.inputs) ? station.inputs : [];
       const workerKind = station.worker?.kind;
@@ -1020,9 +1252,45 @@ function collectErrors(
         });
       }
     }
+    if (station.worker?.params !== undefined && !isMapping(station.worker.params)) {
+      errors.push({
+        code: 'INVALID_WORKER_PARAMS',
+        message: `Station '${station.id}' worker.params must be a mapping.`,
+      });
+    }
+    const critic = station.check?.critic;
+    const isRank = station.check?.kind === 'rank';
+    const modelGate = critic?.harness === undefined && !isRank;
+    if (critic?.params !== undefined && (!modelGate || !isMapping(critic.params))) {
+      errors.push({
+        code: 'INVALID_CRITIC_PARAMS',
+        message: modelGate
+          ? `Station '${station.id}' check.critic.params must be a mapping.`
+          : `Station '${station.id}' check.critic.params applies to a model gate critic only.`,
+      });
+    }
+    // runRankCheck uses the model gateway default. Neither gate timeout
+    // applies, even if the author also supplied a harness name.
+    if (isRank) {
+      for (const key of ['timeout_ms', 'timeout_seconds'] as const) {
+        if (critic?.[key] === undefined) continue;
+        errors.push({
+          code: 'UNSUPPORTED_RANK_CRITIC_TIMEOUT',
+          message: `Station '${station.id}' check.critic.${key} is unsupported for rank critics. Remove it. Rank critics use the gateway default.`,
+        });
+      }
+      continue;
+    }
+    if (critic?.timeout_ms !== undefined &&
+        (!isIntInRange(critic.timeout_ms, 1) || !modelGate)) {
+      errors.push({
+        code: 'INVALID_CRITIC_TIMEOUT_MS',
+        message: `Station '${station.id}' check.critic.timeout_ms requires a positive integer and a model gate critic. Use timeout_seconds for a harness critic.`,
+      });
+    }
     // Same foot-gun guard for the harness critic's bound (mirrors the worker
     // timeout: 0 = "kill instantly" is rejected fail-closed at load).
-    const criticTimeoutSeconds = station.check?.critic?.timeout_seconds;
+    const criticTimeoutSeconds = critic?.timeout_seconds;
     if (criticTimeoutSeconds !== undefined && !isIntInRange(criticTimeoutSeconds, 1)) {
       errors.push({
         code: 'INVALID_TIMEOUT_SECONDS',
@@ -1031,18 +1299,13 @@ function collectErrors(
           `'${String(criticTimeoutSeconds)}' — must be an integer >= 1`,
       });
     }
-    // The bound is consumed ONLY by a harness critic's invocation — a
-    // model-based critic call has no wall-clock surface, so a declared
-    // timeout would be silently dropped. Config is validated, not trusted:
-    // declared-but-ignored config is rejected at load (same posture as the
-    // image_inputs non-transform rejection below).
-    if (criticTimeoutSeconds !== undefined && station.check?.critic?.harness === undefined) {
+    // Keep the existing seconds setting exclusive to harness invocations.
+    if (criticTimeoutSeconds !== undefined && critic?.harness === undefined) {
       errors.push({
         code: 'CRITIC_TIMEOUT_REQUIRES_HARNESS',
         message:
           `Station '${station.id}' sets check.critic.timeout_seconds but its critic ` +
-          `declares no harness — the bound applies only to harness-critic invocations ` +
-          `and would be silently ignored; remove it or set check.critic.harness`,
+          `declares no harness. Use check.critic.timeout_ms for a model gate critic.`,
       });
     }
   }
@@ -1381,6 +1644,14 @@ function collectErrors(
   for (const station of stations) {
     const chk = station.check;
     if (chk === undefined) continue;
+    if (!isMapping(chk)) {
+      errors.push({
+        code: 'INVALID_CHECK',
+        message: `station '${station.id}' check must be a mapping. Remove the key to run without a quality check.`,
+      });
+      continue;
+    }
+    validateCheck(station.id, chk, errors);
 
     if (chk.kind === 'rank') {
       if (chk.critic !== undefined && chk.candidates_from !== undefined) {
@@ -1615,7 +1886,7 @@ function collectErrors(
 
     // Gate-critic prompt validation (station's check.critic.prompt_file) ────
     const criticPromptFile = station.check?.critic?.prompt_file;
-    if (criticPromptFile) {
+    if (typeof criticPromptFile === 'string' && criticPromptFile.trim()) {
       const resolvedCriticPath = join(flowDir, criticPromptFile);
 
       if (!existsSync(resolvedCriticPath)) {
@@ -2012,7 +2283,7 @@ function collectErrors(
       const isValidEntry =
         entry !== null &&
         typeof entry === 'object' &&
-        typeof (entry as Record<string, unknown>).path === 'string';
+        typeof entry.path === 'string';
 
       if (!isValidEntry) {
         errors.push({
@@ -2078,10 +2349,7 @@ function collectErrors(
     const rawDeliver = station.deliver;
     if (rawDeliver === undefined) continue;
 
-    const deliverObj =
-      rawDeliver !== null && typeof rawDeliver === 'object'
-        ? (rawDeliver as Record<string, unknown>)
-        : undefined;
+    const deliverObj = isMapping(rawDeliver) ? rawDeliver : undefined;
     const files = deliverObj?.files;
 
     if (!Array.isArray(files) || files.length === 0) {
@@ -2211,12 +2479,7 @@ function validateHarnessSession(stations: readonly RawStation[], flowName: unkno
       reject('INVALID_HARNESS_SESSION', 'its value is not a mapping with a key list');
       continue;
     }
-    const extra = Object.keys(raw).filter((k) => k !== 'key');
-    if (extra.length > 0) {
-      reject('INVALID_HARNESS_SESSION', `it has unknown field(s) ${extra.map((k) => `'${k}'`).join(', ')}; only 'key' is allowed`);
-      continue;
-    }
-    const key = (raw as { key?: unknown }).key;
+    const key = raw.key;
     if (!Array.isArray(key) || key.length === 0) {
       reject('INVALID_HARNESS_SESSION', `its key is not a non-empty list of '$.'-rooted JSON paths`);
       continue;
@@ -2323,11 +2586,6 @@ function validateOverlap(
   return errors;
 }
 
-const SKIP_WHEN_KEYS: Record<SkipWhenConfig['source'], readonly string[]> = {
-  seed: ['source', 'field', 'equals'],
-  output: ['source', 'station', 'field', 'equals'],
-};
-
 function isSkipWhenScalar(value: unknown): boolean {
   return typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value));
 }
@@ -2345,8 +2603,8 @@ function copySkipWhen(raw: SkipWhenConfig): SkipWhenConfig {
  * station's `next`. The rules follow from that:
  *
  *   - INVALID_SKIP_WHEN: the block is a mapping with a known `source`, a
- *     non-empty `field`, and a string/number/boolean `equals`, and no other
- *     keys. `source: output` also names a `transform` station whose
+ *     non-empty `field`, and a string/number/boolean `equals`. validateKeys
+ *     handles unknown keys. Only `source: output` names a `transform` station whose
  *     `output_schema` declares `field` and whose `next` chain reaches this
  *     station, so the payload exists by the time the card arrives.
  *   - SKIP_WHEN_WITHOUT_NEXT: the skip target is the station's own `next`.
@@ -2374,25 +2632,23 @@ function validateSkipWhen(stations: readonly RawStation[]): FlowValidationError[
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
       invalid('must be a mapping { source, field, equals }');
     } else {
-      const block = raw as Record<string, unknown>;
-      const source = block['source'];
+      const block = raw;
+      const source = block.source;
       if (source !== 'seed' && source !== 'output') {
         invalid(`has unknown source '${String(source)}' — must be one of: seed, output`);
       } else {
-        const allowed = SKIP_WHEN_KEYS[source];
-        const extra = Object.keys(block).filter((k) => !allowed.includes(k));
-        if (extra.length > 0) {
-          invalid(`has unexpected key(s) ${extra.join(', ')} for source '${source}' (allowed: ${allowed.join(', ')})`);
+        if (source === 'seed' && 'station' in block) {
+          invalid("can name a station only for source 'output'");
         }
-        const field = block['field'];
+        const field = block.field;
         if (typeof field !== 'string' || field.length === 0) {
           invalid('must declare a non-empty string field');
         }
-        if (!('equals' in block) || !isSkipWhenScalar(block['equals'])) {
+        if (!('equals' in block) || !isSkipWhenScalar(block.equals)) {
           invalid('must declare equals as a string, number or boolean');
         }
         if (source === 'output') {
-          validateOutputSource(station, block['station'], field, byId, errors, invalid);
+          validateOutputSource(station, block.station, field, byId, errors, invalid);
         }
       }
     }
@@ -2708,9 +2964,9 @@ export function loadFlow(
   }
 
   // ── Parse ─────────────────────────────────────────────────────────────────
-  let yaml: RawYaml;
+  let parsed: unknown;
   try {
-    yaml = parse(content) as RawYaml;
+    parsed = parse(content);
   } catch (err) {
     return {
       ok: false,
@@ -2723,6 +2979,28 @@ export function loadFlow(
     };
   }
 
+  if (!isMapping(parsed)) {
+    return { ok: false, errors: [{ code: 'INVALID_FLOW', message: 'flow.yaml must be a mapping.' }] };
+  }
+  const yaml = parsed as RawYaml;
+
+  // Check keys against the original indices. All subsequent passes, including
+  // subflow resolution, need a list of mappings even when collecting errors.
+  const errors: FlowValidationError[] = [];
+  validateKeys(yaml, errors);
+  if (yaml.stations !== undefined) {
+    if (!Array.isArray(yaml.stations)) {
+      errors.push({ code: 'INVALID_STATIONS', message: 'stations must be a list of mappings.' });
+      yaml.stations = [];
+    } else {
+      yaml.stations = yaml.stations.filter((station, index) => {
+        if (isMapping(station)) return true;
+        errors.push({ code: 'INVALID_STATION', message: `stations[${index}] must be a mapping.` });
+        return false;
+      });
+    }
+  }
+
   // Resolved once per loadFlow call and threaded through validation,
   // composition, and the execution-surface warnings pass below — see
   // resolveSkillCached's doc comment for why this is sound (flowDir and
@@ -2730,7 +3008,7 @@ export function loadFlow(
   const skillCache: SkillResolutionCache = new Map();
 
   // ── Validate ──────────────────────────────────────────────────────────────
-  const errors = collectErrors(yaml, flowDir, skillCache, options);
+  errors.push(...collectErrors(yaml, flowDir, skillCache, options));
 
   // ── Subflow references (the original multi-flow engine work): resolve transitively, fail-closed ─────
   // Runs after collectErrors (which owns per-field shape checks) but folds its
@@ -2742,6 +3020,10 @@ export function loadFlow(
 
   if (errors.length > 0) {
     return { ok: false, errors };
+  }
+
+  if (yaml.security?.network_egress === 'deny') {
+    console.warn(`warning: ${absolutePath} sets security.network_egress: deny. Egress denial is not enforced yet (#173).`);
   }
 
   // ── Build stations map ────────────────────────────────────────────────────

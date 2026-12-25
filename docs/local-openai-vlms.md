@@ -37,11 +37,11 @@ Keep local models conservative:
 - resize images before the station when full resolution is not required
 - keep the number of images per call small
 - prefer one clear image per quality-critical check
-- use station `timeout_seconds` for local servers that can hang under load
+- use `worker.timeout_seconds` for local servers that can hang under load
 
 ## Timeouts
 
-Set `timeout_seconds` on image-heavy transform stations:
+For image-heavy transforms, set `timeout_seconds` inside the `worker` block.
 
 ```yaml
 stations:

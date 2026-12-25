@@ -43,6 +43,7 @@ stations:
       kind: rank
       class: taste
       critic:
+        prompt_file: ../prompts/critic.md
         role: selector
         model: gpt-4o-mini
       on_reject: write

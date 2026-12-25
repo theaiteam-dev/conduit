@@ -55,13 +55,13 @@
  * BEFORE the returned listener serves any request.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
 import type { SpawnSeam, SpawnInvocation, SpawnFailedAlert } from './spawn';
 import type { RespawnSeam } from './recovery';
-import type { LoadFlowResult } from '../flow/load';
+import { loadFlow, type LoadFlowResult } from '../flow/load';
 import type { FlowConfig, FlowChannels, FlowEgressChannel } from '../types/kernel';
 import type { WebhookRequest } from './adapters/webhook';
 import type { SlackRequest } from './adapters/slack-events';
@@ -707,6 +707,28 @@ describe('socket-transport slack wiring (the original Slack Socket Mode work)', 
 // ===========================================================================
 
 describe('quarantine mode (the original multi-flow engine work)', () => {
+  it('refuses an unknown key at boot and serves only valid flows in quarantine mode', async () => {
+    const good = join(dir, 'good.yaml');
+    const bad = join(dir, 'bad.yaml');
+    for (const [path, route] of [[good, '/good'], [bad, '/bad']]) {
+      writeFileSync(path, JSON.stringify({
+        channels: { ingress: webhookIngress(route) },
+        stations: [{ id: 'make', worker: { kind: 'deterministic' }, ...(path === bad && { efectful: true }) }],
+      }));
+    }
+    const deps = makeDeps({ loadFlow });
+    const config = baseConfig({ allowlist: { good, bad } });
+    const strict = await startListener(deps, config);
+    if (strict.ok) throw new Error('invalid flow accepted');
+    expect(strict.errors[0]?.message).toContain('UNKNOWN_KEY');
+    const listener = expectStarted(await startListener(deps, { ...config, quarantine: true }));
+    expect(Object.keys(listener.quarantined)).toEqual(['bad']);
+    expect(listener.quarantined.bad[0]?.message).toContain("station 'make' efectful");
+    expect((await listener.handleWebhook(webhookReq({ route: '/bad' }))).status).toBe(404);
+    expect((await listener.handleWebhook(webhookReq({ route: '/good' }))).status).toBe(202);
+    expect(spawnCalls).toHaveLength(1);
+  });
+
   it('quarantines a flow that fails to load while the remaining flows serve', async () => {
     const flows = {
       '/flows/good.yaml': makeFlow(webhookIngress('/hooks/good'), '#good'),

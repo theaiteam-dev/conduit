@@ -80,7 +80,7 @@ export interface HitlRequest {
   correlationId: string;   // round-trips so the reply maps back to this exact card
   prompt: string;
   options: { id: string; label: string }[];   // for a rank/selection
-  timeoutMs: number;       // honors flow.yaml hold_timeout
+  timeoutMs: number;       // converted from hold_timeout_seconds
 }
 ```
 
@@ -353,9 +353,9 @@ async function askHitl(channel: string, thread_ts: string, r: HitlRequest) {
 
 `injectHitlReply` (called from the interactivity webhook) looks up the `hold` card by
 `correlationId`, writes the selection as a managerial note, and lets the kernel advance it
-on the next tick. If `hold_timeout` fires first, the kernel applies the card's `on_timeout`
+on the next tick. If `hold_timeout_seconds` elapses first, the kernel applies the card's `on_timeout`
 action (`scrap`, `proceed_with_findings`, or `escalate`) — no orphaned waits. `on_timeout`
-is required in `flow.yaml` whenever `hold_timeout` is set (SPEC §4A).
+is required in `flow.yaml` whenever `hold_timeout_seconds` is set (SPEC §4A).
 
 ### Alerts
 ```ts
@@ -370,9 +370,14 @@ A link-only delivery is just `chat.postMessage`, as above. Handing off a produce
 instead — declared once in `flow.yaml`, not hand-called from egress code:
 
 ```yaml
+channels:
+  egress:
+    - type: slack
+      target: "#campaigns"
+      uses: [delivery]
 stations:
   - id: edit-photo
-    worker: { kind: transform, ... }
+    worker: { kind: transform, model: editor }
     deliver:
       files: [work/edited.jpg]     # non-empty; verbatim declared paths, resolved under project_root
       thread_from: thread_ts       # optional — reads this field off the triggering ingress substrate

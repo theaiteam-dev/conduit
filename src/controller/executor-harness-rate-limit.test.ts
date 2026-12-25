@@ -289,10 +289,11 @@ async function run(
   flow: FlowConfig,
   registry: HarnessRegistry,
   clock = virtualClock(),
-  opts: { adapter?: ModelAdapter; io?: typeof io } = {},
+  opts: { adapter?: ModelAdapter; io?: typeof io; budgetWallClockSeconds?: number } = {},
 ): Promise<void> {
   await runExecutor({
     db: db!, flow, now: clock.now, sleep: clock.sleep,
+    budgetWallClockSeconds: opts.budgetWallClockSeconds,
     adapter: opts.adapter ?? throwingModel, io: opts.io ?? io, harnessRegistry: registry,
   } as unknown as RunEngineArgs);
 }
@@ -699,24 +700,14 @@ describe('issue #84 — the wall-clock budget bounds the release-gate sleep', ()
     expect(getRunParkedRelease(db, DEFAULT_RUN_ID, clock.read())?.releaseAt).toBe(1300);
   });
 
-  it('does not busy-spin when wall_clock_minutes is not a finite number (PR #87 review)', async () => {
-    // flow.yaml passes budgets through src/flow/load.ts unvalidated, so a YAML
-    // string like "ten" for wall_clock_minutes reaches executor.ts's
-    // `(... ?? 10) * 60` arithmetic and produces NaN there, not undefined
-    // (undefined can't reach it — the ?? default catches that case). Before the
-    // fix, `Math.min(releaseGate.soonest, runStartedAt + NaN)` is NaN, so the
-    // wait is `Math.max(1, NaN - currentNow)` = NaN and `sleep(NaN)` fires
-    // immediately: the release-gate branch spins instead of sleeping to the
-    // gate, and the wall-clock andon (elapsed >= NaN is always false) never
-    // halts it either.
+  it('does not busy-spin when the effective wall-clock budget is NaN (PR #87 review)', async () => {
+    // The loader rejects non-numeric budgets. Exercise the executor's
+    // independent guard by supplying a non-finite caller budget.
     db = openDb();
     const clock = virtualClock(1000);
     const { adapter, calls } = makeScriptedHarness(rateLimited());
     const registry = createHarnessRegistry([adapter]);
-    const flow = writeHarnessFlow(projectDir, registry, {
-      maxAttempts: 20,
-      wallClockMinutes: 'ten' as unknown as number,
-    });
+    const flow = writeHarnessFlow(projectDir, registry, { maxAttempts: 20, wallClockMinutes: 1 });
     seedCoderCard(db);
     const sleeps: number[] = [];
     let sleepCount = 0;
@@ -742,7 +733,9 @@ describe('issue #84 — the wall-clock budget bounds the release-gate sleep', ()
       },
     };
 
-    await run(flow, registry, recording);
+    // Without the override, the fixture's one-minute deadline wakes the
+    // executor after 60 seconds and ends the run on the very first park.
+    await run(flow, registry, recording, { budgetWallClockSeconds: Number.NaN });
 
     // Every recorded sleep is the park interval (the default rate-limit
     // window), never NaN.
@@ -849,17 +842,30 @@ describe('issue #16 review — an endless cap escalates instead of parking forev
 // state a real halt-then-resume would leave behind.
 // ---------------------------------------------------------------------------
 
-const HALT_ON_FIRST_PARK = { maxAttempts: 5, wallClockMinutes: 0 };
-
 describe('effectful harness station + rate limit — a pending intent cannot be parked through', () => {
+  it('halts before sleeping on the first park when the caller has zero seconds left', async () => {
+    db = openDb();
+    const clock = virtualClock();
+    const { adapter, calls } = makeScriptedHarness(rateLimited());
+    const registry = createHarnessRegistry([adapter]);
+    // A pure station can park. It exposes the deadline used by the effectful cases below.
+    const flow = writeHarnessFlow(projectDir, registry);
+    seedCoderCard(db);
+    const start = clock.read();
+    await run(flow, registry, clock, { budgetWallClockSeconds: 0 });
+    expect(calls).toHaveLength(1);
+    expect(clock.read()).toBe(start);
+    expect(getRunParkedRelease(db, DEFAULT_RUN_ID, start)?.releaseAt).toBe(start + 300);
+  });
+
   it('holds the card instead of parking, and the run does not read as resumable', async () => {
     db = openDb();
     const { adapter } = makeScriptedHarness(rateLimited());
     const registry = createHarnessRegistry([adapter]);
-    const flow = writeHarnessFlow(projectDir, registry, { ...HALT_ON_FIRST_PARK, effectful: true });
+    const flow = writeHarnessFlow(projectDir, registry, { maxAttempts: 5, effectful: true });
     seedCoderCard(db);
 
-    await run(flow, registry);
+    await run(flow, registry, virtualClock(), { budgetWallClockSeconds: 0 });
 
     const card = getCard(db);
     // Not parked: parking would resume the card at the SAME idempotency key
@@ -885,10 +891,10 @@ describe('effectful harness station + rate limit — a pending intent cannot be 
     db = openDb();
     const { adapter } = makeScriptedHarness(rateLimited());
     const registry = createHarnessRegistry([adapter]);
-    const flow = writeHarnessFlow(projectDir, registry, { ...HALT_ON_FIRST_PARK, effectful: true });
+    const flow = writeHarnessFlow(projectDir, registry, { maxAttempts: 5, effectful: true });
     seedCoderCard(db);
 
-    await run(flow, registry);
+    await run(flow, registry, virtualClock(), { budgetWallClockSeconds: 0 });
 
     // The journal span is the record of what happened at the provider and is
     // written the same way regardless of what the executor does next.

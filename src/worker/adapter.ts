@@ -45,7 +45,8 @@ export interface ModelCall {
    * liveness watchdog never trips). Absent/undefined → the adapter applies an
    * explicit engine-default timeout (NOT truly unbounded: Bun's fetch has a
    * hidden ~300s default, and an unbounded call could hang forever — the original transform-timeout work).
-   * Derived by the executor from a station's `timeout_seconds`.
+   * Comes from `worker.timeout_seconds` converted to milliseconds or
+   * `check.critic.timeout_ms` for a model gate critic.
    */
   timeoutMs?: number;
 }

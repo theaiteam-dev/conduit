@@ -277,7 +277,7 @@ export async function startListener(
   for (const [flowName, flowPath] of Object.entries(config.allowlist)) {
     const loadResult = deps.loadFlow(flowPath);
     if (!loadResult.ok) {
-      const detail = loadResult.errors.map((e) => e.message).join('; ');
+      const detail = loadResult.errors.map((e) => `[${e.code}] ${e.message}`).join('; ');
       const error: ListenerBootError = {
         flow: flowName,
         code: 'FLOW_LOAD_FAILED',

@@ -209,7 +209,6 @@ describe('INVALID_SKIP_WHEN — malformed predicate', () => {
     ['null equals', '    skip_when: { source: seed, field: x, equals: null }'],
     ['list equals', '    skip_when: { source: seed, field: x, equals: [1, 2] }'],
     ['mapping equals', '    skip_when: { source: seed, field: x, equals: { a: 1 } }'],
-    ['unknown key', '    skip_when: { source: seed, field: x, equals: true, when: now }'],
   ];
   for (const [name, skip] of cases) {
     it(`rejects ${name}`, () => {
@@ -218,6 +217,12 @@ describe('INVALID_SKIP_WHEN — malformed predicate', () => {
       expect(messages(result)).toContain('write_tests');
     });
   }
+
+  it('reports an unknown predicate key', () => {
+    const result = loadInline(chainYaml({ skip: '    skip_when: { source: seed, field: x, equals: true, when: now }' }));
+    expect(codes(result)).toContain('UNKNOWN_KEY');
+    expect(messages(result)).toContain('skip_when.when');
+  });
 
   it('rejects source: seed with a station key', () => {
     const result = loadInline(chainYaml({ skip: '    skip_when: { source: seed, station: prep, field: x, equals: true }' }));

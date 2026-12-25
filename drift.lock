@@ -8,7 +8,7 @@ sig = "0752ba2f8b5d7a01"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/controller/executor.ts#runExecutor"
-sig = "e3f3d8e0ba7c1016"
+sig = "38297e63f4ee269f"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -68,7 +68,7 @@ sig = "628a62f47032a145"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/flow/load.ts#validateSkipWhen"
-sig = "619f4e1b2b5dbf22"
+sig = "91057f5c2aad130c"
 
 [[bindings]]
 doc = "SPEC.md"

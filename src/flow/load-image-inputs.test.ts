@@ -12,17 +12,13 @@
  *
  * 1. RawStation (src/flow/load.ts) gains an optional `image_inputs` field; the
  *    YAML key is `image_inputs`, a list of OBJECTS (NOT bare strings) each
- *    carrying at least a `path`. The objects are extensible (a future
- *    `detail`/resolution hint is additive — Resolved Q4), so extra keys must
- *    not be rejected.
+ *    carrying a path. Unknown fields are rejected at load (#218).
  *
  * 2. buildStationConfig parses `image_inputs` onto StationConfig as a field
  *    DISTINCT from `inputs: string[]`. Per the work item's Context, follow the
  *    existing optional-field pattern (next, prompt_file, output_schema): the
  *    field is ABSENT (undefined) when no image inputs are declared — never an
  *    empty array — so a text-only station is byte-for-byte unchanged (NFR-1).
- *    Add the parsed field + an image-input shape ({ path: string } extensible)
- *    to src/types/kernel.ts as OPTIONAL on StationConfig.
  *
  * 3. The declared `path` is stored VERBATIM (as-declared, relative). Path
  *    resolution is deferred to WI-419 / loadImageInput(projectRoot, declaredPath)
@@ -100,21 +96,6 @@ function station(flow: FlowConfig, id: string): StationConfig {
 }
 
 /**
- * The parsed image-input shape, read structurally so this test file type-checks
- * before B.A. adds the field to StationConfig (the field is optional, and the
- * shape is extensible — at minimum a `path`).
- */
-interface ParsedImageInput {
-  path: string;
-  [extra: string]: unknown;
-}
-
-/** Read the parsed image-input list off a StationConfig (undefined when absent). */
-function imageInputsOf(s: StationConfig): ParsedImageInput[] | undefined {
-  return (s as { image_inputs?: ParsedImageInput[] }).image_inputs;
-}
-
-/**
  * The single per-call image-input limit the loader must export. Read structurally
  * so this file type-checks before the export exists; `requireLimit()` turns an
  * absent/invalid export into a crisp RED for B.A.
@@ -175,7 +156,7 @@ stations:
 `;
     const flow = expectOk(loadInline(yaml));
     const s = station(flow, 'vision-critic');
-    expect(imageInputsOf(s)).toEqual([{ path: 'keyframe.png' }, { path: 'shot.png' }]);
+    expect(s.image_inputs).toEqual([{ path: 'keyframe.png' }, { path: 'shot.png' }]);
     // Distinct surface: the text inputs array is unchanged by the image declaration.
     expect(s.inputs).toEqual(['brief']);
   });
@@ -184,13 +165,14 @@ stations:
     const flow = expectOk(loadInline(singleStation('image_inputs: [{ path: frames/keyframe_001.png }]')));
     // Resolution is deferred to WI-419 / loadImageInput — the loader stores the
     // declared relative path as-is (unlike prompt_file, which IS resolved).
-    expect(imageInputsOf(station(flow, 'vision-critic'))).toEqual([{ path: 'frames/keyframe_001.png' }]);
+    expect(station(flow, 'vision-critic').image_inputs).toEqual([{ path: 'frames/keyframe_001.png' }]);
   });
 
-  it('tolerates extra keys on an image-input object (extensible declaration — Resolved Q4)', () => {
-    const flow = expectOk(loadInline(singleStation('image_inputs: [{ path: a.png, detail: high }]')));
-    const imgs = imageInputsOf(station(flow, 'vision-critic'));
-    expect(imgs?.[0]?.path).toBe('a.png');
+  it('refuses unknown image-input fields and names the entry', () => {
+    const result = loadInline(singleStation('image_inputs: [{ path: a.png, detail: high }]'));
+    expect(expectErrors(result)).toContainEqual({
+      code: 'UNKNOWN_KEY', message: expect.stringContaining('image_inputs[0].detail'),
+    });
   });
 
   it.each([
@@ -226,7 +208,7 @@ stations:
     expect(s.inputs).toEqual(['brief', 'draft']);
     // New field is ABSENT (optional-field pattern: next / prompt_file / output_schema),
     // not an empty array.
-    expect(imageInputsOf(s)).toBeUndefined();
+    expect(s.image_inputs).toBeUndefined();
   });
 });
 

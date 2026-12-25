@@ -1089,9 +1089,9 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
       // wall-clock deadline, whichever comes first, floored at 1s: a gate past the
       // deadline wakes the loop at the deadline so the andon halts the run there
       // (issue #84). The deadline is only used when it's a finite number: a
-      // flow.yaml value the loader doesn't validate (e.g. a non-numeric
-      // wall_clock_minutes) can make wallClockSeconds NaN, and capping by a NaN
-      // deadline turns the whole wait into NaN, which is a sleep that fires
+      // non-finite caller budget can make wallClockSeconds NaN even with
+      // a validated flow. Capping by a NaN deadline turns the whole wait
+      // into NaN, which is a sleep that fires
       // immediately rather than a wait for the gate (PR #87 review). The
       // executor derives the wait here rather than from
       // plan.nextWakeSeconds (which the run loop drives with busy/idleWakeSeconds=0).

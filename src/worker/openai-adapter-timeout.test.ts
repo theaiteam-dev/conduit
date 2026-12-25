@@ -163,7 +163,7 @@ describe('adapter timeout hardening (the original transform-timeout work)', () =
 
     const promise = adapter.call({ model: 'gpt-4o', prompt: 'hi', params: {}, timeoutMs: 25 });
     // Reads as a timeout naming its source — NOT a generic transport failure.
-    await expect(promise).rejects.toThrow(/exceeded its 25ms timeout \(station timeout_seconds\)/i);
+    await expect(promise).rejects.toThrow(/exceeded its 25ms timeout \(configured\)/i);
     await expect(promise).rejects.not.toThrow(/unreachable/i);
     // 1 initial + MAX_TRANSIENT_RETRIES (3) = 4 attempts before giving up.
     expect(calls.length).toBe(4);

@@ -11,6 +11,8 @@ user or CI consumer actually sees, not internal implementation details.
   fake Slack server, the fake model gateway, workspace scaffolding, and spawn
   observation. Kept separate from `src/test-harness/`, which drives
   white-box crash/reference-flow tests against the executor directly.
+- `unknown-flow-key.test.ts` checks that a misspelled gate critic blocks
+  run, resume, explain, doctor and build. A marker file detects dispatch.
 - `golden-journey.test.ts` — the FR-1 golden Studio journey (WI-679): signed
   Slack event → real `conduit run` → HITL rank ask → Socket Mode reply →
   real `conduit resume` → terminal `done`, asserted entirely through public

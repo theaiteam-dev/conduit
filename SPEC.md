@@ -279,7 +279,7 @@ against the matrix.
 | A card's dependency lands in `scrap` | dependent → `scrap` or `hold` per `on_dep_scrap` policy (default `hold` — escalate). |
 | Station has no idle worker indefinitely | stays `ready`; the **liveness watchdog** (§8) alerts on no-progress, distinct from the consumption andon. |
 | Card created (parent or child) | Starts as `(lane=intake, status=waiting)`. On the first tick the kernel evaluates deps; if satisfied, transitions to `(lane=<first_station>, status=ready)`; otherwise stays `status=waiting` until deps clear. `intake` is transient — no card lingers there. |
-| `hold` with no human | does **not** consume budget; if `hold_timeout` is set, the kernel applies the card's `on_timeout` action — `scrap`, `proceed_with_findings`, or `escalate` (§4A). If `hold_timeout` is omitted, the card holds indefinitely. `on_timeout` is **required** when `hold_timeout` is set; the kernel rejects the config at load otherwise. |
+| `hold` with no human | A hold consumes no budget and lasts indefinitely by default. Setting `hold_timeout_seconds` requires an `on_timeout` action of `scrap`, `proceed_with_findings` or `escalate` (§4A). The loader rejects a timeout without an action. |
 | Andon trips mid-flight | new claims blocked; in-flight workers **drain-and-checkpoint** (§8). |
 | Parent fanned-out, child scraps | fan-in policy decides (§6): `all` → parent holds/scraps; `quorum(k)`/`best_effort` → proceed with the child dropped. |
 | Parent fanned-out, child lands in `hold` | the child is not a survivor (§6): the parent holds (`child_held`) under every policy, `quorum(k)` and `best_effort` included. |
@@ -289,7 +289,28 @@ against the matrix.
 ## 4. The Routing — `flow.yaml` (the engine/config seam)
 
 A flow is **data**, not code. The same Kernel runs any flow by loading and validating
-its routing.
+its routing. The document must be a mapping. When present, `stations` must be a
+list of mappings.
+
+**Unknown keys fail at load.** The loader reports every unknown key
+(`UNKNOWN_KEY`) with its path and the station name where applicable. This
+includes YAML merge keys (`<<`) and keys in the wrong block. For example,
+a maker's timeout belongs at `worker.timeout_seconds`.
+The [key table](src/flow/load.ts) covers every configuration
+mapping. Authors choose the names inside `worker.params`, `check.critic.params`
+and `channels.ingress.substrate`. The loader checks `skip_when.equals` as a
+scalar value. Child flow errors appear under `SUBFLOW_INVALID`.
+
+Each `image_inputs` entry accepts only `path`, for example
+`image_inputs: [{ path: frame.png }]`.
+
+Use YAML booleans for `effectful` and `defaults.enforce_owned_paths`. Budget
+limits must be finite numbers greater than zero. Cache weights have their own
+ranges (§8). Deterministic commands always reject shell metacharacters, so
+omit `security.bash.deny_shell_metachars` or set it to `true`.
+`security.network_egress` accepts `allow` and `deny`. The engine currently
+imposes no network restrictions through this setting, including when it
+is omitted. Setting `deny` produces a warning at load (§7, #173).
 
 ### Station kinds (the two axes)
 
@@ -346,20 +367,20 @@ The assembler is `deterministic`+effectful (it publishes). `grep`/`ffprobe` are
 > the first shippable Conduit omitted §7's tool-using surface entirely and still ran a
 > customer's flow end-to-end. Coding-style flows (A(i)-Team) use `harness` stations.
 
-Each station declares its `kind` in `flow.yaml` below (critics are implicitly
-`transform`):
+This routing excerpt shows where each setting belongs. It omits worker
+templates, schemas and the links between stations.
 
 ```yaml
 flow: studio-ad-factory
 project_root: ./campaign-2026
-flow_version: 7                # bumped on any edit, pinned at the start of each pass (§5)
+flow_version: 7                # bump on flow edits, pinned at the start of each pass (§5)
 
 budgets:
   run:                         # consumption andon (§8)
     wall_clock_minutes: 90
-    max_tokens: 2_000_000
+    max_tokens: 2000000
   per_wave:                    # subtree andon keyed by parent_id — all children of one parent card (rev-1 H3)
-    max_tokens: 400_000
+    max_tokens: 400000
     max_dispatches: 200
   token_weights:               # optional: overrides every adapter's cache weights (§8, ADR-0014)
     cache_read: 0.1            # range 0..1; unset = the billing adapter's default
@@ -384,9 +405,9 @@ stations:
     worker: { kind: transform, role: director, model: gpt-4o }
     wip: 10
     check:
-      kind: gate               # gate | rank | market
-      class: taste             # taste (market-replaceable) | risk (mandatory)
-      critic: { role: prompt-critic, model: gpt-4o }
+      kind: gate               # gate | rank
+      class: taste             # a label for the reviewer
+      critic: { role: prompt-critic, model: gpt-4o, prompt_file: prompts/check.md }
       on_reject: direct        # back-edge target (validated against lane graph)
       rework_cap: 3
       progress_signal: findings_hash   # hash findings, NOT artifact (rev-1 H2)
@@ -394,7 +415,6 @@ stations:
   - id: generate
     worker: { kind: transform, role: image-executor, model: gemini-2.5-flash-image }
     effectful: true            # billed external call → intent log (§5)
-    materialize: on_approval   # JIT: only after the prompt proxy passes
     fan_out: 2                 # variants are the product, not candidates
     inputs:  [brief.json, seed.json]
     outputs: [asset.png]
@@ -405,24 +425,19 @@ stations:
   - id: review
     check:
       kind: rank
-      class: risk              # brand-safety stays hard regardless of signal
-      critic: { role: visual-reviewer, model: gemini-2.5-pro }
-      on_reject: direct        # re-do the prompt, NOT re-materialize (rev-1 L3)
-      rework_cap: 2
+      class: risk              # author label for brand safety
+      critic: { role: visual-reviewer, model: gemini-2.5-pro, prompt_file: prompts/rank.md }
 
   - id: assemble
     worker: { kind: deterministic, role: assembler }
     fan_in: { policy: quorum, k: 1 }     # proceed if ≥1 of the 2 variants survives (rev-1 C4)
     effectful: true            # publishes the CSV → idempotency key (§5)
-    adapter: meta-ads-csv
 
 terminal_lanes: [done, scrap, hold]
-output:
-  tag_assets: true             # stamp every asset with a stable ID (§13)
 
 security:                      # the Law (§7)
   bash: { allow: ["ffmpeg", "ffprobe"], deny_shell_metachars: true }
-  network_egress: deny         # content-processing workers get no network by default
+  network_egress: deny         # warns at load, enforcement pending (#173)
 ```
 
 **Card scope — `input_scope` / `output_scope` (fan-out children).** By default a
@@ -528,7 +543,8 @@ The loader rejects:
 
 | Code | When |
 |---|---|
-| `INVALID_SKIP_WHEN` | the block is not a mapping; the source is unknown; `field` is missing or empty; `equals` is missing or not a scalar; an unexpected key is present; or a `source: output` station is unknown, not a `transform`, missing the field from its `output_schema`, or not upstream |
+| `UNKNOWN_KEY` | the predicate contains a key outside `source`, `field`, `equals` and `station` |
+| `INVALID_SKIP_WHEN` | the predicate needs a mapping, a known source, a non-empty field and a scalar value. Only an output predicate can name a station, which must be an upstream transform declaring the field in its output schema |
 | `SKIP_WHEN_WITHOUT_NEXT` | the station declares no `next` to skip to |
 | `SKIP_WHEN_OUTPUTS_CONSUMED` | another station lists one of this station's `outputs` in its `inputs`; a skipped station writes none of them |
 | `SKIP_WHEN_ON_REWORK_TARGET` | a `check.on_reject` targets this station; the card would skip again and return to the gate unchanged |
@@ -555,10 +571,10 @@ channels move it across the flow's boundary.
   3. **Alerts** — andon / liveness-watchdog / scrap notifications (§8).
   4. **Delivery** — the final artifact (or a link) handed off.
 
-**Adapter ≠ channel (keep two layers).** The **output adapter** *formats* the assembled
-result (→ Meta CSV, FCPXML, a git commit); the **egress channel** *transports* it and runs
-any human loop: `assemble → adapter (format) → egress channel (deliver)`. Format and
-transport are separate concerns.
+**Formatting and delivery.** The assembly worker formats the result. For example,
+a deterministic station can run a CSV formatter through `worker.command`.
+The egress channel transports the file declared in `deliver.files` and handles
+any human interaction.
 
 **Flow-computed rank candidates.** A rank check may present a
 shortlist the flow already produced instead of running a critic:
@@ -578,9 +594,9 @@ override); a confirmed reply spawns `conduit resume` for the parked run.
 **HITL over a channel = the `hold` lane wired to a channel.** The outbound message carries
 a **correlation ID** (card/asset id). The human's reaction (emoji, button, reply) arrives
 asynchronously, is mapped back to the card, and is injected as the selection / managerial
-note (§3). It honors `hold_timeout`; when the timeout fires, the kernel applies the card's `on_timeout`
+note (§3). After `hold_timeout_seconds`, the kernel applies the card's `on_timeout`
 action (`scrap` | `proceed_with_findings` | `escalate`). `on_timeout` is **required** in
-config whenever `hold_timeout` is set — the kernel rejects the config at load otherwise.
+config whenever `hold_timeout_seconds` is set — the kernel rejects the config at load otherwise.
 The safe default is `scrap` (fail closed); `proceed_with_findings` attaches "no selection
 made" and continues; `escalate` re-posts the HITL prompt to an alert channel. For `rank`
 selections, never silently auto-pick — use `proceed_with_findings` or `scrap`. Per §3,
@@ -775,12 +791,12 @@ channels:
     - type: slack
       target: "#campaigns"
       uses: [status, hitl, alerts, delivery]  # any subset
-      hold_timeout_minutes: 30
-      on_timeout: scrap                        # scrap | proceed_with_findings | escalate; required when hold_timeout is set
+      hold_timeout_seconds: 1800
+      on_timeout: scrap                        # required when hold_timeout_seconds is set
 
 stations:
   - id: deliver-photo
-    worker: { kind: transform, ... }
+    worker: { kind: transform, model: editor }
     deliver:
       files: [work/edited.jpg]                 # non-empty; verbatim declared paths
       thread_from: thread_ts                   # optional — substrate field naming the reply thread
@@ -835,6 +851,13 @@ agent folds in the agent's name and the SHA-256 of its definition file, which th
 locates in the adapter's configured plugin dirs. A station whose agent definition cannot be
 located holds rather than stamping on the name alone. A gate critic writes no checkpoint and
 is never skipped, so each check renders the critic's current `prompt_file`.
+
+**Bump `flow_version` whenever you edit the flow definition.** The stamp
+includes this version. It does not hash the whole YAML file, so a change such
+as new command arguments could otherwise reuse a stale checkpoint. Deleting
+only keys that the previous loader ignored leaves the definition unchanged
+and needs no bump. Correcting a typo that activates a setting changes the
+definition and requires a bump.
 
 On resume, a completed station is skipped **only if its binding stamp matches the
 current config.** On mismatch the checkpoint is **invalidated and the invalidation
@@ -897,18 +920,52 @@ strictly separate (rev-1 H7):
   tool-using surface (§4) — it's cheap and safe by construction.
 
 ### Check archetypes (`check.kind`)
-- **`gate`** — reject until *one* artifact passes (code; the edit plan). Drives
-  convergence.
-- **`rank`** — don't converge to one; *curate/score* a short-list. Terminal is a
-  selection (human via `hold`, or downstream).
-- **`market`** — the real grader is external (clicks, signups, watch-time). Internal
+
+Omit `check` for a station without a quality check. When present, `check`
+must be a mapping. An empty `check:` line fails with `INVALID_CHECK`.
+
+- **`gate`** (default) requires `critic` and `on_reject`. A rejection returns
+  the card for rework. The findings hash guard always runs, so the only
+  supported `progress_signal` is `findings_hash`.
+- **`rank`** takes exactly one source, a `critic` or `candidates_from` (§4A).
+  A critic on either kind of check requires a non-empty `prompt_file`.
+- **`market`** (planned, rejected at load) — the real grader is external (clicks, signups, watch-time). Internal
   critics become a cheap **pre-filter**; the fitness function lives downstream (§13).
 
+**Model gate critics.** The optional `check.critic.role` labels the reviewer.
+Both `check.critic.params` and `worker.params` must be mappings when present.
+The adapter filters both through the same allowlist. A model gate critic
+defaults to an empty params mapping. Set `check.critic.timeout_ms` to a
+positive integer to bound each gateway attempt. The default is 300,000 ms
+per attempt, with up to three retries after a timeout. Only model gate
+critics accept `params` and `timeout_ms`. Only harness gate critics accept
+`check.critic.timeout_seconds`, which bounds the whole invocation. Rank
+critics use the gateway default and reject both timeout keys.
+
+```yaml
+check:
+  kind: gate
+  on_reject: draft
+  critic:
+    role: draft-reviewer
+    model: reviewer
+    prompt_file: prompts/review.md
+    params: { reasoning_effort: low }
+    timeout_ms: 30000
+```
+
 ### Check classes (`check.class`)
-- **`taste`** — market-replaceable; thin as the external signal cheapens.
-- **`risk`** — brand / safety / legal / compliance. **Mandatory regardless of signal
-  economics** — the market won't catch an off-brand-but-converting ad in time. Risk
-  gates stay hard even when taste gates go light.
+
+`check.class` is a free label. The engine does not change routing or
+enforcement based on its value. Flow authors are responsible for configuring
+the checks their flow requires.
+
+- **Taste checks** (`taste`) may be relaxed when market feedback can reliably
+  replace them.
+- **Risk checks** (`risk`) for brand, safety, legal and compliance constraints
+  **are mandatory**. Authors must never weaken or retire them, regardless of
+  the cost or quality of market feedback (§13). An ad can convert well while
+  violating a brand rule, and the first conversion comes after publication.
 
 ### The rework loop and its FOUR bounding guards
 The back-edge makes the flow cyclic, not a DAG — DAG engines structurally cannot
@@ -961,10 +1018,11 @@ that can never complete must not deadlock the parent — the liveness watchdog (
 backstop.
 
 ### Plan-first QC (Principle 4)
-`materialize: on_approval` produces the expensive artifact only after its cheap proxy
-passes. A post-materialize `rank` reject routes back to the *proxy* station by default
-(re-do the prompt), not to re-materialization (rev-1 L3) — re-materializing the
-expensive floor is capped separately if the flow allows it at all.
+Put a gate on the station that drafts the prompt or plan. Set its `next` to
+the expensive generation station and its `check.on_reject` back to the drafting
+station. In the §4 example, `direct` checks the prompt before `generate` spends
+money on an image. Use the default `scrap` cap policy to stop after exhausted
+rework. A later `rank` check selects among candidates (§4A).
 
 ---
 
@@ -1252,9 +1310,10 @@ split is harder and needs this in-transaction reservation.)*
     braces, `~`, control characters, and an assignment or quoted word in program position
     (`docs/harness-containment.md`). The approved string is the string that runs, with
     nothing expanded.
-  - **Network egress denied by default** for content-processing workers (injection
-    exfiltration defense). Required, and **not yet enforced** for harness stations: the
-    gate denies `WebFetch` and `WebSearch`, but an allowlisted Bash program and the CLI
+  - **Network egress denial is pending (#173).** The Law requires default
+    denial for content-processing workers to prevent data exfiltration.
+    The engine does not enforce it yet. The harness gate denies `WebFetch`
+    and `WebSearch`, but an allowlisted Bash program and the CLI
     process itself can reach the network, and the container's network policy is the only
     boundary today (`docs/harness-containment.md`, "Network posture"). A plain
     `unshare --net` cannot be used because the CLI calls its model provider itself; the
@@ -1279,8 +1338,8 @@ split is harder and needs this in-transaction reservation.)*
 - **Single-piece vs multi-piece.** Autocut = one piece + intra-station concurrency;
   A(i)-Team / Studio-at-scale = many pieces + per-station WIP. Same kernel.
 - **Fan-out / fan-in.** A parent explodes into N children (waves, §9); a deterministic
-  assembler ($0) fans them back in per the fan-in policy (§6) and emits the flow's
-  native artifact via an **output adapter**.
+  assembler ($0) fans them back in per the fan-in policy (§6) and formats the flow's
+  native artifact (§4A).
 - **Heijunka (load leveling).** A global **token bucket** paces LLM requests across all
   lanes. *Watch (rev-1 F2):* under throttle, idle workers holding slots while waiting on
   the bucket can drop effective WIP below configured caps — dispatch should be
@@ -1564,9 +1623,10 @@ per-run and deleted on invalidation: each span a stamped station execution write
 own binding stamp, effective `prompt_template_version`, and agent name and definition-file
 SHA-256.
 
-**Insurance to take now:** `output.tag_assets` stamps every asset with a stable ID
-(into the Meta CSV / UTMs). Attribution is the *only* loop piece that can't be backfilled
-(rev-1 F3) — verify the ID survives every downstream hop before relying on it.
+**Preserve attribution at export.** Have the assembly worker include a stable
+asset ID in the exported CSV or tracking parameters. Verify that the ID
+survives every downstream hop because attribution cannot be backfilled
+(rev-1 F3). Automatic tagging is planned.
 
 **Tune taste; tighten checks; never loosen risk.** Taste calibration adjusts market-replaceable
 `taste` gates; defect closure *tightens* a check of any class — tightening a risk check because a

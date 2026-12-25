@@ -205,6 +205,19 @@ describe('parseIngressBinding', () => {
 });
 
 describe('validateIngressBindings', () => {
+  it('requires one ingress mapping per flow even when both bindings are valid', () => {
+    const slack = {
+      type: 'slack', transport: 'socket', channel: 'C-STUDIO', app_token_env: 'SLACK_APP_TOKEN',
+      event_id: { from: 'json_path', path: '$.event_id' },
+    };
+    expect(validateIngressBindings([decl('webhook', validWebhookRaw), decl('slack', slack)])).toEqual({ ok: true });
+    const errors = expectValidationErrors(validateIngressBindings([decl('combined', [validWebhookRaw, slack])]));
+    expect(errors).toEqual([{
+      code: 'UNKNOWN_INGRESS_TYPE',
+      message: expect.stringContaining("Flow 'combined': Ingress binding must be a plain object, got array"),
+    }]);
+  });
+
   it('returns ok when every flow binding is well-formed', () => {
     const result = validateIngressBindings([
       decl('github-sync', validWebhookRaw),

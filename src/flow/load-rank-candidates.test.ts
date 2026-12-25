@@ -112,6 +112,7 @@ describe('loadFlow — candidates_from parses onto rankCheck (the original HITL 
         candidatesFlow([
           '      critic:',
           '        role: selector',
+          '        prompt_file: rank.md',
           '        model: gpt-4o',
         ]),
       ),
@@ -130,6 +131,7 @@ describe('loadFlow — candidates_from validation, fail-closed (the original HIT
         '      candidates_from: work/board.json',
         '      critic:',
         '        role: selector',
+        '        prompt_file: rank.md',
         '        model: gpt-4o',
       ]),
     );

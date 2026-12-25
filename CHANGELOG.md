@@ -11,6 +11,32 @@ historical context, not public releases or public repository history.
 
 ## [Unreleased]
 
+### Added
+
+- Model gate critics accept `check.critic.params` and an optional per-attempt
+  `check.critic.timeout_ms` ([#170](https://github.com/theaiteam-dev/conduit/issues/170)).
+
+### Changed
+
+- **Before upgrading**, run `conduit explain <flow.yaml>` with the new binary
+  for each flow. Unknown keys and incomplete checks now fail at load
+  ([#218](https://github.com/theaiteam-dev/conduit/issues/218)).
+  - Correct misspellings, move maker timeouts to `worker.timeout_seconds`
+    and expand YAML merge keys (`<<`) explicitly. Each `image_inputs` entry
+    now accepts only `path`. Remove extra fields such as `detail`.
+  - Remove unused keys copied from older examples, including station-level
+    `materialize` and `adapter`, and top-level `output` with `tag_assets`.
+    Use a gate before expensive work and format exports in the assembly worker.
+  - Omit empty `check:` blocks. A gate needs a critic and `on_reject`, a rank
+    check needs one source, and every critic needs `prompt_file`. Use mappings
+    for `worker.params` and `check.critic.params`. Only model gate critics
+    accept `params` and `timeout_ms`. Only harness gate critics accept
+    `timeout_seconds`. Remove both timeout keys from rank critics.
+  - Use positive finite budget limits and YAML booleans for `effectful` and
+    `defaults.enforce_owned_paths`. Only `findings_hash` is supported for
+    `progress_signal`, and `deny_shell_metachars` must be true if set.
+    `network_egress: deny` warns that denial is still unenforced (#173).
+
 ## [2.2.0] - 2026-12-25
 
 **Before upgrading:** stop every process that uses the state DB, back it up, and
