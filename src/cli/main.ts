@@ -4221,6 +4221,9 @@ async function serveListener(listener: Listener, opts: ServeOptions, io: CliIO, 
     }
     listener.sockets.stop();
     await Promise.race([server?.stop(), second.promise.then(() => server?.stop(true))]);
+    // From here a signal takes its default action again, as on the path below.
+    process.off('SIGTERM', onSignal);
+    process.off('SIGINT', onSignal);
     return;
   }
 

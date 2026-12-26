@@ -1014,7 +1014,7 @@ export async function startJourneyHarness(opts?: {
   childFlow?: string;
   /** Enter a test-owned service cgroup before starting the real listener. */
   listenerCgroup?: () => string;
-  /** Serve from an engine manifest that sets this, in the listener's own process group (#223). */
+  /** Serve from an engine manifest that sets this, above 0 in the listener's own process group (#223). */
   shutdownGraceSeconds?: number;
   /** Extra env for the listener and `runConduit`. */
   env?: Record<string, string>;
@@ -1086,9 +1086,10 @@ export async function startJourneyHarness(opts?: {
     }),
     ...opts?.env,
   };
-  const graceful = opts?.shutdownGraceSeconds !== undefined;
+  const useManifest = opts?.shutdownGraceSeconds !== undefined;
+  const graceful = (opts?.shutdownGraceSeconds ?? 0) > 0;
   const manifest = join(ws.root, "engine.yaml");
-  if (graceful) {
+  if (useManifest) {
     writeFileSync(manifest, `flows:
   journey: ${JSON.stringify(ws.flowPath)}
   httpanchor: ${JSON.stringify(httpFlow)}
@@ -1097,7 +1098,7 @@ shutdown_grace_seconds: ${opts.shutdownGraceSeconds}
   }
 
   const spawnListener = () => {
-    const flows = graceful ? ["--manifest", manifest] : ["--flows", listenFlows];
+    const flows = useManifest ? ["--manifest", manifest] : ["--flows", listenFlows];
     const args = [process.execPath, CONDUIT_ENTRY, "listen", ...flows, "--port", String(listenerPort)];
     if (opts?.listenerCgroup) {
       args.unshift("/bin/sh", "-ec", 'echo $$ > "$1/cgroup.procs"; shift; exec "$@"', "listener", opts.listenerCgroup());

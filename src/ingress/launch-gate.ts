@@ -10,6 +10,12 @@
  * only the wrapped ones. A start path that forgets to take a slot therefore
  * fails on its first launch, in any test that exercises it, and not only
  * during a shutdown.
+ *
+ * Take the slot and launch in the same tick, with no `await` between them, as
+ * every path does. The gate closes in a signal handler, which cannot run inside
+ * a tick, so a launch then either has its slot and starts, or gets 'full' and
+ * leaves its event for the next start. The closed check below is the backstop
+ * for a path that breaks this rule. Its caller records a failed launch.
  */
 import type { HitlResumeSpawn } from './adapters/slack-events';
 import type { RespawnSeam } from './recovery';

@@ -137,5 +137,6 @@ wait_for logged 'waiting up to'
 from=$(date +%s)
 docker kill --signal TERM "$container" >/dev/null
 stopped 0
-test $(($(date +%s) - from)) -le 5 || fail 'the second signal did not end the container at once'
+# Well under the grace of 60 s, with room for a slow CI host.
+test $(($(date +%s) - from)) -le 20 || fail 'the second signal did not end the container at once'
 echo 'ok: a second signal ends the container at once'

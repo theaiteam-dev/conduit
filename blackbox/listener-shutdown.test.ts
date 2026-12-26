@@ -175,8 +175,8 @@ test("with no live run the listener exits at once", async () => {
   expect(h.listenerStderr()).not.toContain("waiting up to");
 }, TIMEOUT_MS);
 
-test("without the setting the listener exits at once and leaves the run alone, as before", async () => {
-  await start(undefined);
+test.each([undefined, 0])("with the setting at %p the listener exits at once and leaves the run alone, as before", async (grace) => {
+  await start(grace);
   const { id, kernel } = await working();
   h.signalListener("SIGTERM");
   expect(await exits(3_000)).toBe(0);
