@@ -23,7 +23,7 @@ sig = "5a9c280c7a52c1d6"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/run/run-cleanup.ts#finishRunCleanup"
-sig = "d97e9572013c9b99"
+sig = "166e527c16f83995"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -203,7 +203,7 @@ sig = "b9df1d46ce1ee043"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/retention.ts#pruneRunFolders"
-sig = "0d6f2d26ff6c9ada"
+sig = "3992dea0893a4c14"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -223,7 +223,7 @@ sig = "108aa1c5b5cb05d2"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/run-folder.ts#cleanRunFolder"
-sig = "5eaba166b2d97d4b"
+sig = "31d0dc1c6541c820"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -363,7 +363,7 @@ sig = "d1b9a71cca791a92"
 [[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/ingress/daily-retention.ts#createDailyRetention"
-sig = "abdf3d6a8e263b59"
+sig = "d8cba4e3a8dfd40c"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"
@@ -433,7 +433,7 @@ sig = "d700190944be8d82"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "892de929a9252324"
+sig = "722a89ec927aa1ea"
 
 [[bindings]]
 doc = "docs/installation.md"

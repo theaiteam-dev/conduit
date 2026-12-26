@@ -73,6 +73,19 @@ describe('the daily pass', () => {
     expect(alerts).toEqual([{ flowId: 'a', channel: '#a', eventId: 'retention:a', reason }]);
   });
 
+  it.each([
+    ['stalls', () => new Promise<void>(() => {})],
+    ['fails', async () => { throw new Error('channel down'); }],
+  ] as Array<[string, () => Promise<void>]>)('an alert that %s does not hold back the next flow', async (_how, alert) => {
+    const ran: string[] = [];
+    createDailyRetention({
+      db, now: () => clock, alerts: { alert, channels: {}, globalAlertChannel: '#ops' },
+      prune: async ({ flowId }) => { ran.push(flowId); return { alert: 'full' }; },
+    }, served('a', 'b')).tick();
+    await settle();
+    expect(ran).toEqual(['a', 'b']);
+  });
+
   it('a pass that throws is an alert, and one that found another process at work is not', async () => {
     create(async () => { throw new Error('no such file'); }).tick();
     await settle();

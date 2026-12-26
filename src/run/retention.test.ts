@@ -84,7 +84,9 @@ describeLinux('run folder retention (issue #222)', () => {
     run('recent', { days: 13 });
     db.appendJournalSpan({ runId: 'done', cardId: 'entry-done', station: 'a', attempt: 0, name: 'a.harness' });
     sql("UPDATE runs SET last_active_at = ? WHERE run_id = 'done'", NOW - 30 * DAY);
-    const report = await prune(BOTH, { now: () => Math.floor(Date.now() / 1000) + 30 * DAY });
+    // The journal stamps the span with the real clock, which may be before or after NOW.
+    const later = Math.max(NOW, Math.floor(Date.now() / 1000)) + 30 * DAY;
+    const report = await prune(BOTH, { now: () => later });
     expect(new Set(removed(report))).toEqual(new Set(['done', 'halted', 'scrapped', 'recent']));
     expect(readdirSync(join(root, '.conduit/runs'))).toEqual([]);
     expect(report.removed.find((r) => r.runId === 'halted')!.kind).toBe('failed');
@@ -476,6 +478,17 @@ describeLinux('run folder retention (issue #222)', () => {
     expect(files('r')).toEqual(['report.md']);
     expect(getRunCleanup(db, 'r')).toMatchObject({ startedAt: NOW - DAY, finishedAt: NOW });
     expect(db.getRun('r')!.holder_pid).toBeNull();
+  });
+
+  it('keeps a file that any record of the folder keeps', async () => {
+    run('r');
+    run('child', { root: folder('r'), folder: false });
+    writeFileSync(join(folder('r'), 'report.md'), 'r');
+    for (const [id, keep] of [['r', '[]'], ['child', '["*.md"]']]) {
+      sql("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES (?, 'r', 1, ?)", id!, keep!);
+    }
+    await prune(BOTH);
+    expect(files('r')).toEqual(['report.md']);
   });
 
   it('leaves an unfinished cleanup to the live process that has the run', async () => {

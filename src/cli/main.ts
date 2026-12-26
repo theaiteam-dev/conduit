@@ -3534,12 +3534,16 @@ async function cmdRunManage(argv: string[], deps: CliDeps): Promise<number> {
     return 1;
   }
   // Issue #222: with the lease, no process can start to drive the run, or be cleaning it, while its rows go.
-  const lease = acquireRunLease(deps.db, runId, process.pid, deps.now());
+  // One transaction, so a failed delete also puts the previous holder back: `run status` reads from a dead one why the run stopped.
+  const lease = withBusyRetry(() => deps.db.getStateDb().transaction(() => {
+    const taken = acquireRunLease(deps.db, runId, process.pid, deps.now());
+    if (taken.acquired) deps.db.deleteRun(runId);
+    return taken;
+  }).immediate());
   if (!lease.acquired) {
     deps.io.err(formatRunLeaseConflict(runId, lease.holderPid));
     return EXIT_RUN_LEASE_CONFLICT;
   }
-  deps.db.deleteRun(runId);
   deps.io.out(`run ${runId}: deleted`);
   return 0;
 }

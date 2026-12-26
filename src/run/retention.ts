@@ -200,29 +200,35 @@ interface FolderVerdict {
   runs: string[];
 }
 
-/** Every run that can use a folder, with the real path of its recorded project root. */
-type RunRoots = Array<{ runId: string; root: string }>;
+/** The runs that work in each run folder or in something inside it, by the folder's name. */
+type RunsByFolder = ReadonlyMap<string, string[]>;
 
-function readRunRoots(db: ConduitDB): RunRoots {
+/** `real` keeps the real paths found, for the next call in the same pass. */
+function readRunsByFolder(db: ConduitDB, projectRoot: string, real: Map<string, string>): RunsByFolder {
+  const byFolder = new Map<string, string[]>();
+  const runsDir = realPathOf(join(projectRoot, ...RUNS_DIR));
+  if (runsDir === null) return byFolder;
   const rows = db.getStateDb().query(`
     SELECT run_id AS runId, project_root AS root FROM runs r
     WHERE project_root IS NOT NULL AND NOT EXISTS (SELECT 1 FROM run_cleanups c WHERE c.run_id = r.run_id)
-  `).all() as RunRoots;
-  const real = new Map<string, string | null>();
-  for (const { root } of rows) if (!real.has(root)) real.set(root, realPathOf(root));
-  return rows.flatMap(({ runId, root }) => (real.get(root) === null ? [] : [{ runId, root: real.get(root)! }]));
+  `).all() as Array<{ runId: string; root: string }>;
+  for (const { runId, root } of rows) {
+    const path = real.get(root) ?? realPathOf(root);
+    if (path === null) continue;
+    real.set(root, path);
+    if (!path.startsWith(`${runsDir}/`)) continue;
+    const name = path.slice(runsDir.length + 1).split('/', 1)[0]!;
+    const runs = byFolder.get(name);
+    if (runs === undefined) byFolder.set(name, [runId]);
+    else runs.push(runId);
+  }
+  return byFolder;
 }
 
-/** The other runs that work in the folder or in something inside it: its subflow children. */
-function otherRunsIn(db: ConduitDB, folder: string, runId: string, roots: RunRoots): RunRecord[] {
-  return roots
-    .filter((r) => r.runId !== runId && (r.root === folder || r.root.startsWith(`${folder}/`)))
-    .flatMap((r) => db.getRun(r.runId) ?? []);
-}
-
-function judgeFolder(deps: RetentionDeps, run: RunRecord, folder: string, roots: RunRoots): FolderVerdict {
+/** Judge the folder named after `run` by the run itself and every other run in it: its subflow children. */
+function judgeFolder(deps: RetentionDeps, run: RunRecord, byFolder: RunsByFolder): FolderVerdict {
   const { db } = deps;
-  const others = otherRunsIn(db, folder, run.run_id, roots);
+  const others = (byFolder.get(run.run_id) ?? []).filter((id) => id !== run.run_id).flatMap((id) => db.getRun(id) ?? []);
   let verdict: RunVerdict;
   let limitKind: RetentionKind = run.status === 'done' && run.outcome === 'complete' ? 'completed' : 'failed';
   try {
@@ -350,7 +356,8 @@ export async function pruneRunFolders(
   };
   const measured = rules.maxSizeBytes !== undefined;
   const disk = new DiskUse();
-  const roots = readRunRoots(db);
+  const realPaths = new Map<string, string>();
+  const byFolder = readRunsByFolder(db, projectRoot, realPaths);
   const limitDays = (kind: RetentionKind): number | undefined => (kind === 'completed' ? rules.completedDays : rules.failedDays);
   const isPastLimit = (f: FolderVerdict): boolean => {
     const days = limitDays(f.limitKind);
@@ -381,7 +388,7 @@ export async function pruneRunFolders(
     }
     const lastActiveAt = lastActivity(db, run_id);
     if (opened.status === 'refused') {
-      keepRun({ run, lastActiveAt }, { reason: 'folder_refused', detail: opened.reason }, cleanup === null && isPastLimit(judgeFolder(deps, run, join(projectRoot, ...RUNS_DIR, run_id), roots)));
+      keepRun({ run, lastActiveAt }, { reason: 'folder_refused', detail: opened.reason }, cleanup === null && isPastLimit(judgeFolder(deps, run, byFolder)));
       continue;
     }
     const { folder } = opened;
@@ -399,7 +406,7 @@ export async function pruneRunFolders(
         continue;
       }
 
-      const judged = judgeFolder(deps, run, folder.path, roots);
+      const judged = judgeFolder(deps, run, byFolder);
       const plan = measured || 'kind' in judged.verdict ? (deps.clean ?? cleanRunFolder)(folder, rules.keep, true) : null;
       if (plan !== null) disk.add(plan);
       const candidate: Candidate = { ...judged, run, path: folder.path, plan };
@@ -452,7 +459,7 @@ export async function pruneRunFolders(
     const begun = beginRunCleanup<Keep>(deps, run_id, rules.keep, () => {
       const run = db.getRun(run_id);
       if (run === null || isRunCleaned(db, run_id)) return { refused: { reason: 'changed', detail: 'it changed during this pass' } };
-      const again = judgeFolder(deps, run, c.path, readRunRoots(db));
+      const again = judgeFolder(deps, run, readRunsByFolder(db, projectRoot, realPaths));
       if ('keep' in again.verdict) return { refused: again.verdict.keep };
       if (again.limitKind !== kind || again.lastActiveAt !== c.lastActiveAt) return { refused: { reason: 'changed', detail: 'it was active during this pass' } };
       return { runs: again.runs };

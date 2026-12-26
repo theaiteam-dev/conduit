@@ -302,12 +302,21 @@ ${retention}
     await oldRun('r1');
     await cli('runs', 'prune', flowPath);
     const holder = (pid: number | null) => db.getStateDb().query('UPDATE runs SET holder_pid = ?, holder_start_time = ?, holder_clock = ? WHERE run_id = ?')
-      .run(pid, pid === null ? null : leaseClaimFor(pid, 0).startTime, leaseClock(), 'r1');
+      .run(pid, pid === null ? null : pid === 2 ** 30 ? 1 : leaseClaimFor(pid, 0).startTime, leaseClock(), 'r1');
     holder(process.ppid);
     const refused = await cli('run', 'delete', '--run', 'r1');
     expect(refused.code).toBe(EXIT_RUN_LEASE_CONFLICT);
     expect(refused.err).toContain(String(process.ppid));
     expect(db.getRun('r1')).not.toBeNull();
+    // A delete that fails puts the dead holder back.
+    holder(2 ** 30);
+    const drop = spyOn(db, 'deleteRun').mockImplementation(() => { throw new Error('disk full'); });
+    try {
+      await expect(cli('run', 'delete', '--run', 'r1')).rejects.toThrow('disk full');
+    } finally {
+      drop.mockRestore();
+    }
+    expect(db.getRun('r1')!.holder_pid).toBe(2 ** 30);
     holder(null);
     expect((await cli('run', 'delete', '--run', 'r1')).code).toBe(0);
     expect([db.getRun('r1'), isRunCleaned(db, 'r1')]).toEqual([null, false]);

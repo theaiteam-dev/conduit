@@ -25,8 +25,16 @@ export type EntryName = string | Buffer;
 export function at(fd: number, name: string): string;
 export function at(fd: number, name: EntryName): EntryName;
 export function at(fd: number, name: EntryName): EntryName {
+  const text = String(name);
+  if (text === '' || text === '..' || text.includes('/')) throw new Error(`'${text}' is not the name of an entry`);
   const dir = `/proc/self/fd/${fd}/`;
   return typeof name === 'string' ? dir + name : Buffer.concat([Buffer.from(dir), name]);
+}
+
+/** The names in the directory open at `fd`, as bytes, so that one that is not valid UTF-8 can still be opened or removed. */
+export function entryNames(fd: number): Buffer[] {
+  // Bun 1.3 returns plain Uint8Arrays here, whose String() is a list of numbers.
+  return (readdirSync(at(fd, '.'), { encoding: 'buffer' } as never) as unknown as Uint8Array[]).map((name) => Buffer.from(name));
 }
 
 export function errnoOf(err: unknown): string | undefined {
@@ -77,7 +85,7 @@ export function openDirAt(parentFd: number, name: EntryName, deps: AnchoredDeps 
  * Remove `name` inside `parentFd` and, for a directory, everything in it,
  * through descriptors. A link is removed, never followed. Missing is done.
  */
-export function removeAt(parentFd: number, name: string, deps: AnchoredDeps = {}): void {
+export function removeAt(parentFd: number, name: EntryName, deps: AnchoredDeps = {}): void {
   const st = lstatAt(parentFd, name);
   if (st === undefined) return;
   if (!st.isDirectory()) {
@@ -91,7 +99,7 @@ export function removeAt(parentFd: number, name: string, deps: AnchoredDeps = {}
     return;
   }
   try {
-    for (const entry of readdirSync(at(fd, '.'))) removeAt(fd, entry, deps);
+    for (const entry of entryNames(fd)) removeAt(fd, entry, deps);
   } finally {
     closeSync(fd);
   }

@@ -17,7 +17,7 @@
  */
 import { accessSync, closeSync, constants as C, fchmodSync, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, unlinkSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
-import { at, errnoOf, lstatAt, openDirAt, removeEntry, type AnchoredDeps, type EntryName } from '../worker/anchored-fs';
+import { at, entryNames, errnoOf, lstatAt, openDirAt, removeEntry, type AnchoredDeps, type EntryName } from '../worker/anchored-fs';
 
 /** Where the run folders of a project root are. */
 export const RUNS_DIR = ['.conduit', 'runs'] as const;
@@ -220,11 +220,8 @@ export function cleanRunFolder(
   /** Returns whether everything in the directory went. */
   const walk = (dirFd: number, dir: string, keepAll: boolean): boolean => {
     let empty = true;
-    const names = readdirSync(at(dirFd, '.'), { encoding: 'buffer' } as never) as unknown as Uint8Array[];
     const removable = !dryRun || mayRemoveFrom(dirFd);
-    for (const raw of names) {
-      // Bun 1.3 returns plain Uint8Arrays here, whose String() is a list of numbers that no `keep` pattern matches.
-      const name = Buffer.from(raw);
+    for (const name of entryNames(dirFd)) {
       const text = name.toString('utf8');
       const path = dir === '' ? text : `${dir}/${text}`;
       try {

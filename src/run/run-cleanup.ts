@@ -152,7 +152,9 @@ export function finishRunCleanup(
     if (elsewhere !== null) report = failed(elsewhere);
     else if (opened.status === 'refused') report = failed(opened.reason);
     else if (opened.status === 'open' && rows.length > 0) {
-      report = (opts.clean ?? cleanRunFolder)(opened.folder, JSON.parse(rows[0]!.keep_json) as string[], false);
+      // One cleanup writes the same patterns on every record. If they ever differ, a file that any of them keeps stays.
+      const keep = [...new Set(rows.flatMap((row) => JSON.parse(row.keep_json) as string[]))];
+      report = (opts.clean ?? cleanRunFolder)(opened.folder, keep, false);
     }
   } catch (err) {
     report = failed(err instanceof Error ? err.message : String(err));

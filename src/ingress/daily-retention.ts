@@ -13,6 +13,7 @@ import { claimDailyPass, forgetDailyPass } from '../run/retention';
 import { safeErrorText } from '../run/stop-cause';
 import type { FlowConfig } from '../types/kernel';
 import { resolveAlertChannel, type RedriveAlerting } from './alert-channel';
+import type { SpawnFailedAlert } from './spawn';
 
 /** `alert` is the text the pass wants a person to see. `busy`: another process is pruning the same flow. */
 export type PruneOutcome = { alert: string | null } | { busy: true } | { error: string };
@@ -45,6 +46,14 @@ export function createDailyRetention(
   let running = false;
   let current: string | null = null;
 
+  const sendAlert = async (notice: SpawnFailedAlert): Promise<void> => {
+    try {
+      await alerts.alert(notice);
+    } catch (err) {
+      console.error(`[ingress] the alert about flow '${notice.flowId}' could not be sent: ${safeErrorText(err)}`);
+    }
+  };
+
   const runPass = async (flowId: string, flowPath: string): Promise<void> => {
     let outcome: PruneOutcome;
     current = flowPath;
@@ -60,7 +69,8 @@ export function createDailyRetention(
     const reason = 'error' in outcome ? `the daily cleanup of run folders failed: ${outcome.error}` : outcome.alert;
     if (reason === null) return;
     console.error(`[ingress] retention of flow '${flowId}': ${reason}`);
-    await alerts.alert({
+    // Not awaited: a stalled channel must not hold back the other flows' passes.
+    void sendAlert({
       flowId, channel: resolveAlertChannel(alerts, flowId), eventId: `retention:${encodeURIComponent(flowId)}`, reason: `retention: ${reason}`,
     });
   };
