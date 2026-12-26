@@ -210,6 +210,27 @@ deployment's own docs, exactly what remains open and why it's accepted — a nam
 risk gets re-examined when circumstances change; a pretended-closed one gets rediscovered
 during an incident.
 
+### 11. Back up the state, and try the restore
+
+The state volume holds what the engine knows: which runs are waiting for a person, which
+effects have happened, and every agent session. Run [`conduit backup`](./backup.md) on a
+timer, as the engine's user, into a folder on another disk, and copy that folder off the
+host with your own tools. The backup holds transcripts and journals, so protect it like the
+volume itself; Conduit does not encrypt it. Mount only that one folder into the container,
+and copy it away from outside: a compromised engine can overwrite what it can write.
+
+```sh
+podman exec --user conduit <ctr> bun src/cli/main.ts backup /backup/conduit
+podman exec --user conduit <ctr> bun src/cli/main.ts backup verify /backup/conduit
+```
+
+Alert on every exit code but 0. Code 3 means that some agent sessions are not in the backup.
+With `run_as`, start the backup through `conduit-entry` instead, as [Back up and
+restore](./backup.md#exit-codes) shows. Run folders are not included.
+
+Follow the [restore procedure](./backup.md#restore) once on a spare volume before you need
+it. Its step 5 finds effects that ran after the backup, which a resumed run would repeat.
+
 ---
 
 ## Checklist
@@ -226,3 +247,4 @@ during an incident.
 | 8 | Size/dimension caps + safe serializers at ingress | test with an oversized/hostile input |
 | 9 | Default-deny container egress with allowlist | probe an unrelated host from inside the container |
 | 10 | Residual risk written down | it's in your deployment docs |
+| 11 | Backups off the host, and a restore that was tried | `conduit backup verify` exits 0 on the copy |

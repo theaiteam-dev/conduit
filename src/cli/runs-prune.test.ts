@@ -4,7 +4,7 @@
  */
 import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
@@ -76,6 +76,7 @@ ${retention}
   const start = (id: string, ...rest: string[]) => cli('run', flowPath, '--run-id', id, '--input-inline', '{"n":1}', ...rest);
   const age = (id: string): void => {
     db.getStateDb().query('UPDATE runs SET created_at = ?1, last_active_at = ?1 WHERE run_id = ?2').run(now() - 30 * DAY, id);
+    for (const path of ['', ...readdirSync(folder(id), { recursive: true }).map(String)]) utimesSync(join(folder(id), path), 1, 1);
     const journal = new Database(join(dir, 'journal.db'));
     journal.query("UPDATE journal SET created_at = unixepoch() - 30 * 86400 WHERE run_id = ?").run(id);
     journal.close();
@@ -257,14 +258,14 @@ ${retention}
   it('a new pass first finishes a cleanup that was interrupted', async () => {
     await oldRun('r1');
     writeFileSync(join(folder('r1'), 'old-checkout.txt'), 'half gone');
-    db.getStateDb().query("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('r1', 'r1', 1, '[\"*.md\"]')").run();
+    db.getStateDb().query("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('r1', 'r1', unixepoch(), '[\"*.md\"]')").run();
     expect((await cli('run', flowPath, '--run-id', 'r1', '--input-inline', '{"n":2}', '--append-pass')).code).toBe(0);
     expect(files('r1')).toEqual(['in.json', 'out.txt', 'report.md']);
   });
 
   it('a new pass is refused while old files cannot be removed', async () => {
     await oldRun('r1');
-    db.getStateDb().query("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('r1', 'r1', 1, '[]')").run();
+    db.getStateDb().query("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('r1', 'r1', unixepoch(), '[]')").run();
     // In production, another login's directory or a mount.
     const clean = spyOn(await import('../run/run-folder'), 'cleanRunFolder').mockImplementation(() => ({ ...emptyReport(), left: { count: 1, samples: ['stuck (EACCES)'] } }));
     try {
@@ -276,13 +277,13 @@ ${retention}
     }
     expect(getRunCleanup(db, 'r1')!.finishedAt).toBeNull();
     expect(db.getRun('r1')).toMatchObject({ outcome: 'complete', holder_pid: null });
-    expect((await cli('run', 'status', '--run', 'r1', '--json')).json()).toMatchObject({ files_removal_started_at: '1970-01-01T00:00:01.000Z', files_removed_at: null });
+    expect((await cli('run', 'status', '--run', 'r1', '--json')).json()).toMatchObject({ files_removal_started_at: expect.stringMatching(/^2/), files_removed_at: null });
     expect(JSON.parse(readFileSync(join(folder('r1'), 'in.json'), 'utf8'))).toEqual({ n: 1 });
   });
 
   it('a pass that fails to seed does not bring back an input the cleanup removed', async () => {
     await oldRun('r1');
-    db.getStateDb().query("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('r1', 'r1', 1, '[\"*.md\"]')").run();
+    db.getStateDb().query("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('r1', 'r1', unixepoch(), '[\"*.md\"]')").run();
     const insert = spyOn(db, 'insertCard').mockImplementation(() => { throw new Error('disk full'); });
     try {
       await expect(cli('run', flowPath, '--run-id', 'r1', '--input-inline', '{"n":2}', '--append-pass')).rejects.toThrow('disk full');

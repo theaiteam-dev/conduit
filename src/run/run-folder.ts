@@ -139,6 +139,9 @@ export interface FolderReport {
   gone: boolean;
   /** The files with more than one hard link, by inode. Another run folder can hold the other links. */
   linked: ReadonlyMap<string, LinkedFile>;
+  /** Newest modification time found, in epoch ms: of any entry with the folder itself, and of the files alone. 0 for none. */
+  newestEntryMs: number;
+  newestFileMs: number;
 }
 
 export interface LinkedFile {
@@ -150,7 +153,7 @@ export interface LinkedFile {
 }
 
 export function emptyReport(): FolderReport {
-  return { totalBytes: 0, freedBytes: 0, removedFiles: 0, keptFiles: 0, left: { count: 0, samples: [] }, gone: false, linked: new Map() };
+  return { totalBytes: 0, freedBytes: 0, removedFiles: 0, keptFiles: 0, left: { count: 0, samples: [] }, gone: false, linked: new Map(), newestEntryMs: 0, newestFileMs: 0 };
 }
 
 const LEFT_SAMPLES = 5;
@@ -205,6 +208,7 @@ export function cleanRunFolder(
     report.left = { count: 1, samples: ['the folder was replaced'] };
     return report;
   }
+  report.newestEntryMs = fstatSync(folder.fd).mtimeMs;
   const count = (st: Stats, gone: boolean): void => {
     const id = `${st.dev}:${st.ino}`;
     const bytes = st.blocks * 512;
@@ -246,6 +250,8 @@ export function cleanRunFolder(
     let st = lstatAt(dirFd, name);
     if (st === undefined) return true;
     const keepThis = keepAll || kept(path);
+    report.newestEntryMs = Math.max(report.newestEntryMs, st.mtimeMs);
+    if (!st.isDirectory()) report.newestFileMs = Math.max(report.newestFileMs, st.mtimeMs);
     if (st.isDirectory()) {
       const fd = openDirAt(dirFd, name, deps);
       if (fd !== undefined) {

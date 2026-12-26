@@ -76,6 +76,7 @@ import { costLeft } from '../control/watchdog';
 import { formatBudgetTokens, formatCostLine } from '../run/budget-usage';
 import { dollars, formatCost, runCost, spanCost } from '../run/run-cost';
 import { describeStoppedCard, formatFallback, runFallbacks, type JsonErrorCode } from '../run/run-json';
+import { cmdBackup } from './backup';
 import { databasePaths, DEFAULT_JOURNAL_DB, DEFAULT_STATE_DB } from './db-paths';
 import {
   CliError,
@@ -2381,6 +2382,18 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       continue;
     }
 
+    // Its folder can be gone without a record of a cleanup: the state database was
+    // restored from a backup made before it. Every command would fail to start there.
+    if (projectRootOverride === undefined && recordedRun?.project_root != null && !existsSync(recordedRun.project_root)) {
+      const why = `its project root '${recordedRun.project_root}' does not exist`;
+      if (scopedRunId !== undefined) {
+        refuse(deps, 'pass_refused', `error: cannot resume run ${JSON.stringify(runId)}: ${why}`);
+        return 1;
+      }
+      deps.io.err(`warning: skipping run ${JSON.stringify(runId)}: ${why}`);
+      continue;
+    }
+
     // WI-593 (FR-9): an explicit --project-root override that RE-ANCHORS
     // containment away from the run's recorded root must never be silent —
     // resume still proceeds with the override, but the operator is told.
@@ -3677,10 +3690,14 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     case 'runs':
       return cmdRuns(argv, deps);
 
+    case 'backup':
+      // Issue #232: opens the databases itself, without migrating them, and never touches deps.db.
+      return cmdBackup(argv, deps);
+
     default:
       deps.io.err(
         `unknown command: ${cmd ?? '(none)'}. Available: run, run delete, run status, ` +
-          `run usage, run export, resume, doctor, journal, reply, listen, build, explain, watch, session drop, runs prune`,
+          `run usage, run export, resume, doctor, journal, reply, listen, build, explain, watch, session drop, runs prune, backup, backup verify`,
       );
       return 1;
   }
@@ -4746,10 +4763,10 @@ async function runBinary(args: string[]): Promise<number> {
   // branch writes to stderr directly rather than through deps.io.err.
   let deps: CliDeps;
   try {
-    // `watch` and the run read commands open their own read-only DB handles;
-    // the read-write open in buildProductionDeps migrates the schema, which a
-    // reader must not do.
-    if (runReadCommand(args) !== null || isPruneDryRun(args)) deps = buildReadOnlyProductionDeps({});
+    // `watch`, `backup`, `runs prune --dry-run` and the run read commands open their own DB handles;
+    // the read-write open in buildProductionDeps migrates the schema, which
+    // they must not do.
+    if (runReadCommand(args) !== null || isPruneDryRun(args) || args[0] === 'backup') deps = buildReadOnlyProductionDeps({});
     else if (args[0] === 'explain' || args[0] === 'watch') deps = buildReadOnlyProductionDeps();
     else deps = buildProductionDeps();
   } catch (err) {

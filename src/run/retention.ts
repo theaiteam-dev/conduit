@@ -20,7 +20,7 @@ import { pendingListenerWork } from '../ingress/pending-work';
 import { settingsEnv } from '../flow/settings';
 import type { Containment } from '../worker/cgroup-containment';
 import { runDeterministic } from '../worker/deterministic';
-import { beginRunCleanup, finishRunCleanup, getRunCleanup, isRunCleaned, realPathOf, RunInUseError, undoRunCleanup } from './run-cleanup';
+import { beginRunCleanup, filesNewerThan, finishRunCleanup, getRunCleanup, isRunCleaned, realPathOf, RunInUseError, undoRunCleanup } from './run-cleanup';
 import { cleanRunFolder, listRunFolders, openRunFolder, RUNS_DIR, type FolderReport, type LinkedFile } from './run-folder';
 import { deadDriverIsClear } from './interruption';
 import { isLeaseHolderAlive, leaseClaimFor, leaseClock, peekRunLeaseHolder } from './run-lock';
@@ -34,6 +34,8 @@ export const CONFIRM_NOT_YET = 10;
 const MAX_CONFIRM_STDOUT_BYTES = 1024 * 1024;
 /** After this many `confirm` failures in a row the pass stops asking, so a broken command cannot hold it for hours. */
 const MAX_CONFIRM_FAILURES = 10;
+/** The clocks of the file system and the engine may differ by this much. */
+const CLOCK_SLACK_SECONDS = 60;
 /** More blocked runs than this, with nothing removed, is worth an alert. */
 const BLOCKED_ALERT_THRESHOLD = 10;
 
@@ -51,6 +53,7 @@ export type KeepReason =
   | 'confirm_failed'
   | 'unknown_state'
   | 'folder_refused'
+  | 'folder_newer'
   | 'nothing_to_remove'
   | 'not_removable'
   | 'changed';
@@ -251,6 +254,19 @@ function judgeFolder(deps: RetentionDeps, run: RunRecord, byFolder: RunsByFolder
   return { verdict, limitKind, runs, lastActiveAt: Math.max(...runs.map((id) => lastActivity(db, id))) };
 }
 
+/**
+ * Was the folder written to after everything the state database knows about it?
+ * Then the database was restored from a backup, or something else wrote there,
+ * and neither the age nor the state on record is that of these files.
+ */
+function newerThanRecord(plan: FolderReport, lastActiveAt: number): Keep | null {
+  if (plan.newestEntryMs / 1000 <= lastActiveAt + CLOCK_SLACK_SECONDS) return null;
+  return {
+    reason: 'folder_newer',
+    detail: `something in it changed ${new Date(plan.newestEntryMs).toISOString()}, after the last activity on record`,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // confirm
 // ---------------------------------------------------------------------------
@@ -403,8 +419,10 @@ export async function pruneRunFolders(
         disk.add(left);
         if (cleanup.finishedAt !== null) continue;
         const lastActiveAt = lastActivity(db, run_id);
-        if (recorded === folder.path) unfinished.push({ run, lastActiveAt, left });
-        else keepRun({ run, lastActiveAt }, elsewhere, true);
+        const newer = filesNewerThan(cleanup.startedAt, left);
+        if (recorded !== folder.path) keepRun({ run, lastActiveAt }, elsewhere, true);
+        else if (newer !== null) keepRun({ run, lastActiveAt }, { reason: 'folder_newer', detail: newer }, true);
+        else unfinished.push({ run, lastActiveAt, left });
         continue;
       }
 
@@ -413,10 +431,13 @@ export async function pruneRunFolders(
       if (plan !== null) disk.add(plan);
       const candidate: Candidate = { ...judged, run, path: folder.path, plan };
       const pastLimit = isPastLimit(judged);
+      const newer = plan === null ? null : newerThanRecord(plan, judged.lastActiveAt);
       if (recorded !== folder.path) {
         keepRun(candidate, elsewhere, pastLimit);
       } else if ('keep' in judged.verdict) {
         keepRun(candidate, judged.verdict.keep, pastLimit);
+      } else if (newer !== null) {
+        keepRun(candidate, newer, pastLimit);
       } else if (plan!.removedFiles === 0 && !plan!.gone && plan!.left.count === 0) {
         keepRun(candidate, { reason: 'nothing_to_remove', detail: 'every file matches a keep pattern' }, pastLimit);
       } else {
@@ -447,7 +468,9 @@ export async function pruneRunFolders(
         return keepRun(c, { reason: 'confirm_failed', detail: `not asked: confirm failed for ${MAX_CONFIRM_FAILURES} runs in a row` }, pastLimit);
       }
       const answer = await (deps.confirm ?? runConfirm(dryRun ? { mechanism: 'process-group', reason: 'a dry run changes nothing' } : undefined))(
-        rules.confirm, confirmInput(db, c.run.run_id, kind), c.path, settingsEnv(readRunSettings(db.getStateDb(), c.run.run_id) ?? []), deps.signal,
+        rules.confirm, confirmInput(db, c.run.run_id, kind), c.path,
+        // `git status` would write to the index, and the folder would then look newer than the run.
+        { ...settingsEnv(readRunSettings(db.getStateDb(), c.run.run_id) ?? []), GIT_OPTIONAL_LOCKS: '0' }, deps.signal,
       );
       deps.signal?.throwIfAborted();
       confirmFailures = answer.verdict === 'failed' ? confirmFailures + 1 : 0;

@@ -507,3 +507,5 @@ Decide on `code`. `message` is text for people and its wording can change.
 | `run_locked` | Another live process is driving the run, or is pruning the same flow. |
 | `pass_refused` | The run cannot take the pass, or cannot be resumed. |
 | `engine_error` | Anything else, including a malformed engine setting. |
+
+[`conduit backup --json`](./backup.md#json) uses the same error object.

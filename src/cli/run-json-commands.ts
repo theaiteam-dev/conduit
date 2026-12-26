@@ -88,6 +88,7 @@ export function runReadCommand(argv: readonly string[]): RunReadCommand | null {
 export function wantsJson(argv: readonly string[]): boolean {
   if (argv[0] === 'run' && argv[1] === 'export') return true;
   if (argv[0] === 'run' && argv[1] === 'delete') return false;
+  if (argv[0] === 'backup') return argv.includes('--json');
   return (argv[0] === 'run' || argv[0] === 'resume' || argv[0] === 'runs') && hasFlag(argv, '--json');
 }
 

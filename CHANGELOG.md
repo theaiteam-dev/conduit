@@ -39,10 +39,20 @@ historical context, not public releases or public repository history.
   (`completed_days`, `failed_days`) and total size (`max_size_gb`). `keep`
   patterns name files that stay, and a `confirm` command can refuse each run.
   Runs that are live, held, parked, queued or waiting to be resumed are always
-  kept, and so is the database history. `conduit runs prune <flow.yaml>` does
+  kept, and so is the database history. So is a folder that is newer than its
+  run's record, as after a restore of an older state database. `conduit runs prune <flow.yaml>` does
   the same by hand, with `--dry-run` and `--json`. Without the block nothing is
   deleted. The state database moves to schema version 20.
 - `conduit run status --json` has `files_removal_started_at` and `files_removed_at`.
+- `conduit resume` refuses a run whose recorded project root does not exist, instead
+  of failing its stations one by one.
+- `conduit backup <folder>` and `conduit backup verify <folder>`
+  ([#232](https://github.com/theaiteam-dev/conduit/issues/232)) copy the state
+  database, the journal and the keyed agent sessions while the engine runs, and
+  check the copy. A new backup replaces the previous one only when it is
+  finished and checked. A session that is in use or cannot be read is named, and
+  the command exits 3. Run folders are not included. The restore procedure is in
+  [Back up and restore](./docs/backup.md). No schema change.
 - Deployment examples in [`examples/deploy/`](./examples/deploy/README.md)
   ([#233](https://github.com/theaiteam-dev/conduit/issues/233)): a listener as a
   Compose file and as Quadlet units, with a read-only root filesystem, limits, a
@@ -236,6 +246,8 @@ historical context, not public releases or public repository history.
 
 ### Fixed
 
+- The check that a `worker.fallback` file is not the station's own output now
+  uses the same project root as the run when `project_root` is an absolute path.
 - A `security.bash.allow` that is not a list is now the load error
   `INVALID_BASH_ALLOW`. Before, loading such a flow could crash.
 - A deterministic command that ran longer than `no_progress_minutes` at

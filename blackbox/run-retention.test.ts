@@ -7,7 +7,7 @@
  */
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -90,6 +90,11 @@ function age(days: number): void {
   const journal = new Database(join(root, "journal.sqlite"));
   journal.exec(`UPDATE journal SET created_at = created_at - ${seconds}`);
   journal.close();
+  const runs = folder(".");
+  for (const entry of ["", ...readdirSync(runs, { recursive: true }).map(String).filter((f) => !f.includes("checkout/link/"))]) {
+    const { mtimeMs } = lstatSync(join(runs, entry));
+    lutimesSync(join(runs, entry), mtimeMs / 1000 - seconds, mtimeMs / 1000 - seconds);
+  }
 }
 
 test("prune by hand: files go, history stays, a resume is refused, and a flow without the block loses nothing", () => {
@@ -148,6 +153,30 @@ test("confirm decides per run, and a run folder that is a link is never followed
   });
   expect([files("delivered"), files("undelivered")?.length]).toEqual([null, 6]);
   expect(readFileSync(join(root, "outside", "precious.txt"), "utf8")).toBe("precious");
+}, TIMEOUT_MS);
+
+test("a database restored from a backup deletes no newer files, and does not resume a run whose folder is gone", () => {
+  writeFlow("retention: { completed_days: 14, failed_days: 14 }");
+  expect(start("again").code).toBe(0);
+  start("bad", { fail: true });
+  age(30);
+  const backup = join(root, "backup");
+  expect(conduit("backup", backup).code).toBe(0);
+  expect(json("runs", "prune", flowPath()).removed).toHaveLength(2);
+  expect(conduit("run", flowPath(), "--run-id", "again", "--input-inline", "{}", "--append-pass").code).toBe(0);
+  const all = files("again");
+
+  expect(conduit("backup", "verify", backup).code).toBe(0);
+  for (const [name, copy] of [["state", "conduit"], ["journal", "conduit.journal"]]) {
+    for (const suffix of ["", "-wal", "-shm"]) rmSync(join(root, `${name}.sqlite${suffix}`), { force: true });
+    cpSync(join(backup, `${copy}.sqlite`), join(root, `${name}.sqlite`));
+  }
+  expect(json("runs", "prune", flowPath())).toMatchObject({ removed: [], kept: [{ run_id: "again", reason: "folder_newer", past_limit: true }] });
+  expect(files("again")).toEqual(all);
+  expect(conduit("resume", flowPath(), "--run", "bad")).toMatchObject({ code: 1, err: expect.stringContaining("does not exist") });
+  expect(conduit("resume", flowPath()).err).toContain('skipping run "bad"');
+  expect(json("run", "status", "--run", "bad").cards).toMatchObject({ total: 1, unfinished: 0 });
+  expect(files("bad")).toBeNull();
 }, TIMEOUT_MS);
 
 async function listen() {

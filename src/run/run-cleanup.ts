@@ -15,6 +15,10 @@
  * A process that dies in step 2 leaves an unfinished record. The next pass, or
  * the next `conduit run` that uses the folder, finishes it with the `keep`
  * patterns the record holds.
+ *
+ * A database restored from a backup can hold such a record while a later pass
+ * of the run has filled the folder again. So nothing goes when a file is newer
+ * than the record.
  */
 import { realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -126,7 +130,7 @@ export class RunInUseError extends Error {
   }
 }
 
-interface CleanupRow { run_id: string; prior_lease_json: string | null; keep_json: string }
+interface CleanupRow { run_id: string; prior_lease_json: string | null; keep_json: string; started_at: number }
 
 /**
  * Steps 2 and 3, for a cleanup this process began or one that an earlier
@@ -139,7 +143,7 @@ export function finishRunCleanup(
 ): FolderReport {
   const state = db.getStateDb();
   const rows = withBusyRetry(() => state.transaction(() => {
-    const unfinished = state.query('SELECT run_id, prior_lease_json, keep_json FROM run_cleanups WHERE folder_run_id = ? AND finished_at IS NULL')
+    const unfinished = state.query('SELECT run_id, prior_lease_json, keep_json, started_at FROM run_cleanups WHERE folder_run_id = ? AND finished_at IS NULL')
       .all(folderRunId) as CleanupRow[];
     for (const { run_id } of unfinished) takeLease(db, run_id, now(), cgroup);
     return unfinished;
@@ -157,7 +161,8 @@ export function finishRunCleanup(
     else if (opened.status === 'open' && rows.length > 0) {
       // One cleanup writes the same patterns on every record. If they ever differ, a file that any of them keeps stays.
       const keep = [...new Set(rows.flatMap((row) => JSON.parse(row.keep_json) as string[]))];
-      report = (opts.clean ?? cleanRunFolder)(opened.folder, keep, false);
+      const newer = filesNewerThan(Math.max(...rows.map((row) => row.started_at)), cleanRunFolder(opened.folder, keep, true));
+      report = newer === null ? (opts.clean ?? cleanRunFolder)(opened.folder, keep, false) : failed(newer);
     }
   } catch (err) {
     report = failed(err instanceof Error ? err.message : String(err));
@@ -166,6 +171,15 @@ export function finishRunCleanup(
   }
   endRunCleanup(db, rows, now(), report, opts.keepLeaseOf);
   return report;
+}
+
+/**
+ * Why the files are not the ones that a removal started at `startedAt` was for,
+ * or null. The removal itself changes the times of directories, not of files.
+ */
+export function filesNewerThan(startedAt: number, { newestFileMs }: FolderReport): string | null {
+  if (Math.floor(newestFileMs / 1000) <= startedAt) return null;
+  return `a file was written ${new Date(newestFileMs).toISOString()}, after this removal started, so the state database is older than the folder`;
 }
 
 /** Why the folder found is not the one the run worked in, or null. Without a folder, the empty place must be the recorded one. */

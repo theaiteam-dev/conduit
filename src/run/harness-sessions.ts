@@ -21,6 +21,9 @@ import type { ConduitDB } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
 import { isLeaseHolderAlive, leaseClaimFor, type LeaseLiveness } from './run-lock';
 
+/** What these functions need of the database. `conduit backup` has only an open state DB, which it must not migrate. */
+export type SessionDb = Pick<ConduitDB, 'getStateDb'>;
+
 /** Which stored session: the flow's `flow:` name, the station id, and the resolved key parts as a JSON array. */
 export interface HarnessSessionRef {
   flow: string;
@@ -52,7 +55,7 @@ const WHERE = 'flow = $flow AND station = $station AND session_key = $key';
 const params = (ref: HarnessSessionRef) => ({ $flow: ref.flow, $station: ref.station, $key: ref.key });
 
 /** The stored row for `ref`, or null when the key has never been used. */
-export function readHarnessSession(db: ConduitDB, ref: HarnessSessionRef): StoredHarnessSession | null {
+export function readHarnessSession(db: SessionDb, ref: HarnessSessionRef): StoredHarnessSession | null {
   const row = db
     .getStateDb()
     .prepare(`SELECT session_id, updated_at, holder_pid, holder_start_time, lease_acquired_at FROM harness_sessions WHERE ${WHERE}`)
@@ -76,7 +79,7 @@ export type AcquireHarnessSessionLeaseResult =
  * while a different, live process holds it.
  */
 export function acquireHarnessSessionLease(
-  db: ConduitDB,
+  db: SessionDb,
   ref: HarnessSessionRef,
   pid: number,
   now: number,
@@ -115,7 +118,7 @@ export function acquireHarnessSessionLease(
  * after a billed call, and a lease left behind is reclaimed once its holder
  * is found gone. Returns false when the write failed.
  */
-export function releaseHarnessSessionLease(db: ConduitDB, ref: HarnessSessionRef, pid: number): boolean {
+export function releaseHarnessSessionLease(db: SessionDb, ref: HarnessSessionRef, pid: number): boolean {
   try {
     withBusyRetry(() =>
       db

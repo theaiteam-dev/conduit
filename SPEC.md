@@ -832,6 +832,7 @@ names the first:
 | `confirm_not_yet`, `confirm_failed` | was refused by `confirm`, or `confirm` gave no answer |
 | `unknown_state` | has a status or outcome this version does not know, or a state that could not be read |
 | `folder_refused` | is recorded with another project root, or its folder is a link or not a directory |
+| `folder_newer` | has a folder that changed after the last activity on record, so the state database is older than the files or something else wrote there |
 | `nothing_to_remove` | has only files that match `keep` |
 | `not_removable` | has files the engine could not remove, such as those of a `run_as` login (§7). They do not count as freed, and each pass tries again |
 | `changed` | was active while the pass ran |
@@ -840,12 +841,22 @@ A folder without a `runs` row is reported and left alone. Age counts from the la
 activity: the newest of the last driver's last sign of life, the last journal row and the
 last event. For a keyed run that is its latest pass.
 
+**An old state database.** A database restored from a backup can name a run whose folder
+was cleaned, or filled again by a later pass, since the backup. Its age and state are then
+not those of the files. So a pass compares modification times. When the folder, or anything
+in it, changed more than 60 seconds after the last activity on record, the run is kept as
+`folder_newer`, whatever its age and the size limit. An unfinished cleanup removes nothing
+when a file is newer than its record. See [what a restore
+does](docs/backup.md#what-you-see-after-a-restore).
+
 **`confirm`** starts in the run folder, so a script in the project root is
 `../../../<name>`. Keep it outside the run folder, where a worker could have written it.
 It reads `{ "run_id", "event_id", "outcome" }` from stdin, with `event_id` null for a run
 started by hand and `outcome` `completed` or `failed`, and it gets the run's settings as
 `CONDUIT_SETTING_*`. Exit 0 allows the cleanup and exit 10 means not yet. Any other exit, a
-timeout or a command that cannot start keeps the files. After ten failures in a row the
+timeout or a command that cannot start keeps the files. A command that writes in the run
+folder makes it `folder_newer`, so `GIT_OPTIONAL_LOCKS=0` is set to keep `git status` from
+doing that. After ten failures in a row the
 pass stops asking.
 
 **Subflow children.** A child run works in its parent's folder and has none of its own.
@@ -876,7 +887,9 @@ itself happens only when every other link is in a folder that may go early too.
 
 **Afterwards** `run status` says when the files were removed, and it and the cost reports
 give the same figures as before. `conduit resume` refuses the run, by hand and from the
-listener. A run whose cards had concluded can still take a new pass (§4A), which starts
+listener. It also refuses a run whose recorded project root does not exist, which is what a
+restored database without the cleanup's record leads to. `--project-root` overrides that.
+A run whose cards had concluded can still take a new pass (§4A), which starts
 with only the kept files. It first finishes a cleanup that was interrupted, and is refused
 (exit 3) while files that should go cannot be removed. A flow that keeps a checkout or a
 cache in the run folder between passes must be able to create it again. A cleaned run with
@@ -2067,6 +2080,17 @@ write-lock contention at batch scale (rev-1 M1).
 - **Retention (rev-1 M2):** journal rows compact to summaries after N runs; large tool
   i/o goes to content-addressed blobs with the journal holding refs. The journal has a
   size budget.
+- **Backup** (issue #232). `conduit backup` copies the state DB, then the journal, each as
+  one moment, with SQLite's `VACUUM INTO`, and then every keyed session (§7) that the state
+  copy names, under that session's lease. State first: the kernel journals before it moves a
+  card, so the journal copy has the rows behind every card in the state copy. It never migrates a
+  database, holds no write lock while it copies and takes no run slot. A session that is in
+  use or cannot be read is left out and named, and the backup is then not reported as
+  complete. The backup has a manifest with the size and SHA-256 of every file, and it
+  replaces the previous one only when all of it is written and checked. Run folders are not
+  in it. A restored state DB does not know the effects (§5) that ran after the backup, so
+  the operator must look for them before the listener resumes runs:
+  [`docs/backup.md`](docs/backup.md).
 - **Secret handling (rev-1 L2):** prefer *not logging* secrets (allowlist what reaches the
   journal; never put raw env into worker context) over regex masking, which has guaranteed
   false negatives. Masking is defense-in-depth.

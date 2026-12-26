@@ -20,7 +20,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { removeAt, type AnchoredDeps } from './anchored-fs';
 import {
-  HELPER_EXIT_ABSENT, HELPER_EXIT_USAGE, openConfigDir, openSlot, persistSessionToSlot, recoverSlot, runSessionHelper,
+  exportSession, HELPER_EXIT_ABSENT, HELPER_EXIT_USAGE, openConfigDir, openSlot, persistSessionToSlot, recoverSlot, runSessionHelper,
   stageSession,
 } from './run-as-session-helper';
 
@@ -108,6 +108,67 @@ describeLinux(`the run_as session helper's copies${unavailable !== undefined ? `
     expect(stageSession(dirFd(slot), dirFd(config), ID)).toBe('absent');
     expect(readdirSync(slot)).toEqual([]);
     expect(readdirSync(config)).toEqual([]);
+  });
+
+  describe('the export for a backup', () => {
+    const exported = () => {
+      const file = join(root, 'stream');
+      const out = openSync(file, 'w+');
+      try {
+        return { result: exportSession(dirFd(slot), ID, out), bytes: () => readFileSync(file, 'utf8') };
+      } finally {
+        closeSync(out);
+      }
+    };
+    const kept = () => join(slot, 'session', 'projects', SLUG);
+
+    it('writes nothing when the slot has no regular transcript for the id', () => {
+      expect(exported()).toMatchObject({ result: 'absent' });
+      writeConfigSession();
+      persistSessionToSlot(dirFd(config), dirFd(slot), ID);
+      rmSync(join(kept(), `${ID}.jsonl`));
+      symlinkSync(join(outside, 'secret.txt'), join(kept(), `${ID}.jsonl`));
+      const linked = exported();
+      expect(linked.result).toBe('absent');
+      expect(linked.bytes()).toBe('');
+    });
+
+    it('fails for a link to a file, a link to a directory and a FIFO, and follows none', () => {
+      writeConfigSession();
+      persistSessionToSlot(dirFd(config), dirFd(slot), ID);
+      const planted = join(kept(), 'planted');
+      for (const plant of [
+        () => symlinkSync(join(outside, 'secret.txt'), planted),
+        () => symlinkSync(outside, planted),
+        () => expect(spawnSync('mkfifo', [planted]).status).toBe(0),
+      ]) {
+        plant();
+        expect(exported).toThrow("planted' is not a regular file or directory");
+        expect(readFileSync(join(root, 'stream'), 'utf8')).not.toContain('not the session');
+        rmSync(planted);
+      }
+      expect(exported().result).toBe('exported');
+    });
+
+    it('fails when a directory becomes a link between the look and the open', () => {
+      writeConfigSession();
+      persistSessionToSlot(dirFd(config), dirFd(slot), ID);
+      const dir = join(kept(), ID);
+      const out = openSync(join(root, 'stream'), 'w+');
+      let swapped = false;
+      try {
+        expect(() => exportSession(dirFd(slot), ID, out, { beforeOpen: (_parent, name) => {
+          if (swapped || name !== ID) return;
+          swapped = true;
+          renameSync(dir, `${dir}.away`);
+          symlinkSync(outside, dir);
+        } })).toThrow('is not a regular file or directory');
+      } finally {
+        closeSync(out);
+      }
+      expect(swapped).toBe(true);
+      expect(readFileSync(join(root, 'stream'), 'utf8')).not.toContain('not the session');
+    });
   });
 
   describe('a symlink planted by the child', () => {
@@ -451,6 +512,8 @@ describe('the run_as session helper refuses bad arguments before touching anythi
     [['stage', '1000', ID, 'relative/config'], 'absolute path'],
     [['persist', '1000', ID], 'takes a slot, a session id and a config dir'],
     [['probe', '1000', 'extra'], 'probe takes a slot'],
+    [['export', '1000'], 'export takes a slot and a session id'],
+    [['export', '1000', '../x'], 'the session id'],
     [['remove', '1000'], "unknown operation 'remove'"],
   ])('%p', (args, message) => {
     const { code, errors } = run(args);
