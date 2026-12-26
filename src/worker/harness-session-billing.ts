@@ -35,23 +35,21 @@
  * The baseline file is written by the kernel, but it lives on disk beside a
  * transcript the child wrote, so its contents are parsed as untrusted: any
  * value that is not a finite, non-negative number makes the whole baseline
- * absent. A cost may also be null, for a result that reported none.
+ * absent.
  */
 
-import { parseCost } from './call-cost';
 import { claudeResultBreakdown } from './harness-events-claude';
 
 const CLASSES = ['inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens'] as const;
 type TokenClass = (typeof CLASSES)[number];
 
 /** One model's billed totals. */
-export type ModelTotals = Record<TokenClass, number> & { costUSD: number | null };
+export type ModelTotals = Record<TokenClass, number> & { costUSD: number };
 
 /** What the kernel has billed so far for one stored session. */
 export interface SessionBaseline {
   sessionId: string;
-  /** Null when the last result reported no cost (issue #235): the token totals still count. */
-  totalCostUsd: number | null;
+  totalCostUsd: number;
   modelUsage: Record<string, ModelTotals>;
 }
 
@@ -83,18 +81,18 @@ export function zeroBaseline(sessionId: string): SessionBaseline {
 /**
  * The baseline a result message sets: its reported totals. A result with no
  * `modelUsage` is billed from its per-turn `usage`, which is not cumulative,
- * so its baseline has no model entries. Undefined when `modelUsage` is present
- * and malformed. A class an entry leaves out counts as 0. A cost that is
- * missing is null: the token totals are still what has been billed.
+ * so its baseline has no model entries. Undefined when `total_cost_usd` is not
+ * a count or `modelUsage` is present and malformed; a class or cost an entry
+ * leaves out counts as 0.
  */
 export function baselineFromResult(sessionId: string, result: unknown): SessionBaseline | undefined {
-  if (!isObject(result)) return undefined;
+  if (!isObject(result) || !isCount(result.total_cost_usd)) return undefined;
   if (result.modelUsage !== undefined && !isObject(result.modelUsage)) return undefined;
   const modelUsage = modelMap<ModelTotals>();
   for (const [model, entry] of Object.entries(result.modelUsage ?? {})) {
     if (!isObject(entry)) return undefined;
-    const totals = { costUSD: parseCost(entry.costUSD) } as ModelTotals;
-    for (const key of CLASSES) {
+    const totals = { costUSD: 0 } as ModelTotals;
+    for (const key of [...CLASSES, 'costUSD'] as const) {
       const v = entry[key];
       if (v === undefined) totals[key] = 0;
       else if (isCount(v)) totals[key] = v;
@@ -102,13 +100,13 @@ export function baselineFromResult(sessionId: string, result: unknown): SessionB
     }
     modelUsage[model] = totals;
   }
-  return { sessionId, totalCostUsd: parseCost(result.total_cost_usd), modelUsage };
+  return { sessionId, totalCostUsd: result.total_cost_usd, modelUsage };
 }
 
 /**
  * Parse a stored baseline for `sessionId`. Undefined for anything malformed:
  * not JSON, another session's id, or any value that is not a finite,
- * non-negative number (or, for a cost, null).
+ * non-negative number.
  */
 export function parseSessionBaseline(text: string | undefined, sessionId: string): SessionBaseline | undefined {
   if (text === undefined) return undefined;
@@ -119,10 +117,6 @@ export function parseSessionBaseline(text: string | undefined, sessionId: string
     return undefined;
   }
   if (!isObject(raw) || raw.sessionId !== sessionId) return undefined;
-  // The kernel writes each cost as a count or null, so anything else means the file is not its own.
-  const badCost = (v: unknown): boolean => v !== null && !isCount(v);
-  if (badCost(raw.totalCostUsd)) return undefined;
-  if (isObject(raw.modelUsage) && Object.values(raw.modelUsage).some((m) => isObject(m) && badCost(m.costUSD))) return undefined;
   return baselineFromResult(sessionId, { total_cost_usd: raw.totalCostUsd, modelUsage: raw.modelUsage });
 }
 
@@ -130,29 +124,24 @@ export function serializeSessionBaseline(baseline: SessionBaseline): string {
   return `${JSON.stringify(baseline)}\n`;
 }
 
-/** What a cost total grew by, or null when either figure is unknown. */
-function costSince(reported: unknown, billed: number | null): number | null {
-  const now = parseCost(reported);
-  return now === null || billed === null ? null : Math.max(0, now - billed);
-}
-
 /**
  * The result message with `modelUsage` and `total_cost_usd` replaced by what
  * this call adds over `baseline`: per model entry and class, current minus
  * baseline, floored at 0. An entry absent from the baseline bills in full; an
- * entry only in the baseline bills nothing. A cost unknown on either side is
- * null, because the difference is unknown. Other fields are left as they are.
+ * entry only in the baseline bills nothing. Other fields are left as they are.
  */
 export function billSinceBaseline(result: Json, baseline: SessionBaseline): Json {
   const out: Json = { ...result };
-  out.total_cost_usd = costSince(result.total_cost_usd, baseline.totalCostUsd);
+  if (typeof result.total_cost_usd === 'number') {
+    out.total_cost_usd = Math.max(0, result.total_cost_usd - baseline.totalCostUsd);
+  }
   if (isObject(result.modelUsage)) {
     const modelUsage = modelMap<unknown>();
     for (const [model, entry] of Object.entries(result.modelUsage)) {
       if (!isObject(entry)) continue;
       const base = own(baseline.modelUsage, model);
-      const billed: Json = { ...entry, costUSD: costSince(entry.costUSD, base === undefined ? 0 : base.costUSD) };
-      for (const key of CLASSES) {
+      const billed: Json = { ...entry };
+      for (const key of [...CLASSES, 'costUSD'] as const) {
         if (typeof entry[key] === 'number') billed[key] = Math.max(0, entry[key] - (base?.[key] ?? 0));
       }
       modelUsage[model] = billed;
@@ -165,21 +154,19 @@ export function billSinceBaseline(result: Json, baseline: SessionBaseline): Json
 /**
  * Whether `result` reports less than `baseline` holds: a lower `total_cost_usd`,
  * a model entry of the baseline that is absent or not an object, or any class
- * or cost of such an entry below the baseline's. A token class that is not a
- * number counts as 0; a cost that either side does not have is not compared.
- * Totals from an untampered session never decrease, so this means the totals
- * were restored from a transcript that no longer matches what was billed.
+ * or cost of such an entry below the baseline's. A value that is not a number
+ * counts as 0. Totals from an untampered session never decrease, so this means
+ * the totals were restored from a transcript that no longer matches what was
+ * billed.
  */
 export function totalsWentBackwards(result: Json, baseline: SessionBaseline): boolean {
   const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
-  const costFell = (now: unknown, then: number | null): boolean => then !== null && (parseCost(now) ?? then) < then;
-  if (costFell(result.total_cost_usd, baseline.totalCostUsd)) return true;
+  if (num(result.total_cost_usd) < baseline.totalCostUsd) return true;
   const reported = isObject(result.modelUsage) ? result.modelUsage : {};
   for (const [model, base] of Object.entries(baseline.modelUsage)) {
     const entry = Object.hasOwn(reported, model) ? reported[model] : undefined;
     if (!isObject(entry)) return true;
-    if (costFell(entry.costUSD, base.costUSD)) return true;
-    for (const key of CLASSES) if (num(entry[key]) < base[key]) return true;
+    for (const key of [...CLASSES, 'costUSD'] as const) if (num(entry[key]) < base[key]) return true;
   }
   return false;
 }
@@ -259,7 +246,7 @@ export class OwnRequestUsage {
     const reported = claudeResultBreakdown(result);
     const reportedTokens =
       reported === undefined ? 0 : CLASSES.reduce((acc, c) => acc + reported[c], 0);
-    const reportedCost = parseCost(result.total_cost_usd);
+    const reportedCost = isCount(result.total_cost_usd) ? result.total_cost_usd : null;
     // With no usable token breakdown there is no share to scale by, so the cost is unknown (issue #235). Billing the whole
     // reported total instead would charge the earlier calls of the session again, which is the defect the
     // baseline exists to prevent; the estimate is already journaled as `session-baseline-missing`.

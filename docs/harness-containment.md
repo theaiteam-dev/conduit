@@ -1086,11 +1086,8 @@ call's difference includes what the interrupted turn spent. A resumed call with 
 baseline journals `lifecycle session-baseline-missing` and is billed its own requests (each
 assistant message's usage, once per request), which leaves out the side-task requests only
 `modelUsage` reports; its cost is the reported total scaled by its share of the reported
-tokens, or unknown when the result has no token breakdown to scale by. A result that
-reports tokens and no cost still sets the baseline for tokens. The cost of that call and of
-the next one is then recorded as unknown, because the difference between the two totals
-cannot be worked out. The returned usage, the budget folds and the journaled usage event all
-get the billed figure. The baseline never enters the child's config dir.
+tokens, or unknown when the result has no token breakdown to scale by. The returned usage, the budget folds and the journaled usage event all get the
+billed figure. The baseline never enters the child's config dir.
 
 The CLI restores a session's totals on `--resume` from a cost entry it writes into the
 transcript, and the transcript is the child's: a child that rewrites or truncates it

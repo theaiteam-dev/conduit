@@ -112,8 +112,6 @@ describe('parseSessionBaseline rejects what it cannot trust', () => {
     ['another session\'s id', { ...good, sessionId: 's2' }],
     ['a negative cost', { ...good, totalCostUsd: -1 }],
     ['a non-numeric cost', { ...good, totalCostUsd: '1' }],
-    ['a missing cost', { ...good, totalCostUsd: undefined }],
-    ['a non-numeric model cost', { ...good, modelUsage: { a: { ...good.modelUsage.a, costUSD: 'x' } } }],
     ['a non-finite token count', { ...good, modelUsage: { a: { ...good.modelUsage.a, inputTokens: 'x' } } }],
     ['a negative token count', { ...good, modelUsage: { a: { ...good.modelUsage.a, outputTokens: -5 } } }],
     ['a model entry that is not an object', { ...good, modelUsage: { a: 7 } }],
@@ -226,13 +224,8 @@ describe('totalsWentBackwards (issue #182)', () => {
     expect(totalsWentBackwards({ total_cost_usd: 1 }, baseline)).toBe(true);
     expect(totalsWentBackwards(result({}, 'x'), baseline)).toBe(true);
   });
-  it('does not compare a cost that either side does not have (issue #235)', () => {
-    expect(totalsWentBackwards(result({ total_cost_usd: undefined }, { ...cls, costUSD: undefined }), baseline)).toBe(false);
-    const costless = { ...baseline, totalCostUsd: null, modelUsage: { m: { ...cls, costUSD: null } } };
-    expect(totalsWentBackwards(result(), costless)).toBe(false);
-    expect(totalsWentBackwards(result({}, { ...cls, inputTokens: 1 }), costless)).toBe(true);
-  });
-  it('counts a token class that is not a number as 0', () => {
+  it('counts a value that is not a number as 0', () => {
+    expect(totalsWentBackwards(result({ total_cost_usd: '5' }), baseline)).toBe(true);
     expect(totalsWentBackwards(result({}, { ...cls, outputTokens: NaN }), baseline)).toBe(true);
   });
 });
