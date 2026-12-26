@@ -73,6 +73,8 @@ export interface LawLiteConfig {
    * spawn is made exactly as before.
    */
   keepSwitchCaps?: boolean;
+  /** Issue #230: the open, locked host lock file. The command inherits it; the caller closes its own copy. */
+  hostLockFd?: number;
   /** The ambient-set operations for keepSwitchCaps. Injected by tests; defaults to prctl through libc. */
   ambientOps?: AmbientCapabilityOps;
 }
@@ -222,10 +224,12 @@ export function deterministicCardEnv(reworkCount: number, attempt: number): Reco
  * Spawn the (possibly cgroup-wrapped) command argv. Split out so the caller
  * can remove an already-created cgroup when the spawn itself throws.
  */
-function spawnCommand(argv: string[], cwd: string | undefined, env: Record<string, string | undefined> | undefined) {
+function spawnCommand(
+  argv: string[], cwd: string | undefined, env: Record<string, string | undefined> | undefined, hostLockFd: number | undefined,
+) {
   return Bun.spawn(argv, {
-    stdout: 'pipe',
-    stderr: 'pipe',
+    // The fourth entry is HOST_LOCK_CHILD_FD: the command inherits the lock (issue #230).
+    stdio: hostLockFd === undefined ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe', hostLockFd],
     // setsid(): the child becomes its own session/process-group leader, so
     // `-proc.pid` addresses the whole group (grandchildren included) below.
     // Under cgroup containment the wrapper shell execs the command, so the
@@ -288,7 +292,7 @@ export async function runDeterministic(
 
   let proc: ReturnType<typeof spawnCommand>;
   try {
-    const spawn = () => spawnCommand(contained.argv, config.cwd, env);
+    const spawn = () => spawnCommand(contained.argv, config.cwd, env, config.hostLockFd);
     // Issue #191: Bun.spawn creates the child before it returns, from this
     // thread, so the child copies the raised ambient set. The raise, the spawn
     // and the lower are one synchronous call: no other spawn can run inside it.

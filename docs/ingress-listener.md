@@ -216,9 +216,16 @@ After the first SIGTERM or SIGINT the listener:
    launches the events and resumes the answered runs.
 3. **Waits for its live runs**, up to the limit. At the start and once a minute it logs
    each run's id, flow and running stations.
-4. **Does not wait for a run that only waits on a rate limit.** When every unfinished card
-   is behind a provider's limit, or depends on one that is, the run has no work to lose.
-   The listener ends it, and the next start resumes it once the limit has passed.
+4. **Does not wait for a run that only waits on a rate limit or a host lock.** When every
+   unfinished card is behind a provider's limit, waits for a
+   [host lock](./single-host-concurrency.md#one-heavy-command-at-a-time-on-a-host), or
+   depends on a card that does, the run has no work to lose. The listener ends it, and the
+   next start resumes it. The wait for a host lock, and its `wait_seconds`, start again, with what is
+   left of the run's [wall clock](#the-budget-of-an-automatic-resume). Each
+   such restart counts as an interrupted resume, and three without progress stop the
+   automatic recovery, as in [Crash recovery](#crash-recovery). When the wait ends in the
+   moment before the listener ends the run, the work that just started is interrupted, like
+   that of any run ended here.
 5. **Exits 0** when there is nothing left to wait for. When time runs out it lists the
    runs still going, ends them and exits 0. It gives them and their subflow children up
    to 5 seconds to stop their commands, and logs what has not exited by then. The next start resumes them, subject to the checks in
@@ -861,7 +868,7 @@ spent.
 | | Counted | Not counted |
 |---|---|---|
 | Tokens | Everything in the run's journal since the allowance began, with [cache weights](../adr/0014-cache-weighted-token-budgets.md). | A harness call that was killed. It leaves no journal row ([#201](https://github.com/theaiteam-dev/conduit/issues/201)), so the total is a lower bound. |
-| Wall clock | The time a driver ran the engine, including time it waited for a rate limit. | Time with no driver: after a crash, while the run is parked, and while a card waits for a person after the driver has exited. |
+| Wall clock | The time a driver ran the engine, including time it waited for a rate limit or a host lock. | Time with no driver: after a crash, while the run is parked, and while a card waits for a person after the driver has exited. |
 
 **What a killed driver can lose.** The driver saves its time every 5 seconds,
 when it exits, and on SIGTERM. A SIGKILL or a power loss therefore loses at most
@@ -882,7 +889,10 @@ soonest reset comes at or after the run's wall-clock deadline, the run parks at
 once.
 It does not wait for the deadline, so the resume after the reset still has the
 rest of the wall clock. A reset before the deadline is waited out by the driver,
-and that time counts.
+and that time counts. A run that also has a card waiting for a
+[host lock](./single-host-concurrency.md#one-heavy-command-at-a-time-on-a-host)
+does not park, because the lock can free at any time. It keeps trying until the
+wall clock ends.
 
 **Older runs.** State databases from before schema version 16 did not save the
 time a run was driven. It counts as zero, so an unfinished run starts with its

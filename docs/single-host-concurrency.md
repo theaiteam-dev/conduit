@@ -58,6 +58,75 @@ The lease check reads PID liveness and `/proc/<pid>/stat` on the same host
 as the holder. If it cannot prove a reboot and either start time is missing,
 a live PID protects the lease. This includes leases recorded before schema v12.
 
+## One heavy command at a time on a host
+
+Two flows that each use most of the machine, such as two video renders, should not run their
+heavy commands together, even when they have different state DBs or run in different
+containers. Give both stations a host lock with the same name:
+
+```yaml
+  - id: render
+    worker:
+      kind: deterministic
+      command: bun
+      args: [run, render.ts]
+      timeout_seconds: 3600
+      host_lock: { name: heavy-render, wait_seconds: 14400 }
+```
+
+Set `CONDUIT_HOST_LOCK_DIR` to a folder that every engine on the host can write to. The lock is
+`<folder>/heavy-render.lock`. Containers share it by mounting the same host folder:
+
+```bash
+# Owned by the user the engine runs as in the image.
+sudo install -d -o "$(docker run --rm --entrypoint id conduit-engine -u)" /srv/conduit-locks
+
+docker run -v /srv/conduit-locks:/locks -e CONDUIT_HOST_LOCK_DIR=/locks ... conduit-engine run /flow/a.yaml ...
+docker run -v /srv/conduit-locks:/locks -e CONDUIT_HOST_LOCK_DIR=/locks ... conduit-engine run /flow/b.yaml ...
+```
+
+Do not use a world-writable folder with the sticky bit, such as `/tmp`. There Linux
+(`fs.protected_regular`) can refuse to open a file that another user created when the open may also
+create it, which is how `/usr/bin/flock` opens the lock file. Engines that run as different users
+need a folder they can all write to, for example through a shared group. The lock file itself only
+has to be readable.
+
+Any user who can open the lock file can hold it for as long as they like, which is also what lets
+`flock` take part. On a host with users you do not trust, close the folder to
+them: `install -d -m 0750 -o <user> ...` when every engine runs as one user, or
+`install -d -m 0770 -g <group> ...` with a group that only the engines' users are in.
+
+The folder must be a real mount of a local host folder. A folder inside each container's own
+filesystem is a different folder in each, and then nothing is shared.
+
+What to expect:
+
+- **A waiting card costs nothing.** It stays `ready`, uses no worker slot and spends no attempt,
+  and the run's other cards continue. `timeout_seconds` covers the command only. The wait counts
+  toward the run's `wall_clock_minutes`, so set that above the longest wait plus the work.
+  Resumes the listener starts [share that time](./ingress-listener.md#the-budget-of-an-automatic-resume).
+- **A run with a waiting card does not park.** When its other cards wait for a provider's rate
+  limit, the engine keeps trying for the lock until the wall clock ends, and then the run stops
+  with `budget_exceeded`. Set `wait_seconds` if a person should hear about a long wait earlier.
+- **`wait_seconds` limits the wait.** When it runs out the card is held with the cause
+  [`host_lock_timeout`](./run-json.md#why-a-card-stopped). Without it the card waits as long as
+  the run may. A resumed run starts the wait again.
+- **`conduit run status` shows who waits**, and for which lock. The `<station>.host-lock` span in
+  the journal records how long the wait was.
+- **The lock lasts as long as the command**, also when the engine is killed. The command holds the
+  open lock file on descriptor 3. A background process the command leaves behind keeps it too.
+  With [cgroup containment](./harness-containment.md) the engine ends those processes with the
+  command.
+- **`flock` works with it.** To keep a cron job or a manual command out of the way, wrap it:
+  `flock /srv/conduit-locks/heavy-render.lock ./backup.sh`.
+- **Never delete the lock file.** A program that opened the old file and one that creates a new
+  one would each hold a lock of their own.
+
+There is no order among waiters: each engine tries about once a second and the first to find the
+lock free takes it. It needs Linux. `conduit run` and `conduit resume` refuse to start a flow with
+a host lock when the folder is unset, missing or not writable, and `conduit doctor <flow.yaml>`
+reports it. The rules are in [SPEC §4](../SPEC.md).
+
 ## What you still own
 
 Conduit doesn't queue or bound run dispatch for you. As the integrator:

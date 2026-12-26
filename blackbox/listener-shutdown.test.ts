@@ -318,6 +318,34 @@ echo '${JSON.stringify(answered)}'
   expect(alerts()).toEqual([]);
 }, TIMEOUT_MS);
 
+recoveryTest("it does not wait for a run that waits for a host lock, which resumes after the restart (#230)", async () => {
+  scratch = mkdtempSync(join(tmpdir(), "conduit-bb-lock-"));
+  const holder = Bun.spawn(["flock", join(scratch, "gpu.lock"), "sh", "-c", "echo held; read -r _"], { stdin: "pipe", stdout: "pipe" });
+  try {
+    await holder.stdout.getReader().read();
+    await start(60, {
+      env: { CONDUIT_HOST_LOCK_DIR: scratch },
+      webhookFlow: flow.replace("args: [slow.ts]", "args: [slow.ts], host_lock: { name: gpu }"),
+    });
+    const { run_id: id } = await deliver("first");
+    await h.waitFor(async () => (await status(id)).includes("waits for host lock 'gpu' at station 'slow'"));
+    const run = h.spawns.runInvocations()[0]!.pid;
+    h.signalListener("SIGTERM");
+    expect(await exits(8_000)).toBe(0);
+    expect(h.listenerStderr()).toContain(`not waiting for run ${id}`);
+    expect(alive(run)).toBe(false);
+
+    await h.restartListener();
+    holder.stdin.end();
+    release();
+    await complete(id);
+    expect(lines("slow")).toHaveLength(1);
+    expect(alerts()).toEqual([]);
+  } finally {
+    holder.kill();
+  }
+}, TIMEOUT_MS);
+
 test("a human reply during the wait is saved, and the next start resumes its run", async () => {
   await start(60);
   await h.sendSignedEvent({

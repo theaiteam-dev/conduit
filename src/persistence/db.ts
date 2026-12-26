@@ -1323,6 +1323,10 @@ export interface ConduitDB {
    * Use this instead of getJournalSpans when cross-run isolation is required.
    */
   getJournalSpansForRun(runId: string, cardId?: string): StoredJournalSpan[];
+  /** The newest span with one of `names` that a card has at a station and attempt, or null (issue #230). */
+  getLatestJournalSpan(
+    runId: string, cardId: string, station: string, attempt: number, names: readonly string[],
+  ): { name: string; attributes: Record<string, unknown> } | null;
   /**
    * Total journaled token/cost spend for an entire run (the original multi-flow engine work): a parent
    * flow attributes a subflow child's spend into its own budgets from this.
@@ -2199,6 +2203,17 @@ class ConduitDBImpl implements ConduitDB {
       cacheReadInputTokens: row.cache_read_input_tokens,
       cacheCreationInputTokens: row.cache_creation_input_tokens,
     }));
+  }
+
+  getLatestJournalSpan(runId: string, cardId: string, station: string, attempt: number, names: readonly string[]) {
+    const row = this.journalDb
+      .prepare(
+        `SELECT name, attributes_json FROM journal
+         WHERE run_id = ? AND card_id = ? AND station = ? AND attempt = ? AND name IN (${names.map(() => '?').join(', ')})
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(runId, cardId, station, attempt, ...names) as { name: string; attributes_json: string } | null;
+    return row === null ? null : { name: row.name, attributes: parseColumn(cardId, 'attributes_json', row.attributes_json) as Record<string, unknown> };
   }
 
   getJournalSpansForRun(runId: string, cardId?: string): StoredJournalSpan[] {

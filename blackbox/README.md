@@ -23,10 +23,15 @@ user or CI consumer actually sees, not internal implementation details.
   during a run with `--concurrency 2` and checks that the workers still run the
   flow from run start. It also checks that `conduit resume` uses the current
   file (#240).
+- `host-lock.test.ts` runs two flows with their own state databases that share
+  a `worker.host_lock` (#230), at `--concurrency` 1 and 2: their commands never
+  overlap, `flock(1)` takes part, a SIGKILL of the kernel keeps the lock until
+  the command ends, a wait past `wait_seconds` or a symlinked lock file holds
+  the card, and a missing folder refuses the run. It needs `flock`.
 - `listener-shutdown.test.ts` sends real signals to a listener with
   `shutdown_grace_seconds` during a run: the run finishes, an event and a human
   reply sent meanwhile are handled by the next start, and the time limit, a
-  second signal, Ctrl-C, a rate-limited run and no run each end the wait as
+  second signal, Ctrl-C, a rate-limited run, a run waiting for a host lock and no run each end the wait as
   documented (#223).
 - `golden-journey.test.ts` — the FR-1 golden Studio journey (WI-679): signed
   Slack event → real `conduit run` → HITL rank ask → Socket Mode reply →

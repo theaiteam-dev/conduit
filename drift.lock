@@ -8,7 +8,7 @@ sig = "590ee08aafd66b64"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/controller/executor.ts#runExecutor"
-sig = "297e8a33c304aeab"
+sig = "e2afa95e8ae7a7ff"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -38,7 +38,7 @@ sig = "f809423f1f3dabd4"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/cli/main.ts#cmdRun"
-sig = "2789eaa4aa7549c6"
+sig = "41906c24459e9490"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -59,6 +59,11 @@ sig = "f77a500a8734fc9e"
 doc = "SPEC.md"
 target = "src/controller/skip-when.ts#evaluateSkipWhen"
 sig = "ab2bcfcf7bc19f36"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/flow/load.ts#validateHostLock"
+sig = "f43892b3082ceea1"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -98,7 +103,7 @@ sig = "d67f3601f3072343"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/ingress/drain.ts#isOnlyWaiting"
-sig = "fc1a48470ddfc604"
+sig = "d25808f70536ad04"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -227,13 +232,18 @@ sig = "70e4c8e4fb1d5c1a"
 
 [[bindings]]
 doc = "SPEC.md"
+target = "src/worker/host-lock.ts#tryHostLock"
+sig = "c461368c55b16a13"
+
+[[bindings]]
+doc = "SPEC.md"
 target = "src/worker/integrity.ts#checkIntegrity"
 sig = "0ecc19b228398767"
 
 [[bindings]]
 doc = "SPEC.md"
 target = "src/worker/ipc-protocol.ts#StartWorkCommand"
-sig = "7a0a81506af4ea13"
+sig = "fc1bbef9d600e819"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -248,7 +258,7 @@ sig = "789d8a3c7b448ad9"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/worker/worker-entry.ts#makeRunStation"
-sig = "29ab0c6d3a6de5d6"
+sig = "77a4fc84bba79f40"
 
 [[bindings]]
 doc = "docs/agent-sdk-structured-output.md"
@@ -278,7 +288,7 @@ sig = "bd240b0922e20e22"
 [[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/ingress/drain.ts#drainRuns"
-sig = "35c9b5142f296673"
+sig = "832ba468a8c9d8f0"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"
@@ -328,7 +338,7 @@ sig = "10a931cd4d3ba8e7"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "2a56342f3f4f9616"
+sig = "ae2e6a596feb8abe"
 
 [[bindings]]
 doc = "docs/installation.md"
@@ -373,7 +383,7 @@ sig = "aa5cd83d94082911"
 [[bindings]]
 doc = "docs/run-json.md"
 target = "src/run/run-json.ts#buildRunStatus"
-sig = "41b3752cf464c91d"
+sig = "7d8a77ef8ac2b97e"
 
 [[bindings]]
 doc = "docs/run-json.md"
@@ -383,7 +393,7 @@ sig = "d8f01832bca89229"
 [[bindings]]
 doc = "docs/run-json.md"
 target = "src/run/stop-cause.ts#CardStopDetails"
-sig = "e99141ea1ed308de"
+sig = "9a3aa5fe353f8ab7"
 
 [[bindings]]
 doc = "docs/run-json.md"
@@ -394,3 +404,8 @@ sig = "ce65b929dfcb2851"
 doc = "docs/single-host-concurrency.md"
 target = "src/run/run-lock.ts#isLeaseHolderAlive"
 sig = "5fe4dde1c9c9ef72"
+
+[[bindings]]
+doc = "docs/single-host-concurrency.md"
+target = "src/worker/host-lock.ts#tryHostLock"
+sig = "c461368c55b16a13"
