@@ -61,6 +61,13 @@ historical context, not public releases or public repository history.
   `model-incompatible: Field "names" has 2 items, needs at least 3` (#228).
 - Model gate critics accept `check.critic.params` and an optional per-attempt
   `check.critic.timeout_ms` ([#170](https://github.com/theaiteam-dev/conduit/issues/170)).
+- `conduit-entry` in the engine image, a start script for `run_as` and cgroup
+  containment ([#233](https://github.com/theaiteam-dev/conduit/issues/233)).
+  Start the container as root with `--entrypoint conduit-entry`: it creates a
+  cgroup for the engine, becomes `conduit` with only the two capabilities
+  `run_as` needs, and leaves no root process behind. The default entrypoint is
+  unchanged. See
+  [Starting a container with `conduit-entry`](./docs/harness-containment.md#starting-a-container-with-conduit-entry).
 
 ### Changed
 

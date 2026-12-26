@@ -36,6 +36,11 @@ COPY --from=llexec /llexec /usr/local/bin/llexec
 # The init in ENTRYPOINT below (issue #233).
 COPY --from=llexec /tini /usr/local/bin/tini
 
+# The opt-in start script for run_as and cgroup containment (issue #233). Not
+# the default entrypoint: an operator selects it with --entrypoint and starts
+# the container as root.
+COPY --chmod=0755 container/conduit-entry /usr/local/bin/conduit-entry
+
 # Create a non-root system group and user for least-privilege execution.
 # All container processes run as `conduit` — never as root.
 RUN groupadd --system conduit && \

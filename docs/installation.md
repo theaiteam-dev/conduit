@@ -63,7 +63,8 @@ docker build -t conduit-engine:1.0.0 .
 > | `FROM oven/bun:1.3.11-slim` | Pinned Bun runtime, the image's base — see [§7](#7-bump-the-bun-version) to change it |
 > | `COPY --from=llexec /llexec /usr/local/bin/llexec` | The helper overlapped harness calls run under (reported by the `write-confinement` doctor probe) |
 > | Download of the static `tini` v0.19.0 release binary, `COPY --from=llexec /tini /usr/local/bin/tini` | The init that runs as PID 1. The Dockerfile pins the version and one SHA-256 per architecture (amd64 and arm64), and the build fails on a mismatch, on any other architecture, or if the binary does not run |
-> | Create `conduit` user/group | Least-privilege execution — the container never runs as root |
+> | `COPY container/conduit-entry /usr/local/bin/conduit-entry` | An optional start script for cgroup containment and `run_as`, used with `--entrypoint` ([how to use it](harness-containment.md#starting-a-container-with-conduit-entry)) |
+> | Create `conduit` user/group | Least-privilege execution — the container runs as `conduit` unless you start it as root for `conduit-entry` |
 > | `WORKDIR /app` | Relative paths such as `examples/branching/flow.yaml` resolve here |
 > | `COPY package.json bun.lock ./` + `bun install --omit=optional` | Dependency layer cached independently of source changes. Optional dependencies are skipped: they are the Agent SDK's bundled platform binaries, which the `agent-sdk` adapter does not use, and OpenTUI's native renderers. The renderer for the image's own platform is then installed on its own, because `conduit watch` needs it |
 > | `COPY . .` | Full source tree — `.dockerignore` strips secrets and state (see [§3](#3-run-a-single-container-engine)) |
@@ -94,6 +95,8 @@ container's process limit. `bun` does not do this, so the image runs `tini` as P
 
   `-s` lets `tini` collect processes when it is not PID 1. The relative path needs the
   image's working directory, `/app`.
+- **`run_as` or cgroup containment.** Do not write a start script for these. The image has
+  one: [`conduit-entry`](harness-containment.md#starting-a-container-with-conduit-entry).
 
 ---
 
