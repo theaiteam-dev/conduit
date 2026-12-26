@@ -13,7 +13,7 @@ sig = "2ff437dfb350dac9"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/persistence/db.ts#SCHEMA_VERSION"
-sig = "f1b4ce6296dc49f0"
+sig = "a0f2a3bf8e541543"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -144,6 +144,16 @@ sig = "bdab3ea9eea3f590"
 doc = "SPEC.md"
 target = "src/ingress/run-key.ts#resolveRunKey"
 sig = "a9588a9bd1008961"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/ingress/schedule.ts#parseSchedule"
+sig = "f12b1e731995d7e7"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/ingress/scheduler.ts#createScheduler"
+sig = "dd7d88db40ab3f14"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -313,7 +323,7 @@ sig = "76c0f77a7c4c4cbf"
 [[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/ingress/binding.ts#parseIngressBinding"
-sig = "bd240b0922e20e22"
+sig = "d1b9a71cca791a92"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"
@@ -347,6 +357,16 @@ sig = "cac9413b9b8f0090"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"
+target = "src/ingress/schedule.ts#parseSchedule"
+sig = "f12b1e731995d7e7"
+
+[[bindings]]
+doc = "docs/ingress-listener.md"
+target = "src/ingress/scheduler.ts#createScheduler"
+sig = "dd7d88db40ab3f14"
+
+[[bindings]]
+doc = "docs/ingress-listener.md"
 target = "src/run/run-allowance.ts#manualResumeGrant"
 sig = "8faf10f9b00e2e3e"
 
@@ -373,7 +393,7 @@ sig = "d700190944be8d82"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "cfe61845ef83a235"
+sig = "5cc15759268f6ae5"
 
 [[bindings]]
 doc = "docs/installation.md"

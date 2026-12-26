@@ -43,7 +43,7 @@ describe('run_key', () => {
       ],
     });
     expect(result.ok).toBe(true);
-    if (!result.ok) return;
+    if (!result.ok || result.binding.type === 'schedule') return;
     expect(result.binding.run_key).toEqual([
       { json_path: ['$.repository.id'] },
       { json_path: ['$.pull_request.number', '$.issue.number'] },
@@ -54,7 +54,7 @@ describe('run_key', () => {
   it('leaves run_key absent when not declared', () => {
     const result = parseIngressBinding(webhookBase);
     expect(result.ok).toBe(true);
-    if (!result.ok) return;
+    if (!result.ok || result.binding.type === 'schedule') return;
     expect('run_key' in result.binding).toBe(false);
     expect('when' in result.binding).toBe(false);
     expect('max_passes' in result.binding).toBe(false);
@@ -151,7 +151,7 @@ describe('when', () => {
       ],
     });
     expect(result.ok).toBe(true);
-    if (!result.ok) return;
+    if (!result.ok || result.binding.type === 'schedule') return;
     expect(result.binding.when).toEqual([
       { header: 'X-GitHub-Event', in: ['pull_request_review', 'issue_comment'] },
       { json_path: '$.action', not_in: ['deleted'] },
@@ -208,7 +208,7 @@ describe('max_passes', () => {
       max_passes: 10,
     });
     expect(result.ok).toBe(true);
-    if (!result.ok) return;
+    if (!result.ok || result.binding.type === 'schedule') return;
     expect(result.binding.max_passes).toBe(10);
   });
 

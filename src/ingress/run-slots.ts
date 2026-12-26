@@ -71,6 +71,8 @@ export interface RunSlots {
   inFlight(eventId: string): boolean;
   /** Number of runs currently in flight. */
   inFlightCount(): number;
+  /** Slots a launch could take now. 0 once the gate is closed. */
+  free(): number;
   /** Is a slot held for this run, under any slot id? */
   holdsRun(runId: string): boolean;
   /** Every held slot, with its run id when known. */
@@ -139,6 +141,9 @@ export function createRunSlots(options: RunSlotsOptions = {}): RunSlots {
     },
     inFlightCount(): number {
       return inFlightIds.size;
+    },
+    free(): number {
+      return closed ? 0 : Math.max(0, capacity - inFlightIds.size);
     },
     holdsRun(runId: string): boolean {
       return [...inFlightIds.values()].includes(runId);

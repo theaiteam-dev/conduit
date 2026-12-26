@@ -1,14 +1,14 @@
 # Ingress Listener
 
-The ingress listener is a long-lived process that accepts external events (webhook POST requests, Slack messages) and spawns deterministic conduit runs. It is separate from the per-run kernel—no model calls, no tick loop, just reception and forwarding.
+The ingress listener is a long-lived process that accepts external events (webhook POST requests, Slack messages), runs flows on a [schedule](#scheduled-flows-type-schedule), and spawns deterministic conduit runs. It is separate from the per-run kernel—no model calls, no tick loop, just reception and forwarding.
 
 ## Overview
 
 ### What it solves
 
-Conduit flows run in response to external triggers (a GitHub webhook, a Slack message, a scheduled event from a queue). The listener:
+Conduit flows run in response to external triggers (a GitHub webhook, a Slack message, a set time). The listener:
 
-1. **Receives events** from multiple sources (webhook, Slack)
+1. **Receives events** from multiple sources (webhook, Slack, its own schedules)
 2. **Authenticates them** (signature verification, shared secret)
 3. **Deduplicates them** exactly-once—a retry of the same event never spawns two runs
 4. **Recovers from crashes** before launch and resumes interrupted runs after launch
@@ -101,6 +101,7 @@ accepted work as failed. Generic providers (GitHub, Stripe) time out after
   6. Start HTTP server (webhook and Slack Events API adapters), only when a
      served binding needs one; 127.0.0.1 unless --bind names another address
   7. Open Socket Mode connections for socket-transport Slack bindings
+  8. Start the schedules: run a missed set time, and poll once per poll flow
     ↓
 [Idle]
   - Accept events
@@ -237,8 +238,8 @@ shutdown_grace_seconds: 3600   # default 0: exit at once
 
 After the first SIGTERM or SIGINT the listener:
 
-1. **Starts nothing new**: no launch, re-drive, resume or keyed pass, including from a
-   sweep that was already running.
+1. **Starts nothing new**: no launch, re-drive, resume, keyed pass, scheduled run or
+   poll, including from a sweep that was already running. A running poll script is killed.
 2. **Keeps accepting events.** An event is saved as `accepted` and answered `queued`, as
    when every run slot is busy. A Slack reply to a question is saved too. The next start
    launches the events and resumes the answered runs.
@@ -302,8 +303,8 @@ resumes them, as without the setting.
 The listener starts an HTTP server only when a served flow has a binding that
 receives events over inbound HTTP: a `webhook` binding, or a `slack` binding on
 the Events API transport (`transport: events`, the default). When every served
-binding is Slack Socket Mode (`transport: socket`), it opens no port at all:
-Socket Mode is outbound-only. A flow quarantined at boot does not count.
+binding is Slack Socket Mode (`transport: socket`) or a schedule, it opens no port
+at all: Socket Mode is outbound-only, and a schedule receives nothing. A flow quarantined at boot does not count.
 
 When the server starts, it binds `127.0.0.1` on port 3000 by default. Change
 the port with `--port <n>` and the address with `--bind <addr>`:
@@ -321,7 +322,7 @@ conduit listen --manifest engine.yaml --port 8080 --bind 0.0.0.0
 The startup log line states which case applied:
 
 ```
-conduit listen: no HTTP listener (every served binding uses Slack Socket Mode)
+conduit listen: no HTTP listener (no served flow receives events over HTTP)
 conduit listen: serving ingress on http://127.0.0.1:8080 (loopback only by default; pass --bind 0.0.0.0 to accept connections from other hosts)
 conduit listen: serving ingress on http://0.0.0.0:8080 (--bind 0.0.0.0)
 ```
@@ -345,7 +346,7 @@ receives webhooks or Slack Events API requests must pass `--bind 0.0.0.0`, and
 the host side of the port mapping then decides who can reach it: publish it on
 the host's loopback (`-p 127.0.0.1:8080:8080`) when a reverse proxy on the same
 host terminates TLS. `docker-compose.operator.yml` passes `--bind 0.0.0.0` for
-this reason. A Socket-Mode-only container needs neither `--bind` nor a published
+this reason. A container with only Socket Mode and schedule bindings needs neither `--bind` nor a published
 port.
 
 Before #44 the server always started and always bound `0.0.0.0`. See the
@@ -567,8 +568,9 @@ channels:
   ordered parts, so two flows keyed on the same subject never share a run.
   Leave out anything that changes as the flow works (a head SHA, for a flow
   that pushes).
-- `run_key`, `when`, and `max_passes` are webhook-only. On a slack or cli
-  binding they fail boot (`RUN_KEY_UNSUPPORTED_TYPE`, `WHEN_UNSUPPORTED_TYPE`,
+- `when` is webhook-only. `run_key` and `max_passes` also work on a
+  [poll](#poll-for-work-with-a-script). On a slack or cli binding all three
+  fail boot (`RUN_KEY_UNSUPPORTED_TYPE`, `WHEN_UNSUPPORTED_TYPE`,
   `INVALID_MAX_PASSES`). `max_passes` also requires `run_key`.
 - A keyed binding's `substrate` may not name `run_key`, `pass`, `events` or
   `events_truncated` (`RESERVED_SUBSTRATE_FIELD`): the listener stamps all
@@ -645,6 +647,173 @@ run has not used (a reused id holds the parent with `child_id_collision`).
 Per-run keyed state (key, `max_passes`, pending event, alert flag) is kept in
 the `ingress_keyed_runs` table, and which pass consumed each event in
 `run_pass_events`.
+
+### Scheduled flows (`type: schedule`)
+
+A flow with a `schedule` binding is started by the listener itself. It either
+runs at set times, or polls: at set times the listener runs a script, and
+starts one run for each new item the script prints. The listener must be
+running for either to happen, and `conduit run <flow>` still runs the flow by
+hand.
+
+`cron` has five fields (minute, hour, day of month, month, day of week) or is one
+of `@hourly`, `@daily`, `@midnight`, `@weekly`, `@monthly`, `@yearly` and
+`@annually`. When a pattern limits both the day of month and the day of week, a
+day that matches either one counts, as in other cron programs. `timezone` is
+required and is an IANA name such as `America/New_York`.
+
+`conduit listen --validate` prints the next three times of each scheduled flow in
+its own timezone, and the listener prints the next one when it starts. It opens
+no HTTP port for these flows.
+
+#### Run at a set time
+
+```yaml
+channels:
+  ingress:
+    type: schedule
+    cron: "30 7 * * *"
+    timezone: America/New_York
+```
+
+The run's input is an event like any other, with the body
+`{ "scheduled_for": "2026-01-15T12:30:00Z" }`, in UTC. Use that time, not the
+clock, to decide which day a report covers, because a run can start late. A
+[`substrate`](#substrate-mapping-optional) mapping can read it as
+`$.body.scheduled_for`.
+
+- **The first start runs nothing.** The listener notes the time it first sees the
+  flow and runs only later times. A changed `cron` or `timezone` counts as a
+  first start.
+- **Times missed while the listener was down run once**, for the latest missed
+  time.
+- **When every run slot is busy** the run waits as `accepted`, like a webhook
+  event.
+- **When the flow's previous scheduled run has not ended**, the new one is skipped
+  and logged as `skipped_overlap`:
+
+| Previous scheduled run | New run |
+|---|---|
+| Queued, running, or parked behind a rate limit | Skipped |
+| Interrupted, and the listener will resume it | Skipped |
+| Its launch failed, and the listener will launch it again | Skipped |
+| Holding a card for a person | Starts |
+| Halted, for example on its budget, or its automatic recovery stopped | Starts |
+| Finished | Starts |
+
+Whether an interrupted run still blocks depends on the listener's
+[automatic recovery](#crash-recovery). A resume gets only what is left of the
+run's [budget](#the-budget-of-an-automatic-resume). Once the budget is spent, or
+three resumes made no progress, recovery stops and the next scheduled time runs.
+A run started by hand does not block a scheduled one.
+
+#### Poll for work with a script
+
+```yaml
+max_concurrent_runs: 1          # in the engine manifest
+```
+
+```yaml
+security:
+  bash: { allow: [bun] }        # must include the poll command
+channels:
+  ingress:
+    type: schedule
+    cron: "*/15 * * * *"
+    timezone: America/New_York
+    poll: { command: bun, args: [sweep.ts], timeout_seconds: 60 }
+    event_id: { from: json_path, path: $.id }
+    # optional
+    run_key: [{ json_path: $.repo }, { json_path: $.number }]
+    max_passes: 10
+    substrate: { repo: $.body.repo, number: $.body.number }
+```
+
+The script prints a JSON array of objects to stdout, the most important item
+first, and its logs to stderr. An empty array means there is no work.
+
+```json
+[{ "id": "acme/site#12@3f2c", "repo": "acme/site", "number": 12 }]
+```
+
+- **Each new item starts one run**, in the order printed, while run slots are
+  free. The item is the event body. Items that find no free slot are not saved.
+  When a slot frees, the script runs again and decides afresh what comes first.
+  With one slot, a poll that prints A, B and C starts A. If the script prints D,
+  B and C when A has ended, D is next.
+- **An item's id is remembered for good**, also across restarts. An item with a
+  known id is left alone, whatever happened to its run. Put what makes the work
+  new into the id, such as a commit or a date. **An id that changes on every
+  poll starts new runs without end**, because a poll follows each run that frees
+  a slot. `event_id: { from: content_hash }` uses the whole item, so an item
+  with a changing field, such as the current time, is new every time.
+- **Without a run limit the flow does not load** (`POLL_NEEDS_RUN_LIMIT`). Set
+  `max_concurrent_runs`, `--max-concurrent-runs` or `CONDUIT_MAX_CONCURRENT_RUNS`.
+- **When the script runs.** At each `cron` time, once when the listener starts,
+  and when a slot frees after an earlier poll left items behind. It does not start while every slot is
+  busy, and one flow never runs two polls at once. Saved work, such as a queued
+  webhook, takes a free slot before a poll does. When several flows wait, the
+  one that has waited longest polls first. A webhook can take the last slot
+  while a script runs. The items are then left for the next poll.
+- **How the script runs.** In the flow's project root, also when the flow uses
+  `workspace: per_run`, with the same rules as a deterministic station: the
+  command must be in `security.bash.allow`, no shell syntax, and its processes
+  are killed at the timeout (default 60 seconds). It gets the flow's
+  [settings](#run-settings-per-flow-settings) as `CONDUIT_SETTING_<NAME>`, with
+  the values a run started by the listener gets. What it writes to stderr is
+  shown only when it fails.
+- **`run_key` and `max_passes`** work as for a [webhook](#one-run-per-subject-run_key),
+  with one difference: while the item's run is in flight, parked or waiting for a
+  person, the item is left unsaved instead of joining a pending pass. A later poll
+  finds it again and starts the next pass. An item that the run refuses, for
+  example at `max_passes`, is saved as refused and not tried again.
+- **An item without a usable id** (a non-empty string or a number, at most 512
+  characters) is skipped and logged as `rejected_malformed`. One without a run
+  key is logged as `rejected_run_key`. The other items still start.
+
+**When a poll fails.** A non-zero exit, a timeout, more than 1 MiB on stdout or
+anything other than an array of objects is a failed poll, and so is a script that
+could not start. It starts no runs, is logged as `poll_failed`, and runs again at
+its next time. The flow's channel gets one alert at the first failure and one when
+the poll works again, also when the listener restarts in between. A successful poll
+that starts nothing is not logged. The `ingress_schedules` table in the state
+database shows when each poll last ran, its result and the number of items.
+
+#### When the clocks change
+
+| Hour field | Example | Clocks go forward | Clocks go back |
+|---|---|---|---|
+| Names hours | `30 2 * * *` | A time that does not exist runs at the first minute after the gap, once | A time that happens twice runs the first time only |
+| Starts with `*` | `*/15 * * * *` | Runs at every matching minute that exists | Runs in both of the repeated hours |
+
+#### Stopping the listener
+
+On SIGTERM or SIGINT the listener starts no scheduled run and no poll, and kills
+a poll script that is running, with or without
+[`shutdown_grace_seconds`](#stopping-the-listener-shutdown_grace_seconds). The
+script must therefore be safe to stop at any point. The next start polls again and
+catches up on a missed set time.
+
+#### Load errors
+
+`conduit explain`, `conduit run` and `conduit listen` all report these, except
+`POLL_NEEDS_RUN_LIMIT`, which only the listener can check. With a manifest, only
+the flow at fault is quarantined.
+
+| Code | Cause |
+|---|---|
+| `INVALID_CRON` | `cron` is missing, does not parse, or never matches a date |
+| `INVALID_TIMEZONE` | `timezone` is missing or not an IANA name |
+| `INVALID_POLL` | `poll` has a bad field, a `timeout_seconds` that is not a positive whole number, shell syntax, or a command outside `security.bash.allow` |
+| `MISSING_EVENT_ID_SOURCE`, `INVALID_EVENT_ID_SOURCE` | A poll without `event_id`, or one that is not `json_path` or `content_hash` |
+| `INVALID_RUN_KEY`, `INVALID_MAX_PASSES`, `RESERVED_SUBSTRATE_FIELD` | As for a webhook |
+| `SCHEDULE_FIELD_WITHOUT_POLL` | `event_id`, `run_key` or `max_passes` without `poll` |
+| `SCHEDULE_UNSUPPORTED_FIELD` | `route`, `auth`, `when`, `channel`, `transport`, `app_token_env`, or an id or key read from a header |
+| `SCHEDULE_FIELD_UNSUPPORTED_TYPE` | `cron`, `timezone` or `poll` on another binding type |
+| `POLL_NEEDS_RUN_LIMIT` | A poll and no limit on concurrent runs |
+
+A flow has one ingress and one `cron`. For a flow that also needs a webhook or a
+second schedule, list two flow files.
 
 ## The durability ledger
 
@@ -818,7 +987,7 @@ A row at `spawn_attempts=2` is re-drivable once; after re-drive it becomes `spaw
 Append-only journal of all event outcomes. Columns:
 
 - `id` (INTEGER, PRIMARY KEY AUTOINCREMENT)
-- `source` (TEXT): `'webhook' | 'slack' | ...`
+- `source` (TEXT): `'webhook' | 'slack' | ...`, or the flow's name for a scheduled flow
 - `event_id` (TEXT, nullable)
 - `outcome` (TEXT): One of:
   - `'accepted'` — Event accepted, spawned run
@@ -837,6 +1006,8 @@ Append-only journal of all event outcomes. Columns:
   - `'run_not_appendable'`: A keyed run stopped with unfinished cards outside automatic recovery
   - `'pass_failed'`: A keyed pass ran and concluded unsuccessfully (its cards are in `done` or `scrap`); the event stays `spawned` and the run takes its next pass
   - `'already_applied'`: A re-drive found that a pass already consumed the event (`run_pass_events`); the event is marked `spawned` and not launched again
+  - `'skipped_overlap'`: A set time passed while the flow's previous scheduled run had not ended; the reason names that run
+  - `'poll_failed'`: A poll script failed and started nothing; the reason says how
   - `'sweep_error'`: A re-drive sweep hit an error, usually a storage error such as `SQLITE_FULL`. With an event id, that row threw and the sweep went on to the next row; with a null event id, the sweep could not read its snapshot. Written only when the journal still accepts the write
 - `reason` (TEXT, nullable): Human-readable reason
 - `attributes_json` (TEXT, nullable): Event attributes (secret-filtered)
@@ -1057,6 +1228,8 @@ The ingress listener is tested at three levels:
    - `event-id.test.ts`: Header/json_path/content_hash derivation
    - `envelope.test.ts`: Deterministic envelope building, secret filtering
    - `spawn.test.ts`: Accept-dedup-spawn orchestration
+   - `schedule.test.ts`: Cron times, both clock changes, timezones
+   - `scheduler.test.ts`: Missed times, overlap, polls, alerts, with a fake clock
    - `recovery.test.ts`: Bounded re-drive, attempt caps
    - `webhook.test.ts`: Signature verification, fail-closed auth
    - `slack-events.test.ts`: Request signing, 3s ack window
@@ -1093,6 +1266,25 @@ conduit listen --flows intake=flow.yaml --global-alert-channel '#alerts'
 
 The listener is **optional**—CLI seeding still works. A flow can be triggered either way.
 
+### From a systemd timer or cron job
+
+1. Add the `schedule` binding. A script that looked for work and called
+   `conduit run` per item becomes the poll script: print the items instead of
+   starting the runs, and drop its own list of finished items.
+2. Copy the timezone. A systemd timer and a cron job use the host's timezone
+   unless told otherwise, and Conduit always needs one named. `OnCalendar=*-*-* 07:30`
+   is `cron: "30 7 * * *"`.
+3. Check the times with `conduit listen --validate`, and add the flow to the
+   listener's allowlist.
+4. Disable the timer (`systemctl disable --now <name>.timer`) **before** you
+   restart the listener. A run started by the timer has another run id, so with
+   both active the work is done twice.
+5. The first poll sees every item the script prints as new, also those the old
+   job already handled. Let the script leave them out.
+
+A set time behaves like a timer with `Persistent=true`: after downtime it runs
+once. It does not run at the first start.
+
 ### Database migrations
 
 The ingress listener adds:
@@ -1110,6 +1302,8 @@ The ingress listener adds:
   hold what a run's [current allowance](#the-budget-of-an-automatic-resume) has used.
 - Schema v17 adds `run_settings`, the [setting values](#run-settings-per-flow-settings)
   each pass started with. A run from before it gets its values on its next resume.
+- Schema v18 adds `ingress_schedules`: per scheduled flow, the last set time that was
+  handled, the last poll and its result, and whether the poll is failing.
 
 Migrations are idempotent and additive:
 

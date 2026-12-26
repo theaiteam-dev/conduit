@@ -84,7 +84,7 @@ export function parseColumn(cardId: string, column: string, raw: string): unknow
 // Schema version — stored as PRAGMA user_version on the state DB.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 17;
+export const SCHEMA_VERSION = 18;
 
 export const DEFAULT_RUN_ID = 'default';
 
@@ -922,7 +922,12 @@ export type IngressOutcome =
   // Issue #47: a re-drive sweep hit an error, a storage error in practice.
   // With an event id, that row threw and the sweep moved on; without one, the sweep
   // could not read its snapshot. Written only when the journal accepts it.
-  | 'sweep_error';
+  | 'sweep_error'
+  // Issue #219. 'skipped_overlap': a set time came while the flow's previous
+  // scheduled run was still queued, running or parked. 'poll_failed': a poll
+  // script failed, so its poll started nothing.
+  | 'skipped_overlap'
+  | 'poll_failed';
 
 export interface IngressLogInput {
   source: string;
@@ -981,6 +986,8 @@ const VALID_INGRESS_OUTCOMES: ReadonlySet<string> = new Set<IngressOutcome>([
   'pass_failed',
   'already_applied',
   'sweep_error',
+  'skipped_overlap',
+  'poll_failed',
 ]);
 
 // ---------------------------------------------------------------------------
@@ -3037,7 +3044,7 @@ export function openConduitDB({
     needsV12ToV13Migration = true;
   } else if (user_version === 12) {
     needsV12ToV13Migration = true;
-  } else if (user_version !== 13 && user_version !== 14 && user_version !== 15 && user_version !== 16 && user_version !== SCHEMA_VERSION) {
+  } else if (user_version < 13 || user_version > SCHEMA_VERSION) {
     stateDb.close();
     throw new SchemaMismatchError(stateSchemaMismatchMessage(stateDbPath, user_version));
   }
@@ -3401,6 +3408,15 @@ export function openConduitDB({
     CREATE TABLE IF NOT EXISTS run_settings (
       run_id TEXT NOT NULL, pass INTEGER NOT NULL, settings_json TEXT NOT NULL,
       PRIMARY KEY (run_id, pass)
+    )
+  `);
+
+  // v18 (issue #219): one row per flow with a schedule binding, written by src/ingress/scheduler.ts. Times are unix
+  // milliseconds. last_due_at is NULL for a poll, which does not catch up on missed times.
+  stateDb.exec(`
+    CREATE TABLE IF NOT EXISTS ingress_schedules (
+      flow_id TEXT PRIMARY KEY, cron TEXT NOT NULL, timezone TEXT NOT NULL, last_due_at INTEGER,
+      last_poll_at INTEGER, last_poll_outcome TEXT, last_poll_items INTEGER, poll_failing INTEGER NOT NULL DEFAULT 0
     )
   `);
 

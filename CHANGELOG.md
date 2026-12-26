@@ -33,6 +33,18 @@ historical context, not public releases or public repository history.
 
 ### Added
 
+- Scheduled ingress ([#219](https://github.com/theaiteam-dev/conduit/issues/219)):
+  a flow with `channels.ingress.type: schedule` is started by `conduit listen`
+  at set times (`cron` and `timezone`). With `poll:` the listener runs a script
+  at those times and starts one run for each new item it prints, in the
+  script's order and only while run slots are free. Times missed while the
+  listener was down run once, and a set time is skipped while the flow's
+  previous scheduled run has not ended. A failing poll alerts once, and once
+  when it works again. `conduit listen --validate` prints the next three times.
+  A listener that serves only schedules opens no HTTP port. New
+  `ingress_log` outcomes: `skipped_overlap` and `poll_failed`. The state
+  database moves to schema version 18. See [Scheduled
+  flows](./docs/ingress-listener.md#scheduled-flows-type-schedule).
 - Run settings ([#220](https://github.com/theaiteam-dev/conduit/issues/220)): a
   flow declares typed values under `settings:` and uses them as
   `${settings.name}` for models, timeouts, model parameters, rework caps and

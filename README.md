@@ -192,7 +192,7 @@ prices across 131 runs, attributed per station in the journal.
 ### Also Included
 
 Per-station model choice, fan-out and fan-in with a concurrency cap, Slack
-selection and webhook ingress, and Docker packaging. See
+selection, webhook and scheduled ingress, and Docker packaging. See
 [What You Can Build](#what-you-can-build) and [How It Works](#how-it-works).
 
 ## How Much Code a Flow Takes
@@ -360,7 +360,7 @@ conduit/
 │   ├── quality/           # gates, rework, and rank QC
 │   ├── control/           # budgets, watchdog, andon
 │   ├── channels/          # Slack egress
-│   ├── ingress/           # webhook and Slack adapters
+│   ├── ingress/           # webhook and Slack adapters, schedules
 │   ├── packaging/         # Docker engine image and compose stacks
 │   └── cli/               # run, resume, doctor, journal, reply, listen, build, explain
 ├── blackbox/              # black-box suite: spawns the shipped binary, no src/ imports

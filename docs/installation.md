@@ -380,9 +380,9 @@ docker compose -f docker-compose.operator.yml run --rm kernel
 > HTTP server to `127.0.0.1` unless `--bind` names another address, and a
 > published port does not reach a container's loopback. Without the flag the
 > listener starts but `8080:8080` connects to nothing. To keep the port off the
-> network, restrict the host side instead: `"127.0.0.1:8080:8080"`. A flow whose
-> ingress is Slack Socket Mode only starts no HTTP server, so it needs neither
-> `--bind` nor a `ports:` entry. See
+> network, restrict the host side instead: `"127.0.0.1:8080:8080"`. A listener whose
+> flows use only Slack Socket Mode or a [schedule](./ingress-listener.md#scheduled-flows-type-schedule)
+> starts no HTTP server, so it needs neither `--bind` nor a `ports:` entry. See
 > [HTTP server: when it starts and where it binds](./ingress-listener.md#http-server-when-it-starts-and-where-it-binds---port---bind).
 
 ---

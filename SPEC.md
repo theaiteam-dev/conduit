@@ -853,7 +853,8 @@ hold the subject's whole history. Keying is **fail-closed**: a part that does no
 to a non-empty scalar refuses the event, with no fallback key. An optional `when` list
 (ANDed `header`/`json_path` conditions testing `in`, `not_in`, or `present`) drops
 deliveries the flow does not want before they are accepted; `max_passes` bounds how many
-passes the listener admits. All three are webhook-only and validated at boot.
+passes the listener admits. `when` is webhook-only, `run_key` and `max_passes` also work on a
+poll (below), and all are validated at boot.
 
 A pass is a kernel operation, `conduit run --append-pass`: it seeds a fresh entry card
 (`entry-<run>-p<N>`, `N` derived from the cards table) into a run whose previous pass
@@ -902,6 +903,40 @@ events, `events_truncated` is true and the flow must fetch what it needs. The li
 `--pass-event`, and before launching any event it checks `run_pass_events`: an event a pass
 already consumed is marked spawned and logged `already_applied`, never launched again,
 even when the listener lost that pass's exit.
+
+**Scheduled ingress (`type: schedule`).** The listener is also the clock. A schedule
+binding has one five-field `cron` and a required IANA `timezone`, and starts runs through
+the same accept path, run id, launch cap and re-drive as a delivery. It opens no HTTP port.
+
+*Clock changes.* When the hour field names hours, a time that does not exist runs once at
+the first minute after the gap, and a time that occurs twice runs the first time only. An
+hour field that starts with `*` is an interval: it runs at every real minute whose local
+time matches, so it keeps its pace through both changes.
+
+*Set times.* Without `poll`, each due time is one event, `schedule:<flow>:<time in UTC>`,
+with the body `{ "scheduled_for": <time> }`. Save the last handled time per flow
+(`ingress_schedules`, §11). For a flow seen first, or with a changed `cron` or `timezone`,
+record the current time and run nothing earlier. Of several missed times run only the
+latest. When the flow's previous scheduled run is queued, live, parked, or will still be
+launched again or resumed by the listener, skip the time and log `skipped_overlap`. A
+held run, a halted run and one whose recovery stopped do not block, because they wait for
+a person. With every slot busy the event waits as `accepted`.
+
+*Polls.* With `poll`, a due time runs a script that prints a JSON array of objects, most
+important first. Run it as a deterministic station's command: allowlist, no shell,
+timeout, cgroup kill, and the flow's settings as `CONDUIT_SETTING_*`. Each item with a new
+id becomes an event and a run **only while a slot is free**. Never save an item that
+cannot start, because the next poll decides the order again. A flow that left items polls
+again when a slot frees, after saved work and longest-waiting flow first. Do not start a
+script while every slot is busy, or two for one flow. A poll also runs when the listener
+starts. The binding needs a limit on concurrent runs. An id is remembered for good. A
+keyed item (`run_key`) whose run cannot take a pass yet is left unsaved, not coalesced. A
+non-zero exit, a timeout, more than 1 MiB of output, output of another shape or a script
+that cannot start is a failed poll: it starts nothing, is logged `poll_failed`, and never
+stops the listener. Alert on the first failure in a row and on recovery, across restarts.
+A successful poll that starts nothing writes no log row.
+
+On shutdown start no scheduled run or poll, and kill a running poll script.
 
 **Interrupted runs.** At startup and after every launch sweep, the listener
 resumes due parks and then interrupted runs before draining pending passes.
@@ -999,7 +1034,7 @@ listener records that stop and sends the alert.
 **Shutdown.** `shutdown_grace_seconds` in the engine manifest is how long the first
 SIGTERM or SIGINT waits for live runs. The default, 0, exits at once. Above 0, close the
 run slot gate before the signal handler returns. Every launch must hold a slot, so
-nothing starts afterwards: no accepted event, re-drive, keyed pass or resume, not even a
+nothing starts afterwards: no accepted event, re-drive, scheduled run, keyed pass or resume, not even a
 human reply, which otherwise skips a full pool. Check this at the seams that start a
 process, so a start path that takes no slot fails at any time. Keep accepting events as
 `accepted` and answer `queued`; waiting is not a launch attempt. Keep a human selection
@@ -1021,7 +1056,7 @@ own session, so a terminal's Ctrl-C reaches only the listener.
 
 ```yaml
 channels:
-  ingress: { type: cli }                      # cli | slack | webhook (manual for MVP)
+  ingress: { type: cli }                      # cli | slack | webhook | schedule
   egress:
     - type: slack
       target: "#campaigns"
@@ -1790,6 +1825,7 @@ write-lock contention at batch scale (rev-1 M1).
 | `subflow_holds` | child run and attempt that a held parent must recheck |
 | `ingress_events` | ingress dedup log and launch ledger, keyed on `event_id` — prevents a listener restart from re-triggering billed runs (§4A). Each row also carries `spawn_state` (`accepted`, `spawned`, `failed`; for keyed runs, `coalesced` into a pending pass or `refused`), `spawn_attempts`, and the attribution the re-drive relaunches from (`flow_id`, `flow_path`, `run_id`, `substrate_json`). Only `accepted` and `failed` rows below the launch cap can retry a launch. For seeded runs with a dead recorded holder, `spawned` and `failed` events use the separate resume limit (§4A, Interrupted runs). |
 | `ingress_keyed_runs` | per-run state for a `run_key` ingress binding: the subject key, `max_passes`, the pending event, and the alert-once flag, so a pending pass survives a listener restart (§4A) |
+| `ingress_schedules` | per scheduled flow: its `cron` and `timezone`, the last set time handled, the last poll with its outcome and item count, and whether the poll is failing (§4A) |
 | `run_pass_events` | which pass of a run consumed each ingress event, written by the kernel with the pass's entry card, so no event is launched twice and a pass lists every event it covers (§4A) |
 
 **Journal DB (append-only, high-volume, separate file/WAL):**

@@ -13,7 +13,9 @@
  *       transport: 'socket'           — requires `app_token_env` (outbound wss;
  *                                       the connection is the auth, so `auth` is optional)
  *   - cli     : requires neither route nor auth (local ingress)
- *   - all     : `event_id` source present and well-formed
+ *   - schedule: requires `cron` and `timezone`; `poll` adds a script, and then
+ *               `event_id` too (issue #219)
+ *   - all others: `event_id` source present and well-formed
  *
  * Stable error codes (pinned by src/ingress/binding.test.ts):
  *   UNKNOWN_INGRESS_TYPE | MISSING_WEBHOOK_ROUTE | MISSING_AUTH |
@@ -24,7 +26,13 @@
  * Subject identity (issue #36, webhook only; pinned by binding-run-key.test.ts):
  *   INVALID_RUN_KEY | RUN_KEY_UNSUPPORTED_TYPE | INVALID_WHEN |
  *   WHEN_UNSUPPORTED_TYPE | INVALID_MAX_PASSES | RESERVED_SUBSTRATE_FIELD
+ *
+ * Schedules (issue #219; pinned by binding-schedule.test.ts):
+ *   INVALID_CRON | INVALID_TIMEZONE | INVALID_POLL | SCHEDULE_FIELD_WITHOUT_POLL |
+ *   SCHEDULE_UNSUPPORTED_FIELD | SCHEDULE_FIELD_UNSUPPORTED_TYPE
  */
+import { describeUnsafeToken, unsafeCommandTokens } from '../worker/deterministic';
+import { parseSchedule, type Schedule } from './schedule';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -104,13 +112,33 @@ export interface IngressBinding {
   max_passes?: number;
 }
 
+/** The script of a poll binding, and how its items become events (issue #219). */
+export interface PollBinding {
+  command: string;
+  args: string[];
+  timeoutSeconds: number;
+  event_id: Extract<EventIdSource, { from: 'json_path' | 'content_hash' }>;
+  /** `json_path` parts only: an item has no headers. */
+  run_key?: RunKeyPart[];
+  max_passes?: number;
+}
+
+/** A flow the listener starts itself, at a set time or for each item a script prints (issue #219). */
+export interface ScheduleBinding {
+  type: 'schedule';
+  schedule: Schedule;
+  substrate?: Record<string, string>;
+  /** Absent: one run at each due time. */
+  poll?: PollBinding;
+}
+
 export interface FlowIngressDeclaration {
   flow: string;
   ingress: unknown;
 }
 
 export type ParseIngressBindingResult =
-  | { ok: true; binding: IngressBinding }
+  | { ok: true; binding: IngressBinding | ScheduleBinding }
   | { ok: false; error: IngressValidationError };
 
 export type ValidateIngressBindingsResult =
@@ -121,7 +149,7 @@ export type ValidateIngressBindingsResult =
 // Internal constants
 // ---------------------------------------------------------------------------
 
-const VALID_INGRESS_TYPES = ['webhook', 'slack', 'cli'] as const;
+const VALID_INGRESS_TYPES = ['webhook', 'slack', 'cli', 'schedule'] as const;
 const VALID_EVENT_ID_FROM = ['header', 'json_path', 'content_hash', 'require'] as const;
 const VALID_SLACK_TRANSPORTS = ['events', 'socket'] as const;
 
@@ -443,6 +471,116 @@ function validateAuthSecret(
   return null;
 }
 
+/** Fields that describe a delivery from outside, which a schedule does not have. */
+const DELIVERY_FIELDS = ['route', 'auth', 'when', 'channel', 'transport', 'app_token_env'] as const;
+const POLL_ONLY_FIELDS = ['event_id', 'run_key', 'max_passes'] as const;
+const SCHEDULE_FIELDS = ['cron', 'timezone', 'poll'] as const;
+const DEFAULT_POLL_TIMEOUT_SECONDS = 60;
+/** setTimeout's limit, 2^31 - 1 ms, in whole seconds. */
+const MAX_POLL_TIMEOUT_SECONDS = 2_147_483;
+
+function parseMaxPasses(value: unknown): number | IngressValidationError {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 1) return value;
+  return makeError('INVALID_MAX_PASSES', `'max_passes' must be a positive integer, got ${JSON.stringify(value)}`);
+}
+
+function reservedSubstrateError(substrate: Record<string, string> | undefined): IngressValidationError | null {
+  const reserved = RESERVED_KEYED_SUBSTRATE_FIELDS.filter((name) => substrate !== undefined && name in substrate);
+  if (reserved.length === 0) return null;
+  return makeError(
+    'RESERVED_SUBSTRATE_FIELD',
+    `substrate field(s) ${reserved.join(', ')} are reserved on a keyed binding: ` +
+      `the listener stamps them onto every keyed pass`,
+  );
+}
+
+function parsePollCommand(raw: unknown): Pick<PollBinding, 'command' | 'args' | 'timeoutSeconds'> | IngressValidationError {
+  const fail = (detail: string) => makeError('INVALID_POLL', `poll ${detail}`);
+  if (!isPlainObject(raw)) return fail(`must be a mapping with a 'command', got ${describeType(raw)}`);
+  const { command, args = [], timeout_seconds: timeoutSeconds = DEFAULT_POLL_TIMEOUT_SECONDS } = raw;
+  if (!isNonEmptyString(command)) return fail("needs a 'command' string");
+  if (!Array.isArray(args) || !args.every((arg) => typeof arg === 'string')) {
+    return fail("'args' must be a list of strings. Put a number or true/false in quotes");
+  }
+  const unsafe = unsafeCommandTokens({ command, args });
+  if (unsafe.length > 0) return fail(unsafe.map(describeUnsafeToken).join('; '));
+  if (typeof timeoutSeconds !== 'number' || !Number.isInteger(timeoutSeconds) ||
+      timeoutSeconds < 1 || timeoutSeconds > MAX_POLL_TIMEOUT_SECONDS) {
+    return fail(`'timeout_seconds' must be an integer from 1 to ${MAX_POLL_TIMEOUT_SECONDS}, got ${JSON.stringify(timeoutSeconds)}`);
+  }
+  return { command, args, timeoutSeconds };
+}
+
+function parsePollEventId(raw: unknown): PollBinding['event_id'] | IngressValidationError {
+  if (raw === undefined) {
+    return makeError('MISSING_EVENT_ID_SOURCE', "A schedule binding with 'poll' is missing the required 'event_id' field");
+  }
+  const source = parseEventIdSource(raw);
+  if (isValidationError(source)) return source;
+  if (source.from === 'header') {
+    return makeError('SCHEDULE_UNSUPPORTED_FIELD', "event_id cannot read a 'header': a poll item has none. Use json_path or content_hash");
+  }
+  if (source.from === 'require') {
+    return makeError('INVALID_EVENT_ID_SOURCE', "event_id of a poll must be from 'json_path' or 'content_hash'");
+  }
+  if (source.from === 'json_path' && !isRootedJsonPath(source.path)) {
+    return makeError('INVALID_EVENT_ID_SOURCE', `event_id 'path' must be rooted at '$.', got ${JSON.stringify(source.path)}`);
+  }
+  return source;
+}
+
+/** Parse a `type: schedule` binding (issue #219). */
+function parseScheduleBinding(r: Record<string, unknown>): ParseIngressBindingResult {
+  const fail = (error: IngressValidationError): ParseIngressBindingResult => ({ ok: false, error });
+  const present = (fields: readonly string[]) => fields.filter((name) => r[name] !== undefined);
+
+  const delivery = present(DELIVERY_FIELDS);
+  if (delivery.length > 0) {
+    return parseFailure('SCHEDULE_UNSUPPORTED_FIELD', `a schedule binding does not take: ${delivery.join(', ')}`);
+  }
+  const parsed = parseSchedule(r['cron'], r['timezone']);
+  if (!parsed.ok) return fail(parsed);
+
+  let substrate: Record<string, string> | undefined;
+  if (r['substrate'] !== undefined) {
+    const result = parseSubstrate(r['substrate']);
+    if (!result.ok) return fail(result.error);
+    substrate = result.value;
+  }
+  const binding: ScheduleBinding = {
+    type: 'schedule', schedule: parsed.schedule, ...(substrate !== undefined && { substrate }),
+  };
+  if (r['poll'] === undefined) {
+    const needsPoll = present(POLL_ONLY_FIELDS);
+    if (needsPoll.length === 0) return { ok: true, binding };
+    return parseFailure('SCHEDULE_FIELD_WITHOUT_POLL', `a schedule binding takes these only with 'poll': ${needsPoll.join(', ')}`);
+  }
+
+  const command = parsePollCommand(r['poll']);
+  if ('code' in command) return fail(command);
+  const eventId = parsePollEventId(r['event_id']);
+  if ('code' in eventId) return fail(eventId);
+  const poll: PollBinding = { ...command, event_id: eventId };
+
+  if (r['run_key'] !== undefined) {
+    const runKey = parseRunKey(r['run_key']);
+    if (!Array.isArray(runKey)) return fail(runKey);
+    if (runKey.some((part) => 'header' in part)) {
+      return parseFailure('SCHEDULE_UNSUPPORTED_FIELD', "run_key cannot read a 'header': a poll item has none. Use json_path parts");
+    }
+    const reserved = reservedSubstrateError(substrate);
+    if (reserved !== null) return fail(reserved);
+    poll.run_key = runKey;
+  }
+  if (r['max_passes'] !== undefined) {
+    if (poll.run_key === undefined) return parseFailure('INVALID_MAX_PASSES', `'max_passes' needs 'run_key'`);
+    const maxPasses = parseMaxPasses(r['max_passes']);
+    if (typeof maxPasses !== 'number') return fail(maxPasses);
+    poll.max_passes = maxPasses;
+  }
+  return { ok: true, binding: { ...binding, poll } };
+}
+
 // ---------------------------------------------------------------------------
 // Public functions
 // ---------------------------------------------------------------------------
@@ -475,7 +613,15 @@ export function parseIngressBinding(raw: unknown): ParseIngressBindingResult {
     );
   }
 
-  const validType = type as 'webhook' | 'slack' | 'cli';
+  if (type === 'schedule') return parseScheduleBinding(r);
+  const validType = type as IngressBinding['type'];
+  const scheduleOnly = SCHEDULE_FIELDS.filter((name) => r[name] !== undefined);
+  if (scheduleOnly.length > 0) {
+    return parseFailure(
+      'SCHEDULE_FIELD_UNSUPPORTED_TYPE',
+      `only a schedule binding takes: ${scheduleOnly.join(', ')}. This binding has type '${validType}'`,
+    );
+  }
 
   // Validate event_id — required for every binding type
   const rawEventId = r['event_id'];
@@ -571,31 +717,20 @@ export function parseIngressBinding(raw: unknown): ParseIngressBindingResult {
 
   let maxPasses: number | undefined;
   if (r['max_passes'] !== undefined) {
-    const value = r['max_passes'];
     if (validType !== 'webhook' || runKey === undefined) {
       return parseFailure(
         'INVALID_MAX_PASSES',
         `'max_passes' is only legal on a webhook binding that declares 'run_key'`,
       );
     }
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
-      return parseFailure(
-        'INVALID_MAX_PASSES',
-        `'max_passes' must be a positive integer, got ${JSON.stringify(value)}`,
-      );
-    }
-    maxPasses = value;
+    const parsed = parseMaxPasses(r['max_passes']);
+    if (typeof parsed !== 'number') return { ok: false, error: parsed };
+    maxPasses = parsed;
   }
 
-  if (runKey !== undefined && substrate !== undefined) {
-    const reserved = RESERVED_KEYED_SUBSTRATE_FIELDS.filter((name) => name in substrate!);
-    if (reserved.length > 0) {
-      return parseFailure(
-        'RESERVED_SUBSTRATE_FIELD',
-        `substrate field(s) ${reserved.join(', ')} are reserved on a keyed binding: ` +
-          `the listener stamps them onto every keyed pass`,
-      );
-    }
+  if (runKey !== undefined) {
+    const reserved = reservedSubstrateError(substrate);
+    if (reserved !== null) return { ok: false, error: reserved };
   }
 
   // Parse optional route (permissive here — type-specific requirement enforced by validateIngressBindings)
@@ -643,9 +778,6 @@ export function validateIngressBindings(
 ): ValidateIngressBindingsResult {
   const errors: IngressValidationError[] = [];
 
-  // Parsed bindings, kept for route-collision detection after per-binding checks
-  const successfulBindings: Array<{ flow: string; binding: IngressBinding }> = [];
-
   for (const decl of declarations) {
     const parseResult = parseIngressBinding(decl.ingress);
 
@@ -658,7 +790,6 @@ export function validateIngressBindings(
     }
 
     const { binding } = parseResult;
-    successfulBindings.push({ flow: decl.flow, binding });
 
     // Type-specific required-field checks (names the offending flow)
     if (binding.type === 'webhook') {

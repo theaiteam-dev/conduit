@@ -198,6 +198,19 @@ function decide(deps: KeyedRunDeps, keyed: KeyedRunRecord, beforeEventId: string
   return { kind: 'launch', pass };
 }
 
+/**
+ * Must a poll item for this subject wait (issue #219)? A poll prints its items
+ * again, so an item whose run is running, parked, held or already has a pass
+ * waiting is left unsaved and becomes a pass on a later poll. Everything else
+ * goes through routeKeyedEvent, as a webhook event does.
+ */
+export function keyedRunIsBusy(deps: KeyedRunDeps, runId: string): boolean {
+  const keyed = deps.db.getKeyedRun(runId);
+  if (keyed === null) return false;
+  if (keyed.pending_event_id !== null) return true;
+  return ['in_flight', 'parked', 'held'].includes(decide(deps, keyed, null).kind);
+}
+
 // ---------------------------------------------------------------------------
 // Bookkeeping
 // ---------------------------------------------------------------------------

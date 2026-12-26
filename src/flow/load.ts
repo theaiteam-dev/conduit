@@ -53,6 +53,7 @@ import type {
   HarnessSessionConfig,
   SettingType,
 } from '../types/kernel';
+import { parseIngressBinding } from '../ingress/binding';
 import { findCycleNodes } from './dag-utils';
 import { resolveSettings, substituteSettings, unknownSetting, SETTING_KEYS, typeText, type SettingsInput } from './settings';
 import { validateTokenWeights } from '../control/token-weights';
@@ -343,6 +344,9 @@ interface RawIngress {
   run_key?: { header?: unknown; json_path?: unknown }[];
   when?: { header?: unknown; json_path?: unknown; in?: unknown; not_in?: unknown; present?: unknown }[];
   max_passes?: unknown;
+  cron?: unknown;
+  timezone?: unknown;
+  poll?: { command?: unknown; args?: unknown; timeout_seconds?: unknown };
 }
 
 // A mapping has a required entry for every declared key, including optional
@@ -373,7 +377,8 @@ export const FLOW_KEYS = {
       type: true, route: true, channel: true, transport: true, app_token_env: true,
       auth: { type: true, secret_env: true },
       event_id: { from: true, name: true, path: true },
-      substrate: true, max_passes: true,
+      substrate: true, max_passes: true, cron: true, timezone: true,
+      poll: { command: true, args: true, timeout_seconds: true },
       run_key: { header: true, json_path: true },
       when: { header: true, json_path: true, in: true, not_in: true, present: true },
     },
@@ -953,6 +958,18 @@ function validateCheck(stationId: string, check: RawCheckConfig, errors: FlowVal
   }
 }
 
+/** A schedule binding (issue #219). Its poll script runs under the flow's own command allowlist. */
+function validateSchedule(yaml: RawYaml): FlowValidationError[] {
+  const parsed = parseIngressBinding(yaml.channels?.ingress);
+  if (!parsed.ok) return [{ code: parsed.error.code, message: `channels.ingress: ${parsed.error.message}` }];
+  const poll = parsed.binding.type === 'schedule' ? parsed.binding.poll : undefined;
+  if (poll === undefined || yaml.security?.bash?.allow?.includes(poll.command)) return [];
+  return [{
+    code: 'INVALID_POLL',
+    message: `channels.ingress: poll command '${poll.command}' is not in security.bash.allow`,
+  }];
+}
+
 function collectErrors(
   yaml: RawYaml,
   flowDir: string,
@@ -966,6 +983,9 @@ function collectErrors(
   const terminalLanes = new Set(yaml.terminal_lanes ?? []);
 
   validateProtections(yaml, errors);
+
+  // Issue #219. The listener checks the other ingress types when it starts.
+  if (yaml.channels?.ingress?.type === 'schedule') errors.push(...validateSchedule(yaml));
 
   // terminal_lanes, when explicitly declared, must be non-empty. A flow with no
   // terminal lanes has no exits (cards can never reach done/scrap/hold), and an

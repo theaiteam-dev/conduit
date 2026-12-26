@@ -129,6 +129,7 @@ import { socketDialOptions } from '../ingress/socket-proxy';
 import { verifySlackSignature, type HitlResumeSpawn } from '../ingress/adapters/slack-events';
 import type { SocketSeam } from '../ingress/adapters/slack-socket';
 import { parseIngressBinding } from '../ingress/binding';
+import { describeSchedule } from '../ingress/schedule';
 import { formatHarnessEvent } from '../worker/harness-events-journal';
 import type { StoredHarnessEvent, StoredJournalSpan } from '../persistence/db';
 
@@ -3037,7 +3038,7 @@ async function cmdWatch(argv: string[], deps: CliDeps): Promise<number> {
  * --port <n> / --bind <addr> (#44): the HTTP server listens on <addr>:<n>,
  * default 127.0.0.1:3000. It is started only when a served binding receives
  * events over inbound HTTP (a webhook route or a Slack Events API binding); a
- * Socket-Mode-only listener opens no port.
+ * listener with only Socket Mode and schedule bindings opens no port.
  */
 async function cmdListen(argv: string[], deps: CliDeps): Promise<number> {
   // ── Parse: listen [--flows <name=path>[...]] [--manifest <file>] [--validate]
@@ -3180,8 +3181,15 @@ async function cmdListen(argv: string[], deps: CliDeps): Promise<number> {
     return 1;
   }
 
+  const printSchedules = (times: number): void => {
+    for (const { flow, schedule, poll } of result.listener.schedules ?? []) {
+      deps.io.out(`conduit listen: flow '${flow}' ${poll ? 'polls' : 'runs'} on ${describeSchedule(schedule, Date.now(), times)}`);
+    }
+  };
+
   // ── --validate: strict dry boot, report, exit without serving ────────────
   if (validateOnly) {
+    printSchedules(3);
     deps.io.out(
       `conduit listen --validate: all ${Object.keys(allowlist).length} flow(s) valid`,
     );
@@ -3209,7 +3217,7 @@ async function cmdListen(argv: string[], deps: CliDeps): Promise<number> {
   // to the booted listener and blocks until SIGTERM/SIGINT. In unit tests the
   // serve seam is absent, so cmdListen returns immediately after a clean boot.
   //
-  // #44: no HTTP server when every served binding is Socket Mode, and loopback
+  // #44: no HTTP server when no served binding receives events over HTTP, and loopback
   // unless --bind names another address.
   const needsHttp = result.listener.needsHttp === true;
   if (!needsHttp && (bind !== undefined || portExplicit)) {
@@ -3223,6 +3231,7 @@ async function cmdListen(argv: string[], deps: CliDeps): Promise<number> {
       `conduit listen: ${ignoredFlags} ignored: no served binding needs an inbound HTTP port`,
     );
   }
+  printSchedules(1);
   if (deps.serve) {
     await deps.serve(result.listener, {
       http: needsHttp
@@ -4361,6 +4370,7 @@ function resolveIngressSecrets(
     if (!parsed.ok) continue;
 
     const { binding } = parsed;
+    if (binding.type === 'schedule') continue;
     if (binding.type === 'slack' && binding.transport !== 'socket') {
       hasSlackEventsBinding = true;
     }
@@ -4421,7 +4431,7 @@ async function serveListener(listener: Listener, opts: ServeOptions, io: CliIO, 
   const server = opts.http === null ? null : startIngressHttpServer(listener, opts.http);
 
   if (server === null || opts.http === null) {
-    io.out('conduit listen: no HTTP listener (every served binding uses Slack Socket Mode)');
+    io.out('conduit listen: no HTTP listener (no served flow receives events over HTTP)');
   } else {
     const host = opts.http.hostname.includes(':') ? `[${opts.http.hostname}]` : opts.http.hostname;
     const scope = opts.http.explicitBind

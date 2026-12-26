@@ -17,7 +17,7 @@ import { resolveJsonPath } from './json-path';
 /** The deriver accepts a binding whose event_id source MAY be absent —
  * "no declared source" is the smart-default trigger. */
 interface DeriveBinding {
-  type: 'webhook' | 'slack' | 'cli';
+  type: 'webhook' | 'slack' | 'cli' | 'schedule';
   event_id?: EventIdSource;
 }
 
