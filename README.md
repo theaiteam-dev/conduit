@@ -28,6 +28,7 @@ budgets:
   run:
     wall_clock_minutes: 25
     max_tokens: 2500000
+    max_cost_usd: 20               # as the provider reports it
   per_card:
     max_execution_attempts: 3      # 1 first try + 2 reworks
 

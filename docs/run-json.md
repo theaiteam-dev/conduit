@@ -138,7 +138,7 @@ as stored and are outside this promise.
 | `host_lock_waits[].since` | string | When it started to wait. |
 | `passes` | object | Whether the run can take another [pass](./installation.md#step-5--run-the-flow-with-conduit-run). |
 | `passes.last` | number | The number of the run's latest pass. 1 for a run that never took another, 0 for one with no pass. |
-| `passes.can_append` | boolean | Whether the run is in a state that `conduit run --append-pass` accepts. The token budget is not part of this: compare `budget.used` with `budget.max` in the usage object. |
+| `passes.can_append` | boolean | Whether the run is in a state that `conduit run --append-pass` accepts. The budgets are not part of this: in the usage object, compare `budget.used` with `budget.max`, and `totals.cost_usd` with `budget.max_cost_usd`. |
 | `passes.blocked_by` | string or null | Why not: `not_found`, `running`, `parked`, `held`, `unfinished`, `launch_failed`, `recovery_stopped` (the listener gave up resuming it) or `default_run` (the run without a `--run-id`, which takes no passes). |
 | `passes.detail` | string or null | The same in words. |
 | `settings` | array | The [run settings](../SPEC.md#run-settings-settings) the run's latest pass started with. Empty when the flow declares none, or when the run started before the state database was at schema version 17. |
@@ -241,8 +241,8 @@ budget with one scrapped card is `budget_exceeded`, and the card has its own cau
 |---|---|---|
 | `cards_stopped` | The engine had nothing left to do, and some cards are scrapped or held. Both numbers are 0 when the cards rest in terminal lanes of the flow's own. | `scrapped`, `held` |
 | `awaiting_human` | Every card not done is held for a person's choice, or waits on one that is. | `card_ids`, the held ones |
-| `rate_limited` | The run parked until a provider's rate limit clears. | `release_at`, and `budget` (`tokens` or `wall_clock`), the one that ended the wait |
-| `budget_exceeded` | The run went over `budgets.run`, or over what was left of it: by its parent run, by earlier passes, or by earlier drivers when [the listener resumed it](./ingress-listener.md#the-budget-of-an-automatic-resume). `limit` is then what was left. When the resume is refused because nothing was left, `limit` is the whole budget and `used` is what was spent since [the allowance began](./ingress-listener.md#the-budget-of-an-automatic-resume). | `budget` (`tokens` or `wall_clock`), `limit`, `used`: budget tokens or seconds |
+| `rate_limited` | The run parked until a provider's rate limit clears. | `release_at`, and `budget` (`tokens`, `cost` or `wall_clock`), the one that ended the wait |
+| `budget_exceeded` | The run went over `budgets.run`, or over what was left of it: by its parent run, by earlier passes, or by earlier drivers when [the listener resumed it](./ingress-listener.md#the-budget-of-an-automatic-resume). `limit` is then what was left. When the resume is refused because nothing was left, `limit` is the whole budget and `used` is what was spent since [the allowance began](./ingress-listener.md#the-budget-of-an-automatic-resume). | `budget` (`tokens`, `cost` or `wall_clock`), `limit`, `used`: budget tokens, dollars or seconds |
 | `stalled` | Unfinished cards were left with nothing the engine may do. | `blocking_reason`: `no_legal_action`, `hold_awaiting_human`, `dependency_scrapped`, `no_idle_worker`, or `unknown` when the liveness watchdog cannot tell |
 | `engine_error` | The engine threw. | `http_status`, only when a model gateway returned one |
 | `launch_failed` | The launch failed before a card was created. | none |
@@ -257,7 +257,7 @@ unfinished card; resume with: ...` in the text form of `run status`.
 {
   "schema": "conduit.run-usage/v1",
   "run_id": "job-1",
-  "budget": { "used": 5000, "max": 6000, "raw": 14800 },
+  "budget": { "used": 5000, "max": 6000, "raw": 14800, "max_cost_usd": 20 },
   "totals": { "calls": 4, "...": "the same fields as a row, from calls down" },
   "rows": [
     {
@@ -275,10 +275,11 @@ fields from `calls` down, over all rows.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `budget` | object | The run token budget, child runs included. |
+| `budget` | object | The run's token budget and its cost cap, child runs included. |
 | `budget.used` | number or null | Tokens counted against the run budget, with [cache weights](../adr/0014-cache-weighted-token-budgets.md) applied, rounded up. Null when the flow file cannot be read, because the weights come from it. |
 | `budget.max` | number or null | The flow's `budgets.run.max_tokens` as the file says now. Null when the file cannot be read or sets none. |
 | `budget.raw` | number | Input and output tokens without weights. |
+| `budget.max_cost_usd` | number or null | The flow's `budgets.run.max_cost_usd`, in dollars, as the file says now. Null when the file cannot be read or sets none. The spend to compare it with is `totals.cost_usd`. |
 | `rows[].run_id` | string | The run that made the calls. A subflow's calls have the child run's id. |
 | `rows[].station` | string | The station. |
 | `rows[].span` | string | The kind of call: `transform`, `harness`, `harness-critic` and so on. |

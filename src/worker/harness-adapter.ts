@@ -364,6 +364,12 @@ export interface HarnessAdapter {
    */
   canExpressTools?(tools: readonly string[]): boolean;
   /**
+   * Whether a call with this station model has a cost (issue #236): false for
+   * an adapter that never reports one, unless the model the call would use is
+   * free. Absent means the adapter reports costs.
+   */
+  reportsCost?(stationModel: string | undefined): boolean;
+  /**
    * The adapter's configured default model (WI-589), e.g. from
    * CONDUIT_HARNESS_<NAME>_MODEL. Read by the executor to compute the
    * effective model (`station.model ?? adapter default`) threaded into both
@@ -486,6 +492,8 @@ export interface HarnessAdapterDefinition {
   serviceLogin?(name: string): string | undefined;
   /** Per-list expressibility passthrough (the original per-list tool-expression work) — see HarnessAdapter.canExpressTools. */
   canExpressTools?(tools: readonly string[]): boolean;
+  /** Cost passthrough (issue #236), see HarnessAdapter.reportsCost. */
+  reportsCost?(stationModel: string | undefined): boolean;
   readonly envAllowlist: readonly string[];
   readonly command: string | undefined;
   /**
@@ -646,6 +654,9 @@ export function buildHarnessDefinitionRegistry(
     if (identityAdapter.canExpressTools !== undefined) {
       definition.canExpressTools = (tools) => identityAdapter.canExpressTools!(tools);
     }
+    if (identityAdapter.reportsCost !== undefined) {
+      definition.reportsCost = (model) => identityAdapter.reportsCost!(model);
+    }
     if (identityAdapter.resolveAgentDefinition !== undefined) {
       definition.resolveAgentDefinition = (agent) => identityAdapter.resolveAgentDefinition!(agent);
     }
@@ -727,6 +738,7 @@ export function bindHarnessDefinitionsForIntrospection(
         ...(def.canExpressTools !== undefined
           ? { canExpressTools: (tools: readonly string[]) => def.canExpressTools!(tools) }
           : {}),
+        ...(def.reportsCost !== undefined && { reportsCost: (model: string | undefined) => def.reportsCost!(model) }),
         // Load-time validation resolves a station's named agent (issue #28).
         ...(def.resolveAgentDefinition !== undefined
           ? { resolveAgentDefinition: (agent: string) => def.resolveAgentDefinition!(agent) }

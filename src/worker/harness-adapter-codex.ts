@@ -276,6 +276,8 @@ export function createCodexHarnessAdapter(config: CodexHarnessAdapterConfig): Ha
       return tools.length === 0 || planCodexSandbox(tools) !== null;
     },
     model: config.model,
+    // Issue #236: Codex reports no cost, so only a free model has one.
+    reportsCost: (stationModel) => callCost(null, stationModel ?? config.model, config.freeModels) !== null,
     // Issue #181: the runner switches users; the child gets the target user's HOME, so codex reads that
     // user's ~/.codex, or an allowlisted OPENAI_API_KEY / CODEX_API_KEY.
     canRunAs: true,

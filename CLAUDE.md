@@ -133,6 +133,8 @@ Some kernel modules are **fully implemented and unit-tested but not yet called b
 
 **Unknown cost** (issue #235, SPEC §11). A call's cost is a number or null, never a stand-in 0. `worker/call-cost.ts` reads a provider's figure (`parseCost`, `parseCostHeader`) and applies `CONDUIT_FREE_MODELS` (`callCost`); every adapter goes through it. `run/run-cost.ts` is the one place that adds up cost: `runCost` over `leafRows`, and `addCost`/`spanCost` for a caller that already holds spans. Its `CostTotal` has the reported dollars and the number of calls with no figure, so do not sum `cost_usd` anywhere else or print the dollars without the count. A subflow span carries its child's count as `attributes.calls_without_cost`. Rows from before #235 hold 0 for both cases and count as 0.
 
+**Cost cap** (issue #236, `budgets.run.max_cost_usd`, SPEC §8) is wired into the loader, `runExecutor` and the CLI. `runExecutor` keeps `costSpent` beside `tokensSpent`, and `foldCost` is the only thing that adds to it: `trackingAdapter` and `foldHarnessUsage` call it for the usage they fold, `executeSubflowStation` for a child's report minus `deductedCostUsd`, and each maker, park and critic branch with unknown usage calls it with null, which triggers the one warning. A station checks every run budget through `BudgetGate.check`; do not call `checkConsumptionAndon` with a subset of the figures. Cost follows the token rules in `admitAppendPass`, `cmdResume` (`runs.cost_before_allowance`, schema v18) and `buildProductionDeps`' subflow driver, and `--budget-cost-usd` carries a parent's remainder to its child. Dollars have no weights, so there is no cost counterpart to `callerBudgets`. The loader's `validateCostReporting` asks `HarnessAdapter.reportsCost`; a new adapter that never reports a cost must implement it.
+
 **Typed stop causes** (issues #217 and #208, SPEC §3 "Stop causes") are wired into `runExecutor` and the CLI. `src/run/stop-cause.ts` holds every code and its `detail` type. `escalateToHold`, `scrapCardDirect` and a `terminal` `appendCardLog` take a `CardStopCause` as a required argument, `advanceCard` does not accept the `scrap` lane, and `runExecutor` returns `RunStopCause | null` from every exit of its loop. Do not add an `unknown` code or a default: a new stop gets a code that fits it, or a new code with a row in `docs/run-json.md` and a case in `stop-causes.test.ts`, whose table does not compile without one. SQL that scraps or holds a card, or that takes it back out, must write or clear `cards.stop_cause_json` in the same statement. Read a card's current cause from that column, not from `card_log`, and a run's through `getRunStopCause`, which derives `driver_died`. Text from a harness adapter goes through `safeErrorText` or `redactEnvSecrets` before it is stored.
 
 When you pick up a later build-order step, prefer **wiring the existing library module into `runExecutor`** over re-implementing its logic inline — then point the integration/contract tests at the real executor path so the SPEC guarantee becomes one the shipping binary actually provides.
@@ -246,7 +248,9 @@ takes a few seconds. It mutates temporary copies of `src/`, never the checkout. 
   the script exists to catch. `--list` prints each site and what goes wrong
   without it.
 
-The manifest is small on purpose: the five fold sites, plus the line in
+The manifest is small on purpose: the five fold sites, the three lines that add
+cost to the cap of issue #236 (a transform call, a harness call, a subflow
+report) with the deduction for a resumed child, plus the line in
 `src/worker/harness-events-claude.ts` (`claudeResultBreakdown`) that makes a
 Claude harness call's token figure the session total from `modelUsage` rather
 than the last result message's `usage` (issue #108), five lines in

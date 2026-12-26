@@ -904,3 +904,21 @@ it('refuses to relaunch an interrupted child that spent the parent allowance bef
     expect(result.outcome).toBe('held');
     if (result.outcome === 'held') expect(result.reason).toContain('budget');
   }));
+
+it('refuses to relaunch an interrupted child that spent what was left of the parent cost cap (issue #236)', () =>
+  withSubflowDeps(async deps => {
+    const path = '/child.yaml';
+    deps.db.insertRun({ run_id: 'child', flow: path, input_fingerprint: computeFingerprint(path, {}, '/'),
+      status: 'running', holder_pid: 2147483647, project_root: '/' });
+    deps.db.getStateDb().exec('UPDATE runs SET flow_version = 1');
+    deps.db.insertCard({ run_id: 'child', id: 'c', lane: 'work', status: 'working', parent_id: null,
+      wave: 0, attempt: 0, owned_paths: [], rework_count: 0 });
+    deps.db.appendJournalSpan({ runId: 'child', cardId: 'c', station: 'work', attempt: 0, name: 'work.transform',
+      usage: { model: 'test', inputTokens: 1, outputTokens: 0, costUsd: 0.9 } });
+    // $0.40 is left after $0.50 of the child's spend was deducted, so the child may spend $0.90 in all.
+    const result = await deps.runSubflow!({
+      runId: 'child', flowPath: path, projectRoot: '/', parentStation: 'station', parentRunId: 'parent',
+      budgetMaxCostUsd: 0.4, deductedCostUsd: 0.5,
+    });
+    expect(result).toMatchObject({ outcome: 'held', reason: expect.stringContaining('parent cost budget') });
+  }));

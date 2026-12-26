@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { openConduitDB, SCHEMA_VERSION, type ConduitDB } from '../persistence/db';
 import type { FlowConfig } from '../types/kernel';
 import { startListener, type Listener, type ListenerConfig, type ListenerDeps } from './listener';
+import { createScheduler, type SchedulerDeps } from './scheduler';
 import type { SpawnExit, SpawnFailedAlert, SpawnInvocation } from './spawn';
 
 const at = (iso: string) => Date.parse(iso);
@@ -116,12 +117,27 @@ const engineRun = (runId: string, row: Record<string, unknown>, cards: Array<[la
   }
 };
 
-it('a v17 database gains the table', () => {
-  db.getStateDb().exec('DROP TABLE ingress_schedules; PRAGMA user_version = 17');
+it('a v18 database gains the table', () => {
+  db.getStateDb().exec('DROP TABLE ingress_schedules; PRAGMA user_version = 18');
   const upgraded = openConduitDB({ stateDbPath: join(dir, 'state.sqlite'), journalDbPath: join(dir, 'journal.sqlite') });
   expect(upgraded.getStateDb().query('SELECT * FROM ingress_schedules').all()).toEqual([]);
   expect(upgraded.getStateDb().query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
   upgraded.close();
+});
+
+it('goes on waking when the schedule of one flow throws', () => {
+  const flow = (flowId: string, next: () => number) => ({
+    flowId, flowPath: '', flow: {} as FlowConfig, projectRoot: dir,
+    binding: { type: 'schedule' as const, schedule: { cron: '', timezone: '', next, latest: () => null } },
+  });
+  const wakes: number[] = [];
+  const scheduler = createScheduler({
+    db, now: () => clock, timer: (_wake: () => void, ms: number) => { wakes.push(ms); return { cancel: () => {} }; },
+  } as unknown as SchedulerDeps, [
+    flow('bad', () => { throw new Error('no time'); }), flow('odd', () => NaN), flow('good', () => clock + 5000),
+  ]);
+  scheduler.start();
+  expect(wakes).toEqual([5000]);
 });
 
 describe('set times', () => {

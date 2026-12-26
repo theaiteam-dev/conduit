@@ -209,7 +209,8 @@ to the station that renders the expensive artifact. (SPEC §6)
 
 ## Control & safety
 
-**andon** *(consumption andon)* — the runaway halt: per-run wall-clock + token budgets.
+**andon** *(consumption andon)* — the runaway halt: per-run wall-clock, token and
+reported-cost budgets.
 On trip, new claims stop; in-flight workers complete-and-checkpoint (soft ceiling — the
 alert reports overshoot). Named for the lean andon cord: anyone stops the line. (SPEC §8)
 

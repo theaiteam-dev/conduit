@@ -99,6 +99,8 @@ interface LoadFlowOptions {
   _subflowChain?: string[];
   /** Where setting values come from (issue #220). Default: the environment, then the defaults, as for a new run. */
   settings?: SettingsInput;
+  /** A calling run caps this flow's cost (issue #236), so its stations must report one, as under its own cap. */
+  callerCostCap?: boolean;
 }
 
 /** Default skills directory, next to the flow.yaml — matches src/skills/resolve.ts. */
@@ -364,7 +366,7 @@ export const FLOW_KEYS = {
     skill_content_max_bytes: true, workspace: true,
   },
   budgets: {
-    run: { wall_clock_minutes: true, max_tokens: true },
+    run: { wall_clock_minutes: true, max_tokens: true, max_cost_usd: true },
     per_wave: { max_tokens: true, max_dispatches: true },
     per_card: { max_execution_attempts: true },
     liveness: { no_progress_minutes: true },
@@ -3056,6 +3058,7 @@ function validateSubflowReferences(
 ): FlowValidationError[] {
   const errors: FlowValidationError[] = [];
   const chain = options?._subflowChain ?? [];
+  const callerCostCap = hasCostCap(yaml, options);
   // A child is its own run: it takes values from its environment and defaults
   // (issue #220). A child of a run that already has saved values keeps its
   // own, which this load does not know, so only the declarations are checked.
@@ -3104,6 +3107,7 @@ function validateSubflowReferences(
       ...options,
       _subflowChain: [...chain, absolutePath],
       settings: childSettings,
+      callerCostCap,
     });
     if (!childResult.ok) {
       const detail = childResult.errors.map((e) => `[${e.code}] ${e.message}`).join('; ');
@@ -3129,6 +3133,51 @@ function validateSubflowReferences(
     }
   }
 
+  return errors;
+}
+
+/** Is this flow's cost capped, by itself or by a run that calls it? */
+function hasCostCap(yaml: RawYaml, options?: LoadFlowOptions): boolean {
+  return options?.callerCostCap === true || yaml.budgets?.run?.max_cost_usd !== undefined;
+}
+
+/**
+ * Issue #236: a cost cap needs stations whose adapter reports a cost, or whose
+ * model is known to be free. Codex never reports one, so its calls would add
+ * nothing and the cap would not trip. Checked for makers and gate critics here,
+ * and for subflow children by their own load.
+ *
+ * In `declared` mode a model that comes from a setting is not the one a run
+ * would use, so it is left to the load that starts the run.
+ */
+function validateCostReporting(yaml: RawYaml, unresolved: Record<string, unknown>, options?: LoadFlowOptions): FlowValidationError[] {
+  const registry = options?.explainHarnessRegistry ?? options?.harnessRegistry;
+  if (registry === undefined || !hasCostCap(yaml, options)) return [];
+  const written = new Map((Array.isArray(unresolved.stations) ? unresolved.stations : [])
+    .filter(isMapping).map((s) => [s.id, s as unknown as RawStation]));
+  const errors: FlowValidationError[] = [];
+  for (const station of yaml.stations ?? []) {
+    const source = written.get(station.id);
+    const calls = [
+      ...(resolveStationKind(station) === 'harness'
+        ? [{ what: 'worker', harness: station.worker?.harness, model: station.worker?.model, writtenModel: source?.worker?.model }]
+        : []),
+      { what: 'check.critic', harness: station.check?.critic?.harness, model: station.check?.critic?.model, writtenModel: source?.check?.critic?.model },
+    ];
+    for (const { what, harness, model, writtenModel } of calls) {
+      if (typeof harness !== 'string') continue;
+      if (options?.settings?.mode === 'declared' && typeof writtenModel === 'string' && writtenModel.includes('${settings.')) continue;
+      const resolved = registry.resolve(harness);
+      if (!resolved.ok || resolved.adapter.reportsCost?.(model || undefined) !== false) continue;
+      errors.push({
+        code: 'COST_CAP_WITHOUT_COST',
+        message:
+          `Station '${station.id}' ${what} uses adapter '${resolved.adapter.name}', which never reports a cost, so ` +
+          `budgets.run.max_cost_usd${options?.callerCostCap === true ? ' (here or in a flow that calls this one)' : ''} cannot count its calls. ` +
+          'Use budgets.run.max_tokens. If the model costs nothing, set it on the station or the adapter and name it in CONDUIT_FREE_MODELS',
+      });
+    }
+  }
   return errors;
 }
 
@@ -3213,6 +3262,7 @@ export function loadFlow(
   // reject the PARENT at load — composition problems must die at flow load,
   // never at dispatch.
   errors.push(...validateSubflowReferences(yaml, absolutePath, flowDir, options));
+  errors.push(...validateCostReporting(yaml, parsed, options));
 
   if (errors.length > 0) {
     return { ok: false, errors };

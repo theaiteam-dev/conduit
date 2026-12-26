@@ -319,6 +319,45 @@ describe('conduit run --append-pass: the run token budget is a ceiling over ever
   });
 });
 
+describe('conduit run --append-pass: the run cost cap covers every pass (issue #236)', () => {
+  async function secondPass(spentUsd: number | null, extra: string[] = []) {
+    const flowPath = writeFlow(1_000);
+    writeFileSync(flowPath, readFileSync(flowPath, 'utf-8').replace('max_tokens: 1000', 'max_tokens: 1000, max_cost_usd: 2'));
+    const engine = completingEngine();
+    const deps = makeDeps({ runEngine: engine.runEngine });
+    await runPass1(flowPath, deps);
+    db.appendJournalSpan({
+      runId: RUN, cardId: `entry-${RUN}`, station: 'only', attempt: 0, name: 'only.transform',
+      usage: { model: 'm', inputTokens: 1, outputTokens: 1, costUsd: spentUsd },
+    });
+    const code = await main(['run', flowPath, '--run-id', RUN, '--input-inline', '{"n":2}', '--append-pass', ...extra], deps);
+    return { code, caps: engine.calls.map((c) => c.budgetMaxCostUsd) };
+  }
+
+  it('gives the pass what is left of it, or a lower caller ceiling', async () => {
+    expect(await secondPass(1.25)).toEqual({ code: 0, caps: [undefined, 0.75] });
+  });
+
+  it('keeps a tighter caller ceiling', async () => {
+    expect(await secondPass(1.25, ['--budget-cost-usd', '0.5'])).toEqual({ code: 0, caps: [undefined, 0.5] });
+  });
+
+  it('counts a call with no reported cost as nothing spent', async () => {
+    expect(await secondPass(null)).toEqual({ code: 0, caps: [undefined, 2] });
+  });
+
+  it('refuses the pass when it is spent, seeding nothing', async () => {
+    expect(await secondPass(2)).toEqual({ code: EXIT_PASS_REFUSED, caps: [undefined] });
+    expect(cardIds()).toEqual([`entry-${RUN}`]);
+    expect(io.errors.join('\n')).toContain('the run cost budget ($2.00) is spent by earlier passes');
+  });
+
+  it.each(['-1', 'x', ''])('refuses --budget-cost-usd %p', async (value) => {
+    expect((await secondPass(0, ['--budget-cost-usd', value])).code).toBe(1);
+    expect(io.errors.join('\n')).toContain('invalid --budget-cost-usd value');
+  });
+});
+
 describe('conduit run --pass-event: the kernel records which events a pass consumed', () => {
   it('records pass 1 events with the entry card', async () => {
     const flowPath = writeFlow();
@@ -724,6 +763,26 @@ describe('conduit resume: a run that has taken passes spends from one budget', (
     const report = await resumed.runSubflow!({ flowPath: 'child.yaml', projectRoot: flowRoot, runId: 'child',
       parentRunId: RUN, parentStation: 'call' });
     expect(report).toMatchObject({ tokens: 200, deductedTokens: 100 });
+  });
+
+  it('reports the child cost already in the pass allowance (issue #236)', async () => {
+    const flowPath = writeFlow(1_000);
+    writeFileSync(flowPath, readFileSync(flowPath, 'utf-8').replace('max_tokens: 1000', 'max_tokens: 1000, max_cost_usd: 2'));
+    const engine = completingEngine();
+    const deps = makeDeps({ runEngine: engine.runEngine, runSubflow: async () => ({ outcome: 'done', tokens: 2, costUsd: 0.75 }) });
+    await haltedPass2(flowPath, deps);
+    db.insertRun({ run_id: 'child', status: 'running', input_fingerprint: 'fp', flow: 'child.yaml' });
+    db.appendJournalSpan({ runId: RUN, cardId: `entry-${RUN}-p2`, station: 'call', attempt: 0,
+      name: 'call.subflow', adapter: 'subflow:child.yaml', attributes: { child_run_id: 'child' },
+      usage: { model: '', inputTokens: 1, outputTokens: 0, costUsd: 0.5 } });
+    db.appendJournalSpan({ runId: 'child', cardId: 'c', station: 'draft', attempt: 0, name: 'draft.transform',
+      usage: { model: 'm', inputTokens: 1, outputTokens: 0, costUsd: 0.5 } });
+
+    expect(await main(['resume', '--run', RUN, flowPath], deps)).toBe(0);
+    const resumed = engine.calls[2]!;
+    expect(resumed.budgetMaxCostUsd).toBe(1.5);
+    expect(await resumed.runSubflow!({ flowPath: 'child.yaml', projectRoot: flowRoot, runId: 'child', parentRunId: RUN, parentStation: 'call' }))
+      .toMatchObject({ costUsd: 0.75, deductedCostUsd: 0.5 });
   });
 
   it('deducts prior child usage from its own ceiling before accepting a parent allowance', async () => {

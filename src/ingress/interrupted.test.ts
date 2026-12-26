@@ -562,7 +562,7 @@ test('a budget halt whose supervising listener died is stopped and reported once
   halt('asked', dead, 'hitl');
   for (let sweep = 0; sweep < 2; sweep++) resumeInterruptedRuns(deps);
   expect(alerts).toHaveLength(1);
-  expect(alerts[0]).toContain("Listener stopped trying to resume run 'a'. The run halted. A manual resume grants a new token and wall-clock allowance.");
+  expect(alerts[0]).toContain("Listener stopped trying to resume run 'a'. The run halted. A manual resume grants a new token, cost and wall-clock allowance.");
   expect(db.getStateDb().query('SELECT run_id FROM runs WHERE resume_stopped = 1').all()).toEqual([{ run_id: 'a' }]);
   expect(calls).toEqual([]);
 });

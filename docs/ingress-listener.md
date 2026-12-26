@@ -640,7 +640,8 @@ The run's token budget (`budgets.run.max_tokens`) is a ceiling over all its
 passes: each pass may spend only what earlier passes left (cache reads and
 writes weighted per adapter, as the run budget counts them), and a run with none
 left refuses the next pass. `conduit resume` of a run that has taken more than
-one pass applies the same ceiling, and refuses the resume when nothing is left. The wall-clock budget applies to each pass on its
+one pass applies the same ceiling, and refuses the resume when nothing is left.
+`budgets.run.max_cost_usd` is shared by the passes in the same way. The wall-clock budget applies to each pass on its
 own. Card, checkpoint, and journal state are per card, so a pass never replays
 an earlier pass's work; a fan-out in a later pass must propose child ids the
 run has not used (a reused id holds the parent with `child_id_collision`).
@@ -753,9 +754,10 @@ first, and its logs to stderr. An empty array means there is no work.
 - **Without a run limit the flow does not load** (`POLL_NEEDS_RUN_LIMIT`). Set
   `max_concurrent_runs`, `--max-concurrent-runs` or `CONDUIT_MAX_CONCURRENT_RUNS`.
 - **When the script runs.** At each `cron` time, once when the listener starts,
-  and when a slot frees after an earlier poll left items behind. It does not start while every slot is
-  busy, and one flow never runs two polls at once: a `cron` time that comes while
-  the flow's script is running is dropped. Saved work, such as a queued
+  and when a slot frees after an earlier poll left items behind **because no slot
+  was free**. An item left because its `run_key` run is busy starts no extra poll.
+  The script does not start while every slot is busy, and one flow never runs two
+  polls at once: a `cron` time that comes while the script is running is dropped. Saved work, such as a queued
   webhook, takes a free slot before a poll does. When several flows wait, the
   one that has waited longest polls first. A webhook can take the last slot
   while a script runs. The items are then left for the next poll.
@@ -768,10 +770,10 @@ first, and its logs to stderr. An empty array means there is no work.
   shown only when it fails.
 - **`run_key` and `max_passes`** work as for a [webhook](#one-run-per-subject-run_key),
   with one difference: while the item's run is in flight, parked or waiting for a
-  person, the item is left unsaved instead of joining a pending pass. The end of
-  that run does not start a poll by itself: the next poll, at the latest at the
-  next `cron` time, finds the item again and starts the next pass. An item that the run refuses, for
-  example at `max_passes`, is saved as refused and not tried again.
+  person, the item is left unsaved instead of joining a pending pass. The next
+  poll after that run ends, at the latest at the next `cron` time, finds the item
+  again and starts the next pass. An item that the run refuses, for example at
+  `max_passes`, is saved as refused and not tried again.
 - **An item without a usable id** (a non-empty string or a number, at most 512
   characters) is skipped and logged as `rejected_malformed`. One without a run
   key is logged as `rejected_run_key`. The other items still start.
@@ -1062,8 +1064,8 @@ resume that ends with the run neither complete nor parked alerts as a failure.
 
 ### The budget of an automatic resume
 
-A run gets one allowance of `budgets.run.max_tokens` and
-`budgets.run.wall_clock_minutes` when it is launched. A resume the listener
+A run gets one allowance of `budgets.run.max_tokens`, `budgets.run.max_cost_usd`
+and `budgets.run.wall_clock_minutes` when it is launched. A resume the listener
 starts gets only what is left of it, whether it follows a crash, a listener
 shutdown, a rate-limit park or a Slack reply. If nothing is left, the resume is
 refused, the listener stops recovery and one alert names the budget that was
@@ -1072,6 +1074,7 @@ spent.
 | | Counted | Not counted |
 |---|---|---|
 | Tokens | Everything in the run's journal since the allowance began, with [cache weights](../adr/0014-cache-weighted-token-budgets.md). | A harness call that was killed. It leaves no journal row ([#201](https://github.com/theaiteam-dev/conduit/issues/201)), so the total is a lower bound. |
+| Cost | The dollars the run's calls reported since the allowance began. | A call that reported no cost, and a harness call that was killed. |
 | Wall clock | The time a driver ran the engine, including time it waited for a rate limit or a host lock. | Time with no driver: after a crash, while the run is parked, and while a card waits for a person after the driver has exited. |
 
 **What a killed driver can lose.** The driver saves its time every 5 seconds,
@@ -1080,13 +1083,13 @@ about 6 seconds, one of them from rounding. It can lose more only if the driver
 could not save on time, for example while the state database was locked.
 
 **A manual resume starts a new allowance.** `conduit resume` gives a run with
-one pass its full token and wall-clock budgets, and later automatic resumes
+one pass its full token, cost and wall-clock budgets, and later automatic resumes
 deduct from that new allowance. A run with several passes gets a new wall-clock
-allowance only, because its passes share one token budget. The alert and
+allowance only, because its passes share one token budget and one cost cap. The alert and
 `conduit run status` say which applies.
 
 **Passes.** The wall clock is per pass, so an automatic resume deducts only the
-time of the current pass. Tokens are shared by all passes.
+time of the current pass. Tokens and cost are shared by all passes.
 
 **Rate limits.** When everything left in a run waits on a provider and the
 soonest reset comes at or after the run's wall-clock deadline, the run parks at
@@ -1310,7 +1313,9 @@ The ingress listener adds:
   hold what a run's [current allowance](#the-budget-of-an-automatic-resume) has used.
 - Schema v17 adds `run_settings`, the [setting values](#run-settings-per-flow-settings)
   each pass started with. A run from before it gets its values on its next resume.
-- Schema v18 adds `ingress_schedules`: per scheduled flow, the last set time that was
+- Schema v18 adds `runs.cost_before_allowance`, the dollars reported before the run's current
+  allowance began.
+- Schema v19 adds `ingress_schedules`: per scheduled flow, the last set time that was
   handled, the last poll and its result, and whether the poll is failing.
 
 Migrations are idempotent and additive:

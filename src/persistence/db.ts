@@ -84,7 +84,7 @@ export function parseColumn(cardId: string, column: string, raw: string): unknow
 // Schema version — stored as PRAGMA user_version on the state DB.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 18;
+export const SCHEMA_VERSION = 19;
 
 export const DEFAULT_RUN_ID = 'default';
 
@@ -252,7 +252,9 @@ CREATE TABLE IF NOT EXISTS runs (
   -- v16 (issue #226): what the current allowance of the run has used, for a resume
   -- the listener starts. See src/run/run-allowance.ts.
   driven_seconds INTEGER NOT NULL DEFAULT 0,
-  tokens_before_allowance REAL NOT NULL DEFAULT 0
+  tokens_before_allowance REAL NOT NULL DEFAULT 0,
+  -- v18 (issue #236): the same for the reported cost, in dollars. Calls that reported none are not in it.
+  cost_before_allowance REAL NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS ingress_events (
@@ -3403,6 +3405,15 @@ export function openConduitDB({
     }
   }
 
+  if (user_version >= 2 && user_version < 18) {
+    // v18 (issue #236).
+    try {
+      stateDb.exec('ALTER TABLE runs ADD COLUMN cost_before_allowance REAL NOT NULL DEFAULT 0');
+    } catch (err) {
+      if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
+    }
+  }
+
   // v17 (issue #220): setting values per run and pass. No backfill: a run without a row resolves on its first resume.
   stateDb.exec(`
     CREATE TABLE IF NOT EXISTS run_settings (
@@ -3411,7 +3422,7 @@ export function openConduitDB({
     )
   `);
 
-  // v18 (issue #219): one row per flow with a schedule binding, written by src/ingress/scheduler.ts. Times are unix
+  // v19 (issue #219): one row per flow with a schedule binding, written by src/ingress/scheduler.ts. Times are unix
   // milliseconds. last_due_at is NULL for a poll, which does not catch up on missed times.
   stateDb.exec(`
     CREATE TABLE IF NOT EXISTS ingress_schedules (

@@ -642,6 +642,14 @@ requires:
 > quality gate itself, so its verdict must be produced under known
 > containment, and there is no unrestricted-tools waiver for critics.
 >
+> **A cost cap needs an adapter that reports a cost.** With
+> `budgets.run.max_cost_usd` set, a station or critic on `codex-exec` or
+> `codex-app-server` fails to load with `COST_CAP_WITHOUT_COST`, because Codex
+> never reports one. It loads when the model the call would use (the station's
+> `model:`, then the adapter's `_MODEL`) is in `CONDUIT_FREE_MODELS`. An adapter
+> declares this with `reportsCost(stationModel)`; one without it is taken to
+> report costs.
+>
 > **Expressibility is judged per-list, not per-adapter.** An
 > adapter either expresses tool restriction by name (`claude-headless`,
 > `--allowed-tools`; the static `canRestrictTools=true`) or — when it

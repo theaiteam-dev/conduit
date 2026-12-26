@@ -360,16 +360,18 @@ export function createScheduler(deps: SchedulerDeps, flows: readonly ScheduledFl
 
   const wake = (): void => {
     let pollDue = false;
+    let next = now() + MAX_SLEEP_MS;
     for (const flow of flows) {
       try {
         if (flow.binding.poll === undefined) checkSetTime(flow);
         else if (checkPoll(flow)) pollDue = true;
+        const due = flow.binding.schedule.next(now());
+        if (due < next) next = due;
       } catch (err) {
         console.error(`Failed to check the schedule of flow '${flow.flowId}': ${safeErrorText(err)}`);
       }
     }
     if (pollDue) deps.requestSweep();
-    const next = Math.min(...flows.map(({ binding }) => binding.schedule.next(now())));
     timer = (deps.timer ?? realTimer)(wake, Math.min(MAX_SLEEP_MS, Math.max(1, next - now())));
   };
 

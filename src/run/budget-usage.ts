@@ -20,6 +20,7 @@ import { readFileSync } from 'node:fs';
 import { parse } from 'yaml';
 import type { ConduitDB } from '../persistence/db';
 import { formatWeight, validateTokenWeights, type FlowTokenWeights } from '../control/token-weights';
+import { formatRunCost } from './run-cost';
 import { runBudgetTokens } from './run-passes';
 import { resolveSettings, substituteSettings, type SettingError } from '../flow/settings';
 import { readRunSettings } from './run-settings';
@@ -28,10 +29,12 @@ import type { ResolvedSetting } from '../types/kernel';
 interface FlowBudgetView {
   override: FlowTokenWeights | undefined;
   maxTokens?: number;
+  /** `budgets.run.max_cost_usd` (issue #236). */
+  maxCostUsd?: number;
 }
 
 /**
- * Read the weight override and run max_tokens from a flow file, or null.
+ * Read the weight override and the run's token and cost limits from a flow file, or null.
  * `saved` holds the run's own setting values (issue #220).
  */
 export function readFlowBudgetView(flowPath: string, saved: readonly ResolvedSetting[] | null): FlowBudgetView | null {
@@ -52,12 +55,24 @@ export function readFlowBudgetView(flowPath: string, saved: readonly ResolvedSet
   const block = typeof budgets === 'object' && budgets !== null ? (budgets as Record<string, unknown>) : {};
   if (validateTokenWeights(block['token_weights']).length > 0) return null;
   const run = block['run'];
-  const maxTokens =
-    typeof run === 'object' && run !== null ? (run as Record<string, unknown>)['max_tokens'] : undefined;
+  const limit = (key: 'max_tokens' | 'max_cost_usd'): number | undefined => {
+    const value = typeof run === 'object' && run !== null ? (run as Record<string, unknown>)[key] : undefined;
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+  };
+  const maxTokens = limit('max_tokens');
+  const maxCostUsd = limit('max_cost_usd');
   return {
     override: block['token_weights'] as FlowTokenWeights | undefined,
-    ...(typeof maxTokens === 'number' && Number.isFinite(maxTokens) && maxTokens >= 0 && { maxTokens }),
+    ...(maxTokens !== undefined && { maxTokens }),
+    ...(maxCostUsd !== undefined && { maxCostUsd }),
   };
+}
+
+/** The `cost:` line of `run status` and of a halted run, with the run's cap when its flow file sets one. */
+export function formatCostLine(db: ConduitDB, runId: string): string | null {
+  const flow = db.getRun(runId)?.flow;
+  const view = flow === undefined ? null : readFlowBudgetView(flow, readRunSettings(db.getStateDb(), runId));
+  return formatRunCost(db, runId, view?.maxCostUsd);
 }
 
 /** "cache weights per adapter" plus the classes the flow sets for all of them. */

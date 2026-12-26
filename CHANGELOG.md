@@ -44,8 +44,18 @@ historical context, not public releases or public repository history.
   when it works again. `conduit listen --validate` prints the next three times.
   A listener that serves only schedules opens no HTTP port. New
   `ingress_log` outcomes: `skipped_overlap` and `poll_failed`. The state
-  database moves to schema version 18. See [Scheduled
+  database moves to schema version 19. See [Scheduled
   flows](./docs/ingress-listener.md#scheduled-flows-type-schedule).
+- `budgets.run.max_cost_usd`
+  ([#236](https://github.com/theaiteam-dev/conduit/issues/236)): a run halts
+  once its model calls have reported that many dollars, critics, billed failures
+  and subflow children included. Passes and automatic resumes share the cap as
+  they share `max_tokens`. The stop cause is `budget_exceeded` with `budget:
+  "cost"`, `conduit run status` prints the spend against the cap, and `conduit
+  run usage --json` has `budget.max_cost_usd`. The figure is what the provider
+  reports, so set `max_tokens` as well. A flow with a cap refuses a Codex
+  station unless its model is in `CONDUIT_FREE_MODELS`. The state database moves
+  to schema version 18. See [SPEC §8](./SPEC.md#two-distinct-andons).
 - Run settings ([#220](https://github.com/theaiteam-dev/conduit/issues/220)): a
   flow declares typed values under `settings:` and uses them as
   `${settings.name}` for models, timeouts, model parameters, rework caps and

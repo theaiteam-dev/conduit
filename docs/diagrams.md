@@ -290,7 +290,7 @@ non-deterministic labor.
 
 ```mermaid
 flowchart TD
-    T[tick: read state DB] --> AND{consumption andon tripped?<br/>wall-clock or token budget}
+    T[tick: read state DB] --> AND{consumption andon tripped?<br/>wall-clock, token or cost budget}
     AND -- yes, no active workers --> HALT([halt run — alert with overshoot])
     AND -- no --> LV{liveness watchdog:<br/>no lane change for N min<br/>AND no active worker?}
     LV -- yes --> HALT2([halt — stalled/deadlocked])

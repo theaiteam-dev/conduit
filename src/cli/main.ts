@@ -63,6 +63,8 @@ import {
   drivenSeconds,
   manualResumeGrant,
   runWallClockSeconds,
+  costBeforeAllowance,
+  startCostAllowance,
   startTokenAllowance,
   tokensBeforeAllowance,
   trackDriveTime,
@@ -70,8 +72,9 @@ import {
 import { cardStop, runStop, safeErrorText, type RunStopCause } from '../run/stop-cause';
 import { getHarnessOccupancy, formatHarnessOccupancy } from '../run/harness-occupancy';
 import { getCacheUsage, formatCacheUsage, formatSpanCacheSplit } from '../run/cache-usage';
-import { formatBudgetTokens } from '../run/budget-usage';
-import { formatCost, formatRunCost, runCost, spanCost } from '../run/run-cost';
+import { costLeft } from '../control/watchdog';
+import { formatBudgetTokens, formatCostLine } from '../run/budget-usage';
+import { dollars, formatCost, runCost, spanCost } from '../run/run-cost';
 import { describeStoppedCard, type JsonErrorCode } from '../run/run-json';
 import { databasePaths, DEFAULT_JOURNAL_DB, DEFAULT_STATE_DB } from './db-paths';
 import {
@@ -100,6 +103,7 @@ import type {
   HarnessAdapterDefinition,
 } from '../worker/harness-adapter';
 import { parseHarnessConfig } from '../worker/harness-config';
+import { parseFreeModels } from '../worker/call-cost';
 import { describeContainment, resolveContainment, type Containment } from '../worker/cgroup-containment';
 import { describeWriteConfinement, resolveWriteConfinement, type WriteConfinement } from '../worker/landlock-confinement';
 import { loadFlow, probeHarnessBinaries, type FlowValidationError, type LoadFlowResult } from '../flow/load';
@@ -307,6 +311,8 @@ export interface RunEngineArgs {
    * out-spend either ceiling. Absent for top-level runs.
    */
   budgetMaxTokens?: number;
+  /** The same for `max_cost_usd`. One number does for every caller: a dollar has no weights. */
+  budgetMaxCostUsd?: number;
   callerBudgets?: CallerBudget[];
   budgetWallClockSeconds?: number;
   /**
@@ -960,6 +966,7 @@ export function buildSubflowRunArgv(invocation: SubflowInvocation): string[] {
     ...(invocation.budgetMaxTokens !== undefined
       ? ['--budget-tokens', String(invocation.budgetMaxTokens)]
       : []),
+    ...(invocation.budgetMaxCostUsd !== undefined ? ['--budget-cost-usd', String(invocation.budgetMaxCostUsd)] : []),
     ...(invocation.budgetWallClockSeconds !== undefined
       ? ['--budget-wall-clock-seconds', String(invocation.budgetWallClockSeconds)]
       : []),
@@ -1068,6 +1075,12 @@ function parseConcurrencyFlag(
   return undefined; // flag not present
 }
 
+/** A dollar amount for `--budget-cost-usd`, or undefined when it is not one. */
+function parseDollars(text: string): number | undefined {
+  const value = text.trim() === '' ? NaN : Number(text);
+  return Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 function parseProjectRootFlag(
   argv: string[],
   io: { err: (msg: string) => void },
@@ -1136,7 +1149,7 @@ function printHaltedRunSummary(deps: CliDeps, runId: string): void {
   if (lines.length === 0) return;
   deps.io.err(`run ${JSON.stringify(runId)} halted — ${lines.length} card(s) did not reach done:`);
   for (const line of lines) deps.io.err(line);
-  const cost = formatRunCost(deps.db, runId);
+  const cost = formatCostLine(deps.db, runId);
   if (cost !== null) deps.io.err(`  ${cost}`);
 }
 
@@ -1145,7 +1158,7 @@ function printHaltedRunSummary(deps: CliDeps, runId: string): void {
 // ---------------------------------------------------------------------------
 
 type AppendPassAdmission =
-  | { ok: true; passNumber: number; budgetMaxTokens?: number }
+  | { ok: true; passNumber: number; budgetMaxTokens?: number; budgetMaxCostUsd?: number }
   | { ok: false; code: number };
 
 /**
@@ -1351,12 +1364,15 @@ function admitAppendPass(
   if (!appendable.ok) return refusePass(appendable.detail);
 
   const maxTokens = flow.budgets?.run?.max_tokens;
-  if (maxTokens === undefined) return { ok: true, passNumber: nextPassNumber(deps.db, runId) };
-  const remaining = remainingRunTokens(deps.db, runId, maxTokens, flow.budgets?.token_weights);
-  if (remaining <= 0) {
+  const budgetMaxTokens = maxTokens === undefined
+    ? undefined : remainingRunTokens(deps.db, runId, maxTokens, flow.budgets?.token_weights);
+  if (budgetMaxTokens !== undefined && budgetMaxTokens <= 0) {
     return refusePass(`the run token budget (${maxTokens}) is spent by earlier passes`);
   }
-  return { ok: true, passNumber: nextPassNumber(deps.db, runId), budgetMaxTokens: remaining };
+  const maxCostUsd = flow.budgets?.run?.max_cost_usd;
+  const budgetMaxCostUsd = maxCostUsd === undefined ? undefined : costLeft(maxCostUsd, runCost(deps.db, runId).usd ?? 0);
+  if (budgetMaxCostUsd === 0) return refusePass(`the run cost budget (${dollars(maxCostUsd!)}) is spent by earlier passes`);
+  return { ok: true, passNumber: nextPassNumber(deps.db, runId), budgetMaxTokens, budgetMaxCostUsd };
 }
 
 /**
@@ -1383,6 +1399,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   let inputInlineText: string | undefined;
   let runIdFlag: string | undefined;
   let budgetTokensFlag: number | undefined;
+  let budgetCostFlag: number | undefined;
   let budgetWallClockFlag: number | undefined;
   let appendPass = false;
   const passEvents: string[] = [];
@@ -1416,6 +1433,12 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
         return 1;
       }
       budgetTokensFlag = parsed;
+    } else if (arg === '--budget-cost-usd' && i + 1 < argv.length) {
+      budgetCostFlag = parseDollars(argv[++i]!);
+      if (budgetCostFlag === undefined) {
+        refuse(deps, 'usage', `invalid --budget-cost-usd value: ${argv[i]} (expected dollars, 0 or more)`);
+        return 1;
+      }
     } else if (arg === '--budget-wall-clock-seconds' && i + 1 < argv.length) {
       const parsed = parseInt(argv[++i]!, 10);
       if (Number.isNaN(parsed) || parsed < 0) {
@@ -1497,6 +1520,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       manifest: manifestSettings,
       ...(startedRun && { saved: readRunSettings(deps.db.getStateDb(), effectiveRunId) ?? [] }),
     },
+    callerCostCap: budgetCostFlag !== undefined,
   });
   if (!result.ok) {
     for (const err of result.errors) {
@@ -1699,11 +1723,13 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   // change the run between the check and the seed.
   let passNumber: number | null = null;
   let passBudgetMaxTokens: number | undefined;
+  let passBudgetMaxCostUsd: number | undefined;
   if (appendPass) {
     const admission = admitAppendPass(deps, effectiveRunId, resolvedFlowPath, projectRoot, flow, passEvents);
     if (!admission.ok) return admission.code;
     passNumber = admission.passNumber;
     passBudgetMaxTokens = admission.budgetMaxTokens;
+    passBudgetMaxCostUsd = admission.budgetMaxCostUsd;
   }
 
   // ── Pass-event admission for pass 1 of a fresh run ──
@@ -1882,7 +1908,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
           // Invalidate the previous supervisor before it can mistake this pass for its own.
           const pin = deps.db.getStateDb().query(`
             UPDATE runs SET flow_version = ?, holder_cgroup = ?, halt_cause = NULL, stop_cause_json = NULL, resume_claim = NULL,
-              driven_seconds = 0, tokens_before_allowance = 0
+              driven_seconds = 0, tokens_before_allowance = 0, cost_before_allowance = 0
             WHERE run_id = ? AND holder_pid = ?
           `).run(flow.version, cgroup, effectiveRunId, process.pid);
           if (pin.changes !== 1) throw new Error('lost the run lease before seeding the pass');
@@ -2009,6 +2035,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       // (min()ed with the flow's own declarations inside runExecutor).
       ...(deps.runSubflow !== undefined && { runSubflow: deps.runSubflow }),
       ...(budgetTokensFlag !== undefined && { budgetMaxTokens: budgetTokensFlag }),
+      ...(budgetCostFlag !== undefined && { budgetMaxCostUsd: budgetCostFlag }),
       ...(budgetWallClockFlag !== undefined && { budgetWallClockSeconds: budgetWallClockFlag }),
     };
     // A pass spends from the run's one token budget (issue #36): its ceiling is
@@ -2016,6 +2043,9 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     // per invocation, since passes arrive whenever the subject changes.
     if (passBudgetMaxTokens !== undefined) {
       runArgs.budgetMaxTokens = Math.min(runArgs.budgetMaxTokens ?? Infinity, passBudgetMaxTokens);
+    }
+    if (passBudgetMaxCostUsd !== undefined) {
+      runArgs.budgetMaxCostUsd = Math.min(runArgs.budgetMaxCostUsd ?? Infinity, passBudgetMaxCostUsd);
     }
     if (concurrency > 1 && deps.makeWorkerPool) {
       pool = deps.makeWorkerPool({ projectRoot,
@@ -2123,6 +2153,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
   // Parse: resume [--rebind] [--run <id>] [--concurrency <n>] [--project-root <dir>] <flow.yaml>
   let hasRebind = false;
   let parentTokens: number | undefined;
+  let parentCostUsd: number | undefined;
   let parentSeconds: number | undefined;
   let flowPath: string | undefined;
   let runIdFlag: string | undefined;
@@ -2134,6 +2165,12 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     } else if (arg === '--set' || arg.startsWith('--set=')) {
       refuse(deps, 'usage', 'error: conduit resume takes no --set. A run keeps the setting values it started with');
       return 1;
+    } else if (arg === '--budget-cost-usd') {
+      parentCostUsd = parseDollars(argv[++i] ?? '');
+      if (parentCostUsd === undefined) {
+        refuse(deps, 'usage', 'invalid --budget-cost-usd value (expected dollars, 0 or more)');
+        return 1;
+      }
     } else if (arg === '--budget-tokens' || arg === '--budget-wall-clock-seconds') {
       // A resumed parent passes the same ceilings to a child as on its first launch.
       const value = Number(argv[++i]);
@@ -2211,7 +2248,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     const saved = readRunSettings(deps.db.getStateDb(), runId) ?? [];
     const settings: SettingsInput = isFailedLaunch(deps.db, deps.db.getRun(runId)) ? { mode: 'declared' } : { saved, manifest: manifestSettings };
     const key = JSON.stringify(settings);
-    const loaded = loads.get(key) ?? loadFlow(flowPath, { harnessRegistry: deps.harnessRegistry, settings });
+    const loaded = loads.get(key) ?? loadFlow(flowPath, { harnessRegistry: deps.harnessRegistry, settings, callerCostCap: parentCostUsd !== undefined });
     loads.set(key, loaded);
     return loaded;
   };
@@ -2359,7 +2396,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     // Refuse when nothing is left because the engine checks the andon after a
     // dispatch, so a zero ceiling would still buy one model call.
     const automatic = isAutomaticResume(listenerClaim);
-    const isChild = callerBudgets.length > 0 || parentTokens !== undefined || parentSeconds !== undefined;
+    const isChild = callerBudgets.length > 0 || parentTokens !== undefined || parentCostUsd !== undefined || parentSeconds !== undefined;
     const sharedTokens = hasLaterPasses(deps.db, runId) || isChild;
     let spent: RunStopCause | undefined;
     let passBudgetMaxTokens: number | undefined;
@@ -2376,6 +2413,24 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       }
     } else if (runMaxTokens !== undefined) {
       startTokenAllowance(deps.db, runId, runBudgetTokens(deps.db, runId, tokenWeights));
+    }
+    // Issue #236: cost follows the token rules above.
+    const runMaxCostUsd = flow.budgets?.run?.max_cost_usd;
+    const deductedCostByChild = new Map<string, number>();
+    let passBudgetMaxCostUsd: number | undefined;
+    if (sharedTokens || automatic) {
+      // The children's parts are needed for a parent's cap too.
+      const reported = runCost(deps.db, runId, deductedCostByChild).usd ?? 0;
+      if (runMaxCostUsd !== undefined) {
+        const used = reported - (sharedTokens ? 0 : costBeforeAllowance(deps.db, runId));
+        passBudgetMaxCostUsd = costLeft(runMaxCostUsd, used);
+        if (passBudgetMaxCostUsd === 0) {
+          spent ??= runStop('budget_exceeded', { budget: 'cost', limit: runMaxCostUsd, used },
+            `earlier work has spent the run cost budget (${dollars(used)} spent, limit ${dollars(runMaxCostUsd)})`);
+        }
+      }
+    } else if (runMaxCostUsd !== undefined) {
+      startCostAllowance(deps.db, runId);
     }
     let secondsLeft: number | undefined;
     if (automatic) {
@@ -2461,8 +2516,9 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       projectRoot: resumeProjectRoot,
       ...(deps.runSubflow && { runSubflow: async (invocation: SubflowInvocation) => {
         const deductedTokens = deductedByChild.get(invocation.runId) ?? 0;
-        const report = await deps.runSubflow!({ ...invocation, deductedTokens, manualResume: !automatic });
-        return { ...report, deductedTokens };
+        const deductedCostUsd = deductedCostByChild.get(invocation.runId) ?? 0;
+        const report = await deps.runSubflow!({ ...invocation, deductedTokens, deductedCostUsd, manualResume: !automatic });
+        return { ...report, deductedTokens, deductedCostUsd };
       } }),
       now: deps.now,
       adapter: deps.adapter,
@@ -2479,6 +2535,9 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     if (callerBudgets.length) resumeArgs.callerBudgets = callerBudgets;
     if (parentTokens !== undefined || passBudgetMaxTokens !== undefined) {
       resumeArgs.budgetMaxTokens = Math.min(parentTokens ?? Infinity, passBudgetMaxTokens ?? Infinity);
+    }
+    if (parentCostUsd !== undefined || passBudgetMaxCostUsd !== undefined) {
+      resumeArgs.budgetMaxCostUsd = Math.min(parentCostUsd ?? Infinity, passBudgetMaxCostUsd ?? Infinity);
     }
     let resumePool: WorkerPool | undefined;
     if (resumeConcurrency > 1 && deps.makeWorkerPool) {
@@ -3352,7 +3411,7 @@ function printRunStatus(runId: string, deps: CliDeps): number {
     for (const line of formatCacheUsage(cache)) deps.io.out(line);
   }
   // Issue #235: the reported cost, and how many calls reported none.
-  const costLine = state.status === 'not_found' ? null : formatRunCost(deps.db, runId);
+  const costLine = state.status === 'not_found' ? null : formatCostLine(deps.db, runId);
   if (costLine !== null) deps.io.out(costLine);
   // Issue #125: when cache weighting makes the budget figure differ from
   // raw tokens, say both, with the weights from the run's flow file.
@@ -3789,6 +3848,12 @@ export function buildProductionDeps(): CliDeps {
       );
       if (remaining <= 0) return { ok: false, interrupted, error: 'child spent the remaining parent token budget' };
     }
+    // A dollar has no weights, so what is left of the parent's cap is one number.
+    let budgetMaxCostUsd = invocation.budgetMaxCostUsd;
+    if (interrupted && budgetMaxCostUsd !== undefined) {
+      budgetMaxCostUsd = costLeft(budgetMaxCostUsd + (invocation.deductedCostUsd ?? 0), runCost(db, runId).usd ?? 0);
+      if (budgetMaxCostUsd === 0) return { ok: false, interrupted, error: 'child spent the remaining parent cost budget' };
+    }
     let claim: string | undefined;
     try {
       if (interrupted) {
@@ -3805,7 +3870,7 @@ export function buildProductionDeps(): CliDeps {
         ? Math.min(invocation.budgetMaxTokens ?? Infinity, ...invocation.callerBudgets.map(c => Math.floor(c.limit)))
         : invocation.budgetMaxTokens;
       const args = buildSubflowRunArgv(interrupted
-        ? { ...invocation, budgetMaxTokens: undefined, seedPath: undefined }
+        ? { ...invocation, budgetMaxTokens: undefined, budgetMaxCostUsd, seedPath: undefined }
         : { ...invocation, budgetMaxTokens: freshLimit });
       const { code } = await launchConduitRun(args, command, claim, budgets).exited;
       if (interrupted && code === EXIT_RESUME_NO_CONTAINMENT) {
@@ -4265,13 +4330,13 @@ function buildProductionSocketSeam(): SocketSeam {
 }
 
 /** Give explain the real capabilities of shipped adapters, including unregistered ones. */
-function buildExplainHarnessRegistry(configured: HarnessRegistry): HarnessRegistry {
+function buildExplainHarnessRegistry(configured: HarnessRegistry, freeModels: string[]): HarnessRegistry {
   const registered = new Set(configured.list());
   const shipped = bindHarnessDefinitionsForIntrospection(
     buildHarnessDefinitionRegistry(
       shippedHarnessAdapterNames()
         .filter((name) => !registered.has(name))
-        .map((name) => ({ name, envAllowlist: [] })),
+        .map((name) => ({ name, envAllowlist: [], freeModels })),
     ),
   );
   return {
@@ -4333,7 +4398,7 @@ export function buildReadOnlyProductionDeps(env: Record<string, string | undefin
     },
     prereqs: [],
     harnessRegistry,
-    explainHarnessRegistry: buildExplainHarnessRegistry(harnessRegistry),
+    explainHarnessRegistry: buildExplainHarnessRegistry(harnessRegistry, parseFreeModels(env)),
   };
 }
 

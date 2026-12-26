@@ -126,6 +126,13 @@ describe('through a subflow and a grandchild', () => {
   });
 });
 
+it('formatCost shows the spend against a cap', () => {
+  expect(formatCost({ usd: 1.24, callsWithoutCost: 0 }, 20)).toBe('$1.24 of run max_cost_usd $20.00');
+  expect(formatCost({ usd: 1.24, callsWithoutCost: 3 }, 20)).toBe('$1.24 of run max_cost_usd $20.00 + 3 calls with no reported cost');
+  expect(formatCost({ usd: null, callsWithoutCost: 1 }, 20)).toBe('unknown of run max_cost_usd $20.00 (1 call with no reported cost)');
+  expect(formatCost({ usd: null, callsWithoutCost: 0 }, 20)).toBeNull();
+});
+
 it('formatCost keeps small amounts readable', () => {
   const text = (usd: number) => formatCost({ usd, callsWithoutCost: 0 });
   expect([0, 0.00001, 0.0123, 1, 12.345].map(text)).toEqual(['$0.00', '<$0.0001', '$0.0123', '$1.00', '$12.35']);

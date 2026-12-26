@@ -175,7 +175,7 @@ describe("JSON run objects journey", () => {
     });
     expect(usage.rows[1].run_id).not.toBe("usage");
     expect(usage.totals).toMatchObject({ calls: 2, input_tokens_total: 1500, output_tokens: 25, cost_usd: 0.25 });
-    expect(usage.budget).toEqual({ used: 1525, max: 100000, raw: 1525 });
+    expect(usage.budget).toEqual({ used: 1525, max: 100000, raw: 1525, max_cost_usd: null });
 
     const text = await f.conduit(["run", "usage", "--run", "usage"]);
     expect(text.exitCode).toBe(0);

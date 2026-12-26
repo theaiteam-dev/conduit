@@ -44,12 +44,12 @@ security:
 const script = (id: string, next: string) => `
   - { id: ${id}, next: ${next}, worker: { kind: deterministic, role: work, command: bun, args: [${id}.ts] }, inputs: [], outputs: [] }`;
 /** One model call. The fake gateway bills 2 tokens for it. */
-const call = (id: string, next: string) => `
+const call = (id: string, next: string, model = "m") => `
   - id: ${id}
     next: ${next}
     worker:
       kind: transform
-      model: m
+      model: ${model}
       prompt_file: ask.md
       prompt_version: "1"
       output_schema: { fields: [{ name: ranking, type: array, required: true }] }
@@ -121,8 +121,8 @@ recoveryTest("a run killed after every station stops at its total token budget",
   // The count of interruptions in a row never got past 1, so it did not stop the run.
   expect(resumes().length).toBeGreaterThanOrEqual(2);
   expect(resumes().every(e => e.reason?.includes("attempt 1"))).toBe(true);
-  expect(alerts()[0]).toContain("A manual resume grants a new token and wall-clock allowance.");
-  expect(await status(id)).toContain("stopped trying. A manual resume grants a new token and wall-clock allowance.");
+  expect(alerts()[0]).toContain("A manual resume grants a new token, cost and wall-clock allowance.");
+  expect(await status(id)).toContain("stopped trying. A manual resume grants a new token, cost and wall-clock allowance.");
 
   await h.killListener();
   await h.restartListener();
@@ -156,6 +156,26 @@ recoveryTest("a run with no tokens left is refused, with one alert across a list
   await Bun.sleep(1_000);
   expect(alerts()).toHaveLength(1);
   expect(resumes()).toHaveLength(1);
+}, 60_000);
+
+recoveryTest("a run that has spent its cost cap is not resumed (issue #236)", async () => {
+  const id = await launch(
+    flow("max_cost_usd: 1", call("ask1", "wait", "usd-0.6") + script("wait", "ask2") + call("ask2", "wait2", "usd-0.6") + script("wait2", "done")),
+    { "wait.ts": waitOnce, "wait2.ts": "" },
+  );
+  await killBoth();
+  await h.restartListener();
+  await h.waitFor(() => alerts().length > 0);
+
+  // The resume had $0.40, so its one call ended the run. A new allowance of $1 would have covered it.
+  expect((await statusJson(id)).cause).toMatchObject({ code: "budget_exceeded", detail: { budget: "cost", limit: 0.4, used: 0.6 } });
+  expect(await status(id)).toContain("cost: $1.20 of run max_cost_usd $1.00");
+  expect(resumes()).toHaveLength(1);
+  await h.killListener();
+  await h.restartListener();
+  await Bun.sleep(1_000);
+  expect(resumes()).toHaveLength(1);
+  expect((await usage(id)).totals.calls).toBe(2);
 }, 60_000);
 
 recoveryTest("wall clock: driven time is deducted, downtime is not, and nothing left means one alert", async () => {
