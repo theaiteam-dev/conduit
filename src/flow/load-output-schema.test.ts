@@ -57,6 +57,7 @@ describe('output_schema at load (issue #228)', () => {
     ['type: string, unique: true', 'sets unique, which needs type: array'],
     ['type: number, min_length: 1', 'sets min_length, which needs type: string'],
     ['type: array, items: string, min_length: 1', 'sets min_length, which needs type: string. Use item_min_length for the items'],
+    ['type: array, items: number, min_length: 1', 'sets min_length, which needs type: string'],
     ['type: string, item_min_length: 1', 'sets item_min_length, which needs type: array and items: string'],
     ['type: array, items: number, item_min_length: 1', 'sets item_min_length, which needs type: array and items: string'],
     ['type: array, items: array', `has unknown items type "array". Use ${ITEMS}`],

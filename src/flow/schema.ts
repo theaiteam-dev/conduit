@@ -87,7 +87,7 @@ function fieldRuleProblems(field: Record<string, unknown>): string[] {
     if (has(rule) && type !== 'array') problems.push(`sets ${rule}, which needs type: array`);
   }
   if (has('min_length') && type !== 'string') {
-    problems.push(`sets min_length, which needs type: string${type === 'array' ? '. Use item_min_length for the items' : ''}`);
+    problems.push(`sets min_length, which needs type: string${type === 'array' && items === 'string' ? '. Use item_min_length for the items' : ''}`);
   }
   if (has('item_min_length') && !(type === 'array' && items === 'string')) {
     problems.push('sets item_min_length, which needs type: array and items: string');

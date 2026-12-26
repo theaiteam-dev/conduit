@@ -78,7 +78,7 @@ sig = "db5c51232f7e4504"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/flow/schema.ts#fieldRuleProblems"
-sig = "1661114a17375641"
+sig = "3bb515b861a6a07a"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -228,7 +228,7 @@ sig = "8b2beeae3949569f"
 [[bindings]]
 doc = "docs/agent-sdk-structured-output.md"
 target = "src/worker/structured-output.ts#structuredOutputSchema"
-sig = "e5e4a421976dd8cd"
+sig = "44d31ecc5fc1da0c"
 
 [[bindings]]
 doc = "docs/agent-sdk-structured-output.md"

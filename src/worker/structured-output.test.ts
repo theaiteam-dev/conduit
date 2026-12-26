@@ -35,8 +35,8 @@ describe('StructuredOutput schema contract', () => {
     expect(structuredOutputSchema(lists)).toEqual({
       type: 'object',
       properties: {
-        summary: { type: 'string', minLength: 2 },
-        names: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1, maxItems: 3, uniqueItems: true },
+        summary: { type: 'string', minLength: 2, description: 'At least 2 characters, not counting whitespace at the start and end' },
+        names: { type: 'array', items: { type: 'string', minLength: 1, description: 'At least 1 character, not counting whitespace at the start and end' }, minItems: 1, maxItems: 3, uniqueItems: true },
         rows: { type: 'array' },
       },
       required: ['summary', 'names'],

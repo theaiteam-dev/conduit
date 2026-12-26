@@ -7,12 +7,18 @@ export interface StructuredOutputSpec {
   path: string;
 }
 
+function minLengthSchema(n: number | undefined): Record<string, unknown> {
+  if (n === undefined) return {};
+  return { minLength: n, description: `At least ${n} character${n === 1 ? '' : 's'}, not counting whitespace at the start and end` };
+}
+
 /**
  * The JSON Schema given to the SDK as `outputFormat`. The pinned CLI validates
  * each StructuredOutput call against it and sends it to the model as the tool's
  * input schema. It supports every keyword used here. minLength counts
  * surrounding whitespace, which min_length does not, so the CLI can pass a
- * padded string that validateStructuredOutput then refuses.
+ * padded string that the tool gate then denies through
+ * validateStructuredOutput. The description tells the model the exact rule.
  */
 export function structuredOutputSchema(fields: StationOutputField[]): Record<string, unknown> {
   if (fields.length === 0) throw new Error('StructuredOutput requires output_schema.fields');
@@ -23,9 +29,9 @@ export function structuredOutputSchema(fields: StationOutputField[]): Record<str
     if (Object.hasOwn(properties, field.name)) throw new Error(`StructuredOutput has a duplicate field: ${field.name}`);
     properties[field.name] = {
       type: field.type,
-      ...(field.min_length !== undefined && { minLength: field.min_length }),
+      ...minLengthSchema(field.min_length),
       ...(field.items !== undefined && {
-        items: { type: field.items, ...(field.item_min_length !== undefined && { minLength: field.item_min_length }) },
+        items: { type: field.items, ...minLengthSchema(field.item_min_length) },
       }),
       ...(field.min_items !== undefined && { minItems: field.min_items }),
       ...(field.max_items !== undefined && { maxItems: field.max_items }),

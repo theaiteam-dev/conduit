@@ -29,13 +29,14 @@ checked by the same validator. In addition, undeclared fields are rejected.
 | `items` | `items: { type }` |
 | `min_items`, `max_items` | `minItems`, `maxItems` |
 | `unique: true` | `uniqueItems: true` |
-| `min_length`, `item_min_length` | `minLength` |
+| `min_length` | `minLength`, with the exact rule in `description` |
+| `item_min_length` | the same two, inside `items` |
 
 The Claude Code CLI in the pinned SDK (0.3.284) accepts all of these keywords, sends
 them to the model as the tool's input schema and refuses a call that breaks one.
 `minLength` counts whitespace at the start and end and `min_length` does not. The
-engine's own check refuses a padded string that the CLI let through, and the model
-is told why.
+tool gate denies a padded string that the CLI would let through, and the model gets
+the reason and can call the tool again.
 
 The first resolved declared output receives the JSON result. The card must own
 the output entry itself, even if ordinary tool writes use the project boundary.
