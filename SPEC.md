@@ -930,7 +930,8 @@ id becomes an event and a run **only while a slot is free**. Never save an item 
 cannot start, because the next poll decides the order again. A flow that left items polls
 again when a slot frees, after saved work and longest-waiting flow first. Do not start a
 script while every slot is busy, or two for one flow. A poll also runs when the listener
-starts. The binding needs a limit on concurrent runs. An id is remembered for good. A
+starts. The binding needs a limit on concurrent runs. The id of an item
+that became an event is remembered for good, in `ingress_events` like every event id. A
 keyed item (`run_key`) whose run cannot take a pass yet is left unsaved, not coalesced,
 and waits for the next poll. Drop a due time that comes during the flow's own poll. A
 non-zero exit, a timeout, more than 1 MiB of output, output of another shape or a script

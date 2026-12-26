@@ -697,7 +697,7 @@ clock, to decide which day a report covers, because a run can start late. A
 | Queued, running, or parked behind a rate limit | Skipped |
 | Interrupted, and the listener will resume it | Skipped |
 | Its launch failed, and the listener will launch it again | Skipped |
-| Holding a card for a person | Starts |
+| Holding a card for a person, and its driver has exited | Starts |
 | Halted, for example on its budget, or its automatic recovery stopped | Starts |
 | Finished | Starts |
 

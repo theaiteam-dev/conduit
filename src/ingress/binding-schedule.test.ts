@@ -76,7 +76,7 @@ describe('loadFlow', () => {
       writeFileSync(path, `flow: f
 flow_version: 1
 terminal_lanes: [done, scrap, hold]
-security: { bash: { allow: ${allow} } }
+${allow === '' ? '' : `security: { bash: { allow: ${allow} } }`}
 stations:
   - { id: a, next: done, worker: { kind: deterministic, command: bun, args: [a.ts] } }
 channels: { ingress: ${JSON.stringify(ingress)} }
@@ -96,6 +96,7 @@ channels: { ingress: ${JSON.stringify(ingress)} }
 
   it('refuses a poll command outside the allowlist, and an unknown key', () => {
     expect(load({ ...poll, poll: { command: 'python3' } })).toEqual(['INVALID_POLL']);
+    expect(load(poll, '')).toEqual(['INVALID_POLL']);
     expect(load(poll, '5')).toEqual(expect.arrayContaining(['INVALID_POLL', 'COMMAND_NOT_ALLOWLISTED']));
     expect(load({ ...poll, poll: { command: 'bun', retries: 2 } })).toEqual(['UNKNOWN_KEY']);
   });

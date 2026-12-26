@@ -969,10 +969,11 @@ function validateSchedule(yaml: RawYaml): FlowValidationError[] {
   const parsed = parseIngressBinding(yaml.channels?.ingress);
   if (!parsed.ok) return [{ code: parsed.error.code, message: `channels.ingress: ${parsed.error.message}` }];
   const poll = parsed.binding.type === 'schedule' ? parsed.binding.poll : undefined;
-  if (poll === undefined || commandAllowlist(yaml)?.includes(poll.command)) return [];
+  const allow = commandAllowlist(yaml);
+  if (poll === undefined || allow?.includes(poll.command)) return [];
   return [{
     code: 'INVALID_POLL',
-    message: `channels.ingress: poll command '${poll.command}' is not in security.bash.allow`,
+    message: `channels.ingress: poll command '${poll.command}' ${allow ? 'is not in' : 'needs an entry in'} security.bash.allow`,
   }];
 }
 
