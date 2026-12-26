@@ -182,7 +182,10 @@ function seedFullRun(): void {
   db.appendHarnessEvent({
     runId: RUN, cardId: `entry-${RUN}`, station: 'review', attempt: 0, invocationId: 'inv-1', seq: 0,
     kind: 'rate-limit', atMs: NOW * 1000 + 5, rateLimitStatus: 'allowed',
-    rateLimitWindows: [{ name: 'five_hour', utilization: 0.4, resetsAtMs: (NOW + 60) * 1000 }],
+    rateLimitWindows: [
+      { name: 'five_hour', utilization: 0.4, resetsAtMs: (NOW + 60) * 1000 },
+      { name: 'no_reset', utilization: 0.1, resetsAtMs: Number.NaN },
+    ],
   });
 }
 
@@ -222,6 +225,7 @@ describe('contract: exact keys and value types', () => {
     expectShape(withEvents, { ...EXPORT_SHAPE, harness_events: [HARNESS_EVENT_SHAPE] });
     expect(withEvents.harness_events![0]!.rate_limit_windows).toEqual([
       { name: 'five_hour', utilization: 0.4, resets_at: iso(NOW + 60) },
+      { name: 'no_reset', utilization: 0.1, resets_at: null },
     ]);
   });
 
@@ -492,6 +496,15 @@ describe('buildRunUsage', () => {
       expect(rows[1]).toMatchObject({ run_id: RUN, station: 'sub', span: 'subflow', input_tokens_total: 50, calls_without_cache_split: 1 });
       expect(rows[1]!.cost_usd).toBeCloseTo(0.1, 9);
       expect(totals.input_tokens_total + totals.output_tokens).toBe(150);
+    });
+
+    it("keeps cost the child's spans do not hold when their tokens cover the roll-up", () => {
+      childSpan();
+      rollUp(100, 0.3);
+      const { rows, totals, budget } = buildRunUsage(db, RUN);
+      expect(rows[1]).toMatchObject({ run_id: RUN, span: 'subflow', input_tokens_total: 0 });
+      expect(totals.cost_usd).toBeCloseTo(0.3, 9);
+      expect(budget.used).toBe(100);
     });
 
     it('keeps the roll-up when the child left no spans, unless it spent nothing', () => {

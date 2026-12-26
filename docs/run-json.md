@@ -207,7 +207,9 @@ fields from `calls` down, over all rows.
 ## `conduit.run-export/v1`
 
 The run's full record, for reports and replays. It holds no prompts and no
-station output. Gate findings are in it, and they are text a critic wrote.
+station output. Gate findings are in it, and they are text a critic wrote. Reasons and span
+`attributes` can hold error messages and file paths, so read an export before you
+share it.
 
 | Field | Type | Meaning |
 |---|---|---|

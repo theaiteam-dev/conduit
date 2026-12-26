@@ -323,7 +323,7 @@ sig = "81d06b05636a48df"
 [[bindings]]
 doc = "docs/run-json.md"
 target = "src/run/run-json.ts#buildRunExport"
-sig = "50304c27b959502a"
+sig = "69cbd3f502a1d858"
 
 [[bindings]]
 doc = "docs/run-json.md"

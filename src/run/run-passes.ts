@@ -96,7 +96,6 @@ export function remainingRunTokens(
 type LeafRow = SpanBudgetRow;
 
 /** Every token of a span, unweighted. */
-
 export function rawTokens(row: SpanBudgetRow): number {
   return row.inputTokens + row.outputTokens + row.cacheReadInputTokens + row.cacheCreationInputTokens;
 }
@@ -106,7 +105,7 @@ export function rawTokens(row: SpanBudgetRow): number {
  * run's spans, recursively, so each row names the adapter that billed it. A
  * subflow span whose child run has no spans in the journal stays as it is
  * (its `subflow:` adapter is unknown, so it weighs 1 per class). When the
- * child's spans hold less than the subflow span recorded, the difference is
+ * child's spans hold fewer tokens or less cost than the subflow span recorded, the difference is
  * kept as a row of uncached input with no adapter, so it counts at 1 as the
  * executor's roll-up fold counted it (ADR-0014: tokens the data does not
  * account for count at 1). That row keeps the subflow span's run, station and
@@ -124,15 +123,16 @@ export function leafRows(
       const childRows = leafRows(db, child, new Set([...seen, child]));
       if (childRows.length > 0) {
         const uncovered = rawTokens(row) - childRows.reduce((n, r) => n + rawTokens(r), 0);
-        if (uncovered > 0) {
-          const uncoveredCost = (row.costUsd ?? 0) - childRows.reduce((n, r) => n + (r.costUsd ?? 0), 0);
+        // Below a nano-dollar is rounding left by the subtraction.
+        const costGap = (row.costUsd ?? 0) - childRows.reduce((n, r) => n + (r.costUsd ?? 0), 0);
+        const uncoveredCost = costGap > 1e-9 ? costGap : 0;
+        if (uncovered > 0 || uncoveredCost > 0) {
           childRows.push({
             ...row,
-            adapter: null, childRunId: null, inputTokens: uncovered, outputTokens: 0,
+            adapter: null, childRunId: null, inputTokens: Math.max(uncovered, 0), outputTokens: 0,
             cacheReadInputTokens: 0, cacheCreationInputTokens: 0, cacheSplit: false, cacheCreationReported: false,
             hasUsage: true, usageUnknown: false, durationMs: null,
-            // Below a nano-dollar is rounding left by the subtraction.
-            costUsd: uncoveredCost > 1e-9 ? uncoveredCost : 0,
+            costUsd: uncoveredCost,
           });
         }
         observeChild?.(child, childRows);

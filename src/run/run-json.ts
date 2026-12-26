@@ -604,7 +604,8 @@ export function buildRunExport(
   now: number,
   opts: { harnessEvents?: boolean; liveness?: LeaseLiveness } = {},
 ): RunExportJson {
-  return {
+  // One snapshot of the state DB, so the cards match the counts in the status.
+  return db.getStateDb().transaction((): RunExportJson => ({
     schema: RUN_EXPORT_SCHEMA,
     run_id: runId,
     status: buildRunStatus(db, runId, now, opts.liveness),
@@ -612,7 +613,7 @@ export function buildRunExport(
     card_log: db.getCardLogForRun(runId).map(exportCardLog),
     spans: db.getJournalSpansForRun(runId).map(exportSpan),
     ...(opts.harnessEvents === true && { harness_events: db.getHarnessEventsForRun(runId).map(exportHarnessEvent) }),
-  };
+  }))();
 }
 
 function isoSeconds(epochSeconds: number): string {
