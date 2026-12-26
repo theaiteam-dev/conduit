@@ -751,6 +751,24 @@ by its passes, so `conduit resume` of a run that has taken more than one pass
 gets only what earlier invocations left, and is refused when nothing is left.
 Earlier passes' spend counts with the same per-adapter cache weights as the run budget.
 
+### Choose values for one run (`--set`)
+
+A flow can declare [run settings](../SPEC.md#run-settings-settings) such as a model or
+a timeout. `conduit explain <flow.yaml>` lists them with their types, defaults and
+environment variables. Give a value for one run with `--set`, once per setting:
+
+```bash
+conduit run examples/branching/flow.yaml --input brief.json --run-id job-1 \
+  --set draft_model=other-model --set max_tokens=50000
+```
+
+Without `--set`, the run takes the setting's environment variable, then the engine
+manifest's value when the listener starts it, then the default. A value that does not
+fit stops the run before it starts. `conduit run status --run job-1` prints each
+setting with its value and source. `conduit resume` keeps the values the run started
+with and takes no `--set`. The values are stored and printed, so **do not use a
+setting for a secret**.
+
 ### Alternative: run from the engine image during development
 
 ```bash

@@ -13,6 +13,8 @@
  *   global_alert_channel: "#conduit-ops"       # optional
  *   max_concurrent_runs: 2                     # optional run backpressure (the original listener-backpressure work)
  *   shutdown_grace_seconds: 3600               # optional wait for live runs on SIGTERM (#223)
+ *   settings:                                  # optional run settings per flow (#220), not for secrets
+ *     studio: { depth: deep }
  *
  * Config is validated, not trusted (design principle): unknown top-level
  * keys, a missing/empty flows map, or non-string entries are load errors —
@@ -36,6 +38,8 @@ export interface EngineManifest {
   maxConcurrentRuns?: number;
   /** How long SIGTERM or SIGINT waits for live runs (issue #223). Omitted means 0: exit at once. */
   shutdownGraceSeconds?: number;
+  /** flowName → setting name → value (issue #220). The flow's load checks the names and values. */
+  settings?: Record<string, Record<string, unknown>>;
 }
 
 export interface ManifestError {
@@ -47,7 +51,7 @@ export type ParseManifestResult =
   | { ok: true; manifest: EngineManifest }
   | { ok: false; errors: ManifestError[] };
 
-const KNOWN_TOP_LEVEL_KEYS = new Set(['flows', 'global_alert_channel', 'max_concurrent_runs', 'shutdown_grace_seconds']);
+const KNOWN_TOP_LEVEL_KEYS = new Set(['flows', 'global_alert_channel', 'max_concurrent_runs', 'shutdown_grace_seconds', 'settings']);
 
 /** Flow names must be addressable in logs/CLI args — same charset as run ids. */
 const FLOW_NAME_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
@@ -149,6 +153,24 @@ export function parseEngineManifest(yamlText: string, manifestDir: string): Pars
     });
   }
 
+  const rawSettings = doc['settings'];
+  const settings: Record<string, Record<string, unknown>> = {};
+  const isMapping = (value: unknown): value is Record<string, unknown> =>
+    value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (rawSettings !== undefined && !isMapping(rawSettings)) {
+    errors.push({ code: 'MANIFEST_INVALID_SETTINGS', message: '`settings:` must map flow names to mappings of setting values' });
+  } else {
+    for (const [name, values] of Object.entries(rawSettings ?? {})) {
+      if (!Object.hasOwn(flows, name)) {
+        errors.push({ code: 'MANIFEST_INVALID_SETTINGS', message: `settings names flow '${name}', which is not under \`flows:\`` });
+      } else if (!isMapping(values)) {
+        errors.push({ code: 'MANIFEST_INVALID_SETTINGS', message: `settings for flow '${name}' must be a mapping of setting names to values` });
+      } else {
+        settings[name] = values;
+      }
+    }
+  }
+
   if (errors.length > 0) return { ok: false, errors };
 
   return {
@@ -158,6 +180,7 @@ export function parseEngineManifest(yamlText: string, manifestDir: string): Pars
       ...(typeof rawAlertChannel === 'string' && { globalAlertChannel: rawAlertChannel }),
       ...(typeof rawMaxConcurrentRuns === 'number' && { maxConcurrentRuns: rawMaxConcurrentRuns }),
       ...(typeof rawGrace === 'number' && { shutdownGraceSeconds: rawGrace }),
+      ...(rawSettings !== undefined && { settings }),
     },
   };
 }

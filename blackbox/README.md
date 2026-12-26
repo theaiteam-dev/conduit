@@ -23,6 +23,11 @@ user or CI consumer actually sees, not internal implementation details.
   during a run with `--concurrency 2` and checks that the workers still run the
   flow from run start. It also checks that `conduit resume` uses the current
   file (#240).
+- `run-settings.test.ts` runs one flow file with values from `--set`, the
+  environment, the engine manifest and the defaults (#220): bad values start
+  nothing, a resume and a listener restart keep the values a run started with,
+  a new pass of a keyed run takes the current ones, and `CONDUIT_SETTING_*` is
+  the same at `--concurrency` 1 and 4. The recovered run needs cgroup v2.
 - `host-lock.test.ts` runs two flows with their own state databases that share
   a `worker.host_lock` (#230), at `--concurrency` 1 and 2: their commands never
   overlap, `flock(1)` takes part, a SIGKILL of the kernel keeps the lock until

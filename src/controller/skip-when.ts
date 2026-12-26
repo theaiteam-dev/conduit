@@ -19,7 +19,7 @@ import type { Database } from 'bun:sqlite';
 import { readFileSync } from 'node:fs';
 import { readLatestCheckpoint } from '../checkpoint/checkpoint';
 import { resolveInputPath, SEED_INPUT } from '../flow/resolve-input';
-import type { SkipWhenConfig, SkipWhenScalar } from '../types/kernel';
+import type { ResolvedSetting, SkipWhenConfig, SkipWhenScalar } from '../types/kernel';
 
 export type SkipDecision =
   | { action: 'skip'; value: SkipWhenScalar }
@@ -35,11 +35,13 @@ export interface SkipEvalContext {
   /** The run's project root; a relative owned_paths[0] resolves against it, not the cwd. */
   projectRoot: string;
   card: { id: string; owned_paths: readonly string[] };
+  /** The run's setting values, read for `source: setting` (issue #220). */
+  settings?: readonly ResolvedSetting[];
 }
 
 /** Render a predicate for the card_log and diagnostics, e.g. `seed.x == true`. */
 export function describeSkipWhen(pred: SkipWhenConfig): string {
-  const where = pred.source === 'seed' ? 'seed' : `output(${pred.station})`;
+  const where = pred.source === 'output' ? `output(${pred.station})` : pred.source;
   return `${where}.${pred.field} == ${JSON.stringify(pred.equals)}`;
 }
 
@@ -96,9 +98,16 @@ function readOutput(ctx: SkipEvalContext, station: string): DocumentRead {
   return { ok: true, doc: record.output.payload, origin: `the output of station '${station}'` };
 }
 
+function readSettings(ctx: SkipEvalContext): DocumentRead {
+  return { ok: true, doc: Object.fromEntries((ctx.settings ?? []).map(s => [s.name, s.value])), origin: "the run's settings" };
+}
+
 /** Evaluate `pred` against the card's state. Never throws on bad card state. */
 export function evaluateSkipWhen(pred: SkipWhenConfig, ctx: SkipEvalContext): SkipDecision {
-  const read = pred.source === 'seed' ? readSeed(ctx) : readOutput(ctx, pred.station);
+  const read =
+    pred.source === 'seed' ? readSeed(ctx)
+    : pred.source === 'output' ? readOutput(ctx, pred.station)
+    : readSettings(ctx);
   if (!read.ok) return { action: 'hold', reason: read.reason };
 
   const { doc, origin } = read;

@@ -33,6 +33,17 @@ historical context, not public releases or public repository history.
 
 ### Added
 
+- Run settings ([#220](https://github.com/theaiteam-dev/conduit/issues/220)): a
+  flow declares typed values under `settings:` and uses them as
+  `${settings.name}` for models, timeouts, model parameters, rework caps and
+  budgets. A run takes each value from `conduit run --set name=value`, the
+  setting's environment variable, the engine manifest's `settings:` or the
+  default, in that order, and a value that does not fit stops it before it
+  starts. The values are saved with the run, so a resume keeps them. They reach
+  deterministic commands as `CONDUIT_SETTING_<NAME>`, `skip_when` as
+  `source: setting`, and `conduit run status` (`settings` in the JSON). They
+  are stored and printed, so they are not for secrets. The state database moves
+  to schema version 17. See [SPEC §4](./SPEC.md#run-settings-settings).
 - `worker.host_lock` on a deterministic station
   ([#230](https://github.com/theaiteam-dev/conduit/issues/230)): a named lock
   that one command on the host holds at a time, across flows, state databases

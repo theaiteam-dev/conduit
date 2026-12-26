@@ -5,6 +5,7 @@
  * docs/run-json.md. A renamed or removed one needs a new schema version.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { saveRunSettings } from './run-settings';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -114,6 +115,7 @@ const STATUS_SHAPE: Shape = {
     cause: { code: 'string', detail: 'object', message: 'string' },
   }],
   host_lock_waits: [{ card_id: 'string', station: 'string', lock: 'string', since: 'string' }],
+  settings: [{ name: 'string', value: 'string|number|boolean', source: 'string' }],
   passes: { last: 'number', can_append: 'boolean', blocked_by: 'string|null', detail: 'string|null' },
   ingress: {
     flow_id: 'string|null', run_key: ['string'], max_passes: 'number|null', pending_event_id: 'string|null',
@@ -171,6 +173,7 @@ const HARNESS_EVENT_SHAPE: Shape = {
 /** A run that fills every nested object at least once. */
 function seedFullRun(): void {
   seedRun('running', null, { holder: 'live' });
+  saveRunSettings(db.getStateDb(), RUN, 1, [{ name: 'depth', value: 'deep', source: 'manifest' }]);
   seedCard('queued', 'render', 'ready', { attempt: 0 });
   db.appendJournalSpan({
     runId: RUN, cardId: 'queued', station: 'render', attempt: 0, name: 'render.host-lock-wait', attributes: { host_lock: 'gpu', since: NOW - 60 },
@@ -268,7 +271,7 @@ describe('buildRunStatus', () => {
       cards: { total: 1, done: 1, scrapped: 0, held: 0, unfinished: 0 },
       stopped_cards: [], host_lock_waits: [],
       passes: { last: 1, can_append: true, blocked_by: null, detail: null },
-      ingress: null,
+      settings: [], ingress: null,
     });
   });
 

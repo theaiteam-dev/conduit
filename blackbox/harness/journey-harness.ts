@@ -1028,6 +1028,8 @@ export async function startJourneyHarness(opts?: {
   listenerCgroup?: () => string;
   /** Serve from an engine manifest that sets this, above 0 in the listener's own process group (#223). */
   shutdownGraceSeconds?: number;
+  /** Serve from an engine manifest with this YAML under `settings:` (#220). It is `engine.yaml`, beside the HTTP anchor flow. */
+  manifestSettings?: string;
   /** Extra env for the listener and `runConduit`. */
   env?: Record<string, string>;
 }): Promise<Harness> {
@@ -1102,14 +1104,15 @@ export async function startJourneyHarness(opts?: {
     }),
     ...opts?.env,
   };
-  const useManifest = opts?.shutdownGraceSeconds !== undefined;
+  const useManifest = opts?.shutdownGraceSeconds !== undefined || opts?.manifestSettings !== undefined;
   const graceful = (opts?.shutdownGraceSeconds ?? 0) > 0;
   const manifest = join(ws.root, "engine.yaml");
   if (useManifest) {
     writeFileSync(manifest, `flows:
   journey: ${JSON.stringify(ws.flowPath)}
   httpanchor: ${JSON.stringify(httpFlow)}
-shutdown_grace_seconds: ${opts.shutdownGraceSeconds}
+shutdown_grace_seconds: ${opts?.shutdownGraceSeconds ?? 0}
+settings: ${opts?.manifestSettings ?? "{}"}
 `);
   }
 

@@ -318,7 +318,7 @@ includes YAML merge keys (`<<`) and keys in the wrong block. For example,
 a maker's timeout belongs at `worker.timeout_seconds`.
 The [key table](src/flow/load.ts) covers every configuration
 mapping. Authors choose the names inside `worker.params`, `check.critic.params`
-and `channels.ingress.substrate`. The loader checks `skip_when.equals` as a
+and `channels.ingress.substrate`, and the names under `settings`. The loader checks `skip_when.equals` as a
 scalar value. Child flow errors appear under `SUBFLOW_INVALID`.
 
 Each `image_inputs` entry accepts only `path`, for example
@@ -617,6 +617,100 @@ across runs, flows, state databases and containers
   being taken as a `<station>.host-lock` span with `waited_seconds`. `conduit run status` names
   the waiting cards while a process drives the run.
 
+### Run settings (`settings`)
+
+A flow can declare values that each run chooses, so one file serves several models or
+depths ([#220](https://github.com/theaiteam-dev/conduit/issues/220)):
+
+```yaml
+settings:
+  reviewer_model: { type: string, default: glm-5p3-flash, env: REVIEWER_MODEL }
+  depth:          { type: string, default: normal, enum: [quick, normal, deep] }
+  review_seconds: { type: integer, default: 600, min: 60, max: 3600 }
+  fixed_plan:     { type: boolean, default: false }
+
+stations:
+  - id: review
+    worker:
+      kind: transform
+      model: ${settings.reviewer_model}
+      timeout_seconds: ${settings.review_seconds}
+```
+
+**Settings are not for secrets.** Their values are stored in the state DB, printed by
+`conduit run status` and passed to every deterministic command. Read a secret from the
+environment instead. The loader refuses a `string` setting whose `env` name looks like a
+credential's (it contains, for example, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH` or
+`API_KEY`), and an error about any other such variable does not show its value.
+
+**Declaring.** `type` is `string`, `integer`, `number` or `boolean`. `min` and `max` go
+with the two number types and `enum` with `string`. A setting without a `default` is
+required: a run that has no value for it does not start. `env` names an environment
+variable that can give the value. A name matches `^[a-z][a-z0-9_]*$`.
+
+**Where a value comes from**, strongest first:
+
+1. `conduit run <flow> --set name=value`, repeatable. The last one for a name counts.
+2. The environment variable named by `env`. An empty one counts as not set.
+3. The engine manifest, for a flow served by `conduit listen --manifest` (§4A).
+4. `default`.
+
+The first two are text and are converted strictly: `true` or `false`, and a number with
+nothing before or after it. A manifest value or a default must already have the declared
+type. Only the value that counts is checked.
+
+**Using one.** A reference is the whole value, `${settings.name}`. It is replaced in the
+parsed document with the typed value, before every other check, so a bad timeout fails
+with the same code as one written in the file, and a value with quotes, newlines or YAML
+syntax stays one string. Inside `{ }` or `[ ]` YAML needs quotes around it:
+`{ max_tokens: "${settings.max}" }`. Any other `${...}` text is left as it is. A
+reference is allowed in these fields and refused everywhere else, also in `command`,
+`args`, `tools`, `security` and `run_as`, because those fix what a run may do:
+
+| Block | Fields |
+|---|---|
+| `worker` | `model`, `timeout_seconds`, `idle_timeout_seconds`, values inside `params` |
+| `check` | `rework_cap` |
+| `check.critic` | `model`, `timeout_seconds`, values inside `params` |
+| `budgets` | every number |
+
+Deterministic stations get every setting as `CONDUIT_SETTING_<NAME>`, with the name in
+upper case, from the kernel and from a pooled worker alike. `skip_when` can read a
+setting (below).
+
+**A run's values are fixed when its work starts.** The kernel resolves them before it
+seeds anything and saves them, with their sources, in the transaction that seeds the
+entry card (`run_settings`, §11). A launch that failed before it seeded a card resolves
+them again when it is retried.
+
+- `conduit resume` uses the saved values, also when the environment, the manifest or a
+  default has changed since, and takes no `--set`. `conduit run` of an existing run id
+  uses them too, and refuses a `--set` that differs.
+- A new pass (§4A) resolves the values again and saves its own.
+- After an edit of the flow file, a setting with no saved value takes its current value
+  on the next resume, and that value is saved. This is also how a run from before this
+  feature gets its values. The saved value of a removed setting is ignored. A saved
+  value that no longer fits its declaration stops the resume with an error, before any
+  run is driven.
+- The binding stamp (§5) does not contain the settings. It changes when a value changes
+  the station's model, as an edit of the file would.
+- A `kind: subflow` child is its own run. It resolves its settings from the environment
+  and its defaults. Nothing passes from the parent.
+
+`conduit explain` and `conduit build` start nothing: they use the defaults and accept a
+required setting that has no value. `conduit doctor <flow>` resolves the settings as
+`conduit run` without `--set` would.
+
+| Code | When |
+|---|---|
+| `INVALID_SETTING` | a declaration is wrong, its default included |
+| `UNKNOWN_SETTING` | a reference, `--set`, the manifest or `skip_when` names a setting the flow does not declare |
+| `INVALID_SETTING_VALUE` | a value does not fit its declaration, or differs from the one the run started with. The message names the source |
+| `MISSING_SETTING` | a required setting has no value |
+| `SETTING_NOT_ALLOWED_HERE` | a reference stands in another field, is only part of a value, or has a type the field does not take |
+
+One load reports all of them.
+
 ### Skipping a station (`skip_when`)
 
 Fan-out children are homogeneous: each one walks the same station chain. A station can
@@ -639,6 +733,9 @@ declare a predicate that lets the kernel pass a card straight through to the sta
   this station through its `next` chain, and must not itself declare `skip_when`: a
   skipped station writes no checkpoint, so on a pass where it skips, the read would return
   its checkpoint from an earlier pass instead of the current one.
+- **`source: setting`** reads the run's value of a declared setting, for example
+  `{ source: setting, field: fixed_plan, equals: true }`. `equals` must have the
+  setting's type.
 - **`equals`** is a string, number or boolean. The comparison is strict equality, with no
   coercion.
 
@@ -654,7 +751,8 @@ The loader rejects:
 | Code | When |
 |---|---|
 | `UNKNOWN_KEY` | the predicate contains a key outside `source`, `field`, `equals` and `station` |
-| `INVALID_SKIP_WHEN` | the predicate needs a mapping, a known source, a non-empty field and a scalar value. Only an output predicate can name a station, which must be an upstream transform declaring the field in its output schema |
+| `INVALID_SKIP_WHEN` | the predicate needs a mapping, a known source, a non-empty field and a scalar value. Only an output predicate can name a station, which must be an upstream transform declaring the field in its output schema. A setting predicate's `equals` must have the setting's type |
+| `UNKNOWN_SETTING` | a `source: setting` predicate names a setting the flow does not declare |
 | `SKIP_WHEN_WITHOUT_NEXT` | the station declares no `next` to skip to |
 | `SKIP_WHEN_OUTPUTS_CONSUMED` | another station lists one of this station's `outputs` in its `inputs`; a skipped station writes none of them |
 | `SKIP_WHEN_ON_REWORK_TARGET` | a `check.on_reject` targets this station; the card would skip again and return to the gate unchanged |
@@ -1636,8 +1734,8 @@ be resident:
 **A run uses one version of `flow.yaml`.** The kernel reads and validates it when the run
 starts, and nothing the run dispatches reads it again
 ([#240](https://github.com/theaiteam-dev/conduit/issues/240)). A pooled worker never opens
-the file. `START_WORK` carries the station's command, arguments, timeout and the run's
-command allowlist, all from the flow the kernel validated, and the worker applies the
+the file. `START_WORK` carries the station's command, arguments, timeout, the run's
+command allowlist and the run's settings (§4) as `CONDUIT_SETTING_*` variables, all from the flow the kernel validated, and the worker applies the
 allowlist again before it spawns. For a station with a host lock (§4) it says that the worker
 inherited the locked file. Editing, breaking or removing `flow.yaml` during a run
 therefore changes nothing that run executes. This covers `flow.yaml` only: scripts, prompt
@@ -1653,7 +1751,8 @@ outcome, so the card returns to `ready` when its lease expires.
 `conduit resume` starts a new kernel process, so it reads `flow.yaml` again and uses that
 version, for its workers too. It refuses a file that does not validate, or whose
 `flow_version` differs from the run's pin without `--rebind` (§5), before it changes any
-card. An edit that keeps `flow_version` is not detected and takes effect on resume.
+card. An edit that keeps `flow_version` is not detected and takes effect on resume, except
+that the run keeps its saved setting values (§4).
 
 **But the database is the authority, not process memory.** The §10 tick stays *stateless* —
 each cycle recomputes the plan from SQLite (idempotent action IDs and all). The daemon is a
@@ -1685,6 +1784,7 @@ write-lock contention at batch scale (rev-1 M1).
 | `outbox` | effectful-side-effect intent log + idempotency keys (§5) |
 | `active_workers` | claimed slots, pooled worker identity (`pid`, `pid_start_time`) and **heartbeat lease** (`lease_until`) (§9, rev-1 H8) |
 | `runs` | per-run lease including clock and cgroup identity (`holder_clock`, `holder_cgroup`), workspace, flow version, status, outcome, halt cause, stop cause (§3) and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
+| `run_settings` | the setting values each pass started with, and their sources (§4) |
 | `pending_hitl_resumes` | selections awaiting lease acquisition by the next driver |
 | `resume_notices` | pending operator notifications for stopped recoveries |
 | `subflow_holds` | child run and attempt that a held parent must recheck |

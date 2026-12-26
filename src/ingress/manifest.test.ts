@@ -127,6 +127,17 @@ max_concurrent_runs: 2
     }
   });
 
+  it('parses settings per flow and leaves them out when omitted (#220)', () => {
+    expect(expectOk('flows:\n  a: ./a.yaml\nsettings:\n  a: { depth: deep, n: 5, on: true }\n').settings).toEqual({ a: { depth: 'deep', n: 5, on: true } });
+    expect(expectOk('flows:\n  a: ./a.yaml\n').settings).toBeUndefined();
+  });
+
+  it('rejects settings that are not mappings or name a flow the manifest does not host', () => {
+    for (const bad of ['[a]', 'text', '~', '{ a: deep }', '{ a: ~ }', '{ b: { depth: deep } }', '{ constructor: { depth: deep } }']) {
+      expectCodes(`flows:\n  a: ./a.yaml\nsettings: ${bad}\n`, 'MANIFEST_INVALID_SETTINGS');
+    }
+  });
+
   it('collects multiple errors in one pass instead of stopping at the first', () => {
     const errors = expectCodes(
       'flows:\n  "bad name!": ./a.yaml\n  b: 7\nextra: 1\n',
