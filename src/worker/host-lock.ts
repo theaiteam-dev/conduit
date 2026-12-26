@@ -55,10 +55,12 @@ function flock(fd: number): number {
           __errno_location: { args: [], returns: FFIType.ptr },
         });
         libcFlock = (f) => {
-          for (;;) {
+          // errno is read in a second call, and the runtime could change it in
+          // between, so an unexpected value counts only when it comes back.
+          for (let tries = 1; ; tries++) {
             if (symbols.flock(f, LOCK_EX_NB) === 0) return 0;
             const errno = read.i32(symbols.__errno_location()!, 0);
-            if (errno !== EINTR) return errno;
+            if (errno === EWOULDBLOCK || (errno !== EINTR && tries >= 5)) return errno;
           }
         };
         break;

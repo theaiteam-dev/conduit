@@ -95,7 +95,8 @@ describe('the command holds the lock', () => {
     writeFileSync(join(dir, 'hold.sh'), 'touch started\nwhile [ ! -e release ]; do sleep 0.02; done\n');
     const hold = new HostLockHold(tryHostLock('gpu', env)!);
     const command = run(['hold.sh'], hold.fd);
-    while (!existsSync(join(dir, 'started'))) await Bun.sleep(10);
+    for (let n = 0; n < 400 && !existsSync(join(dir, 'started')); n++) await Bun.sleep(10);
+    expect(existsSync(join(dir, 'started'))).toBe(true);
     hold.release();
     hold.release();
     expect(free()).toBe(false);

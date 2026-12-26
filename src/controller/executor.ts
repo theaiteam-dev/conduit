@@ -566,10 +566,13 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
   // Issue #230: cards that wait for a host lock held elsewhere, and since
   // when, keyed by card, station and attempt. In memory, so a resumed run starts
   // the wait again.
-  const lockWaits = new Map<string, { cardId: string; since: number }>();
-  /** Drop the waits of cards that left `ready` some other way, such as a wave budget. */
+  const lockWaits = new Map<string, { cardId: string; station: string; attempt: number; since: number }>();
+  /** Drops the waits of cards that no longer wait: a wave budget or a person can move one. */
   const hasHostLockWait = (): boolean => {
-    for (const [key, { cardId }] of lockWaits) if (db.getCard(runId, cardId)?.status !== 'ready') lockWaits.delete(key);
+    for (const [key, { cardId, station, attempt }] of lockWaits) {
+      const card = db.getCard(runId, cardId);
+      if (card?.status !== 'ready' || card.lane !== station || card.attempt !== attempt) lockWaits.delete(key);
+    }
     return lockWaits.size > 0;
   };
   /**
@@ -613,7 +616,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
       return held;
     }
     if (since === undefined) {
-      lockWaits.set(key, { cardId, since: at });
+      lockWaits.set(key, { cardId, station, attempt: card.attempt, since: at });
       journal(HOST_LOCK_WAIT_SPAN, { since: at });
     } else if (lock.wait_seconds !== undefined && waited >= lock.wait_seconds) {
       return hold(cardStop('host_lock_timeout', { lock: lock.name, waited_seconds: waited },

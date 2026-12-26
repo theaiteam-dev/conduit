@@ -8,7 +8,7 @@ sig = "590ee08aafd66b64"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/controller/executor.ts#runExecutor"
-sig = "0937b148b905e032"
+sig = "a641ded662107409"
 
 [[bindings]]
 doc = "CLAUDE.md"
