@@ -114,6 +114,7 @@ const STATUS_SHAPE: Shape = {
     card_id: 'string', lane: 'string', status: 'string', station: 'string', attempt: 'number', reason: 'string|null',
     cause: { code: 'string', detail: 'object', message: 'string' },
   }],
+  fallbacks: [{ card_id: 'string', station: 'string', attempt: 'number', cause: { code: 'string', detail: 'object', message: 'string' } }],
   host_lock_waits: [{ card_id: 'string', station: 'string', lock: 'string', since: 'string' }],
   settings: [{ name: 'string', value: 'string|number|boolean', source: 'string' }],
   passes: { last: 'number', can_append: 'boolean', blocked_by: 'string|null', detail: 'string|null' },
@@ -180,6 +181,10 @@ function seedFullRun(): void {
   });
   seedCard(`entry-${RUN}`, 'scrap', 'scrapped');
   terminal(`entry-${RUN}`, 'review', 'rework cap');
+  db.appendCardLog({
+    runId: RUN, cardId: `entry-${RUN}`, station: 'draft', attempt: 0, kind: 'fallback', reason: 'used it',
+    cause: cardStop('nonzero_exit', { exit_code: 1 }, 'crashed'),
+  });
   db.upsertKeyedRun({ runId: RUN, flowId: 'pr-review', flowPath, runKey: ['acme/app', '7'], maxPasses: 5 });
   db.appendCardLog({
     runId: RUN, cardId: `entry-${RUN}`, station: 'review', attempt: 1, kind: 'gate_verdict',
@@ -269,7 +274,7 @@ describe('buildRunStatus', () => {
       schema: 'conduit.run-status/v1', run_id: RUN, flow_path: flowPath,
       state: 'terminal', outcome: 'complete', created_at: iso(CREATED), driven: false, release_at: null, cause: null,
       cards: { total: 1, done: 1, scrapped: 0, held: 0, unfinished: 0 },
-      stopped_cards: [], host_lock_waits: [],
+      stopped_cards: [], fallbacks: [], host_lock_waits: [],
       passes: { last: 1, can_append: true, blocked_by: null, detail: null },
       settings: [], ingress: null,
     });
@@ -619,8 +624,9 @@ describe('buildRunExport', () => {
     expect(value.cards).toContainEqual({
       card_id: 'b-child', parent_id: `entry-${RUN}`, lane: 'done', status: 'complete', attempt: 1, rework_count: 2,
     });
-    expect(value.card_log.map((r) => r.kind)).toEqual(['terminal', 'gate_verdict', 'entered_lane']);
-    expect(value.card_log[1]).toMatchObject({ verdict: 'reject', findings: ['too long'], return_to: 'draft', reason: null });
+    expect(value.card_log.map((r) => r.kind)).toEqual(['terminal', 'fallback', 'gate_verdict', 'entered_lane']);
+    expect(value.card_log[1]).toMatchObject({ kind: 'fallback', reason: 'used it', cause: { code: 'nonzero_exit' } });
+    expect(value.card_log[2]).toMatchObject({ verdict: 'reject', findings: ['too long'], return_to: 'draft', reason: null });
     expect(value.spans.map((s) => s.name)).toEqual(['render.host-lock-wait', 'review.harness', 'sub.subflow']);
     expect(value.spans[1]).toMatchObject({
       span: 'harness', input_tokens_total: 440, uncached_input_tokens: 100, cache_read_input_tokens: 300,

@@ -73,6 +73,15 @@ export interface StoppedCardJson {
   cause: CardStopCause | null;
 }
 
+/** A station whose fallback file became its output (issue #234). */
+export interface FallbackJson {
+  card_id: string;
+  station: string;
+  attempt: number;
+  /** Why the last failed attempt failed. `detail.attempts` is how many failed. */
+  cause: CardStopCause;
+}
+
 export interface HostLockWaitJson {
   card_id: string;
   station: string;
@@ -108,6 +117,8 @@ export interface RunStatusJson {
   cause: RunStopCause | null;
   cards: { total: number; done: number; scrapped: number; held: number; unfinished: number };
   stopped_cards: StoppedCardJson[];
+  /** Every fallback the run used, in the order they were used. A run can be complete and have some. */
+  fallbacks: FallbackJson[];
   /** Cards that wait for a host lock now (issue #230). Empty unless a live process drives the run. */
   host_lock_waits: HostLockWaitJson[];
   passes: RunPassesJson;
@@ -163,6 +174,17 @@ export function describeStoppedCard(
     reason: cause !== null && !isDeepStrictEqual(logged, cause) ? cause.message : (last?.reason ?? null),
     cause,
   };
+}
+
+export function runFallbacks(db: ConduitDB, runId: string): FallbackJson[] {
+  return db.getCardLogForRun(runId).flatMap((entry) =>
+    entry.kind === 'fallback' ? [{ card_id: entry.cardId, station: entry.station, attempt: entry.attempt, cause: entry.cause }] : []);
+}
+
+/** One line per fallback, for `run status` and the end of a run. */
+export function formatFallback({ card_id, station, cause }: FallbackJson): string {
+  const attempts = cause.detail.attempts ?? 0;
+  return `fallback: card ${card_id} at '${station}' used its fallback output after ${attempts} failed attempt${attempts === 1 ? '' : 's'} (${cause.code}: ${cause.message})`;
 }
 
 /**
@@ -258,6 +280,7 @@ export function buildRunStatus(
       cause: getRunStopCause(db, runId, liveness),
       cards: counts,
       stopped_cards: stopped,
+      fallbacks: runFallbacks(db, runId),
       host_lock_waits: (driven ? hostLockWaits(db, runId) : []).map(({ cardId, station, lock, since }) => ({
         card_id: cardId, station, lock, since: isoSeconds(since),
       })),
@@ -544,8 +567,8 @@ function exportCardLog(entry: StoredCardLogEntry): ExportCardLogJson {
     verdict: entry.kind === 'gate_verdict' ? entry.verdict : null,
     findings: entry.kind === 'gate_verdict' ? entry.findings : null,
     return_to: entry.kind === 'gate_verdict' ? entry.returnTo : null,
-    reason: entry.kind === 'terminal' || entry.kind === 'skip' ? entry.reason : null,
-    cause: entry.kind === 'terminal' ? entry.cause : null,
+    reason: entry.kind === 'terminal' || entry.kind === 'skip' || entry.kind === 'fallback' ? entry.reason : null,
+    cause: entry.kind === 'terminal' || entry.kind === 'fallback' ? entry.cause : null,
   };
 }
 

@@ -407,6 +407,16 @@ describe('claude-headless adapter: named parse failures, never silent zero-usage
     expect((err as { code?: string }).code).toBe('harness-idle-timeout');
   });
 
+  it('tells a CLI that never ran, and one that gave no usable result, from a crash (issue #234)', async () => {
+    const code = async (over: Parameters<typeof makeRun>[0]) =>
+      ((await makeAdapter({ run: makeRun(over).run }).invoke(invocation()).catch((e: unknown) => e)) as { code?: string }).code;
+    expect(await code({ stdout: '', exitCode: 1, stderr: 'setpriv: setresuid failed' })).toBe('harness-launch-failed');
+    expect(await code({ stdout: '', exitCode: 1, stderr: 'auth error' })).toBe('harness-nonzero-exit');
+    expect(await code({ stdout: '' })).toBe('harness-bad-result');
+    expect(await code({ stdout: '{"type":"result","subtype":"error_max_turns","is_error":true}' })).toBe('harness-bad-result');
+    expect(await code({ stdout: '{"type":"result","subtype":"success","is_error":false}' })).toBe('harness-bad-result');
+  });
+
   it('rejects on a non-zero exit code even when stdout is empty', async () => {
     const adapter = makeAdapter({
       run: makeRun({ stdout: '', exitCode: 1, stderr: 'auth error' }).run,

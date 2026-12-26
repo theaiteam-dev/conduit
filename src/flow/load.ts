@@ -52,7 +52,9 @@ import type {
   SkipWhenConfig,
   HarnessSessionConfig,
   SettingType,
+  StationOutputField,
 } from '../types/kernel';
+import { DEFAULT_MAX_EXECUTION_ATTEMPTS } from '../types/kernel';
 import { parseIngressBinding } from '../ingress/binding';
 import { findCycleNodes } from './dag-utils';
 import { resolveSettings, substituteSettings, unknownSetting, SETTING_KEYS, typeText, type SettingsInput } from './settings';
@@ -60,6 +62,7 @@ import { validateTokenWeights } from '../control/token-weights';
 import { FEEDBACK_INPUT } from './render';
 import { OUTPUT_FIELD_RULES, outputSchemaProblems } from './schema';
 import { harnessOutputInputOverlap } from './resolve-output';
+import { readFallbackFile } from './fallback-file';
 import { SERVICE_NAME } from '../worker/harness-config';
 import { describeUnsafeToken, unsafeCommandTokens } from '../worker/deterministic';
 import { RUN_AS_NAME_RE, SWITCH_CAPS_KEEP } from '../worker/run-as';
@@ -173,6 +176,8 @@ interface RawWorker {
   switch_caps?: unknown;
   /** Issue #230. Untrusted: validated by validateHostLock in collectErrors. */
   host_lock?: { name?: unknown; wait_seconds?: unknown };
+  /** Issue #234. Untrusted: validated by validateFallback in collectErrors. */
+  fallback?: { file?: unknown; after_attempts?: unknown };
   /** Child flow.yaml path for a `kind: subflow` station (the original multi-flow engine work). */
   flow?: string;
   /**
@@ -404,6 +409,7 @@ export const FLOW_KEYS = {
       },
       uses: true, harness: true, agent: true, run_as: true, service: true, switch_caps: true,
       host_lock: { name: true, wait_seconds: true },
+      fallback: { file: true, after_attempts: true },
       flow: true, session: { key: true }, tools: true, unrestricted_tools: true,
     },
     check: {
@@ -583,6 +589,8 @@ function buildStationConfig(
   if (w?.switch_caps === SWITCH_CAPS_KEEP) config.switch_caps = SWITCH_CAPS_KEEP;
   // Issue #230: validateHostLock has already rejected every malformed shape.
   if (w?.host_lock !== undefined) config.host_lock = w.host_lock as StationConfig['host_lock'];
+  // Issue #234: validateFallback has already rejected every malformed shape.
+  if (w?.fallback !== undefined) config.fallback = { ...(w.fallback as { file: string; after_attempts: number }), flow_dir: flowDir };
   // The original multi-flow engine work: lift the subflow child-flow reference, resolved to an absolute
   // path against the parent flow's directory (mirrors prompt_file resolution).
   if (w?.flow !== undefined) config.flow = isAbsolute(w.flow) ? w.flow : resolve(flowDir, w.flow);
@@ -2552,6 +2560,15 @@ function collectErrors(
   // ── skip_when predicates (issue #32) ──────────────────────────────────────
   errors.push(...validateSkipWhen(stations, yaml.settings));
 
+  // ── worker.fallback (issue #234) ──────────────────────────────────────────
+  // In `declared` mode an attempt limit that comes from a setting has no value yet.
+  const attemptLimit = yaml.budgets?.per_card?.max_execution_attempts as unknown;
+  const maxAttempts = attemptLimit === undefined && options?.settings?.mode === 'declared' ? null : attemptLimit ?? DEFAULT_MAX_EXECUTION_ATTEMPTS;
+  const declaredRoot = resolve(flowDir, typeof yaml.project_root === 'string' ? yaml.project_root : '.');
+  for (const station of stations) {
+    if (station.worker?.fallback !== undefined) errors.push(...validateFallback(station, flowDir, declaredRoot, maxAttempts));
+  }
+
   // ── overlap: true (issue #30, ADR-0012) ───────────────────────────────────
   errors.push(...validateOverlap(stations, yaml.defaults?.enforce_owned_paths === true, harnessRegistry));
 
@@ -2754,6 +2771,62 @@ function validateHostLock(station: RawStation): FlowValidationError[] {
     return bad(`wait_seconds '${String(wait)}' must be a whole number above 0`);
   }
   return [];
+}
+
+/**
+ * `worker.fallback` (issue #234): the fixed output of an optional harness
+ * station. The kernel writes it when every counted attempt failed, so the
+ * station must be one whose only product is that output: no gate, no side
+ * effect, no delivery and no children.
+ */
+function validateFallback(
+  station: RawStation,
+  flowDir: string,
+  projectRoot: string,
+  /** `budgets.per_card.max_execution_attempts`, or null when it is not known yet. */
+  maxAttempts: unknown,
+): FlowValidationError[] {
+  const errors: FlowValidationError[] = [];
+  const bad = (code: string, why: string): void => {
+    errors.push({ code, message: `Station '${station.id}' sets worker.fallback but ${why}` });
+  };
+  const kind = resolveStationKind(station);
+  if (kind !== 'harness') {
+    bad('FALLBACK_REQUIRES_HARNESS', `is kind=${String(kind ?? station.worker?.kind)}. Only a kind: harness station can have a fallback`);
+    return errors;
+  }
+  const outputs = station.outputs ?? [];
+  if (!Array.isArray(outputs) || outputs.length !== 1) bad('INVALID_FALLBACK', 'must declare exactly one output, the one the fallback stands in for');
+  if (station.check !== undefined) bad('INVALID_FALLBACK', 'declares a check: block. A fallback would pass or fail a gate meant for the agent');
+  if (station.effectful === true) bad('INVALID_FALLBACK', 'is effectful. A failed attempt may already have had its effect');
+  if (station.deliver !== undefined) bad('INVALID_FALLBACK', 'declares a deliver: block');
+  if (station.fan_out !== undefined || station.child_entry !== undefined) {
+    bad('INVALID_FALLBACK', 'is a fan-out station. Set the fallback on the station its children run at');
+  }
+  const raw = station.worker?.fallback;
+  if (!isMapping(raw)) {
+    bad('INVALID_FALLBACK', 'it is not a mapping { file, after_attempts }');
+    return errors;
+  }
+  const { file, after_attempts: after } = raw;
+  if (!isIntInRange(after, 1)) {
+    bad('INVALID_FALLBACK', `after_attempts '${String(after)}' is not a whole number of 1 or more`);
+  } else if (typeof maxAttempts === 'number' && (after as number) > maxAttempts) {
+    bad('INVALID_FALLBACK', `after_attempts ${String(after)} is above max_execution_attempts ${maxAttempts}, so it would never be used`);
+  }
+  if (typeof file !== 'string' || file === '') {
+    bad('INVALID_FALLBACK', 'file must name a JSON file next to the flow');
+    return errors;
+  }
+  if (typeof outputs[0] === 'string' && resolve(projectRoot, outputs[0]) === resolve(flowDir, file)) {
+    bad('INVALID_FALLBACK', `its file '${file}' is also the station's output, which the agent overwrites`);
+  }
+  const fields: unknown = station.worker?.output_schema?.fields ?? [];
+  // A broken schema is reported as INVALID_OUTPUT_SCHEMA; nothing can be checked against it.
+  if (outputSchemaProblems(fields).length > 0) return errors;
+  const read = readFallbackFile(flowDir, file, fields as StationOutputField[]);
+  if (!read.ok) bad('INVALID_FALLBACK_FILE', `its ${read.error}`);
+  return errors;
 }
 
 /**

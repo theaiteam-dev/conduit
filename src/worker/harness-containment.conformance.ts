@@ -628,6 +628,7 @@ export function describeHarnessContainmentConformance(
   describeContainmentConformance(name, harnessAdapterSpawnPath(name, factory), {
     timeoutClass: HARNESS_TIMEOUT_CLASS,
   });
+  describeUnstartableCli(name, factory);
   // Never invoked: built only to read the static capability flag.
   if (factory({ projectRoot: '', command: WRITE_FIXTURE }).canConfineWrites === true) {
     if (options.confinedEnv === undefined || options.confinedEnv.length === 0) {
@@ -640,6 +641,37 @@ export function describeHarnessContainmentConformance(
   if (factory({ projectRoot: '', command: RUN_AS_FIXTURE }).canRunAs === true) {
     describeRunAsConformance(name, factory);
   }
+}
+
+/**
+ * Issue #234: a CLI that is there but cannot start, such as a script in an image
+ * that lost its interpreter, is a setup failure. Reported as a crash, it would
+ * let every run of an optional agent complete with the station's fallback.
+ */
+function describeUnstartableCli(name: string, factory: (opts: HarnessContainmentFactoryOptions) => HarnessAdapter): void {
+  describe(`a CLI that cannot start: ${name}`, () => {
+    let projectRoot: string;
+    beforeEach(() => { projectRoot = realpathSync(mkdtempSync(join(tmpdir(), 'conduit-unstartable-'))); });
+    afterEach(() => rmSync(projectRoot, { recursive: true, force: true }));
+
+    it.each([
+      ['env cannot find its interpreter', '#!/usr/bin/env no-such-node'],
+      ['its interpreter does not exist', '#!/no/such/node'],
+      ['its interpreter cannot be executed', '#!/etc'],
+    ])('is not reported as a crash when %s', async (_label, line) => {
+      const command = join(projectRoot, 'cli');
+      writeFileSync(command, `${line}\n`, { mode: 0o755 });
+      const error = await factory({ projectRoot, command })
+        .invoke({ prompt: 'x', inputs: [], tools: [], timeoutMs: TEST_TIMEOUT_MS / 2, gate: () => ({ decision: 'allow' }) })
+        .then(() => undefined, (e: unknown) => e as Error & { code?: string });
+      expect(error).toBeInstanceOf(Error);
+      // Without a cgroup no shell stands in between, and the spawn itself throws the system's error.
+      const codes = hostContainment.mechanism === 'cgroup' || line.includes('env')
+        ? ['harness-launch-failed']
+        : ['harness-launch-failed', 'ENOENT', 'EACCES', undefined];
+      expect(codes).toContain(error!.code);
+    }, TEST_TIMEOUT_MS);
+  });
 }
 
 /** What the write fixture recorded in the call's own dir. */

@@ -699,6 +699,9 @@ carry a corrected `--input`, since nothing ran under the first one. For a run wi
 stations, `run status` also prints how much of the run's wall clock each
 harness station was busy, counting overlapped calls once
 (see [`concurrency-demo.md`](./concurrency-demo.md#harness-stations-run-one-card-at-a-time-unless-they-declare-overlap-true)).
+It prints one `fallback: card ...` line for each time a station finished with its
+[`worker.fallback` file](../SPEC.md#a-default-output-for-an-optional-agent-workerfallback)
+because its agent kept failing, also for a run that completed.
 For a run whose harness or transform spans carry token usage, it also prints
 each station's cache reads and their share of input, or `no cache figure` for a
 station whose provider reported no cache split. For a transform station the

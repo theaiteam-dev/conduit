@@ -8,7 +8,12 @@ sig = "590ee08aafd66b64"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/controller/executor.ts#runExecutor"
-sig = "70c416eade89d9be"
+sig = "f551397acf3390b8"
+
+[[bindings]]
+doc = "CLAUDE.md"
+target = "src/controller/harness-fallback.ts#fallbackCovers"
+sig = "953861f62cc26230"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -57,6 +62,16 @@ sig = "19488e13ab5e460d"
 
 [[bindings]]
 doc = "SPEC.md"
+target = "src/controller/harness-fallback.ts#fallbackCovers"
+sig = "953861f62cc26230"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/controller/harness-fallback.ts#visitFailures"
+sig = "35de379dd2230881"
+
+[[bindings]]
+doc = "SPEC.md"
 target = "src/controller/harness-overlap.ts#OverlapWindows"
 sig = "92ccb841810270de"
 
@@ -72,8 +87,18 @@ sig = "3c72a62b67e02d0a"
 
 [[bindings]]
 doc = "SPEC.md"
+target = "src/flow/fallback-file.ts#readFallbackFile"
+sig = "990e37edff8ad485"
+
+[[bindings]]
+doc = "SPEC.md"
 target = "src/flow/load.ts#validateCostReporting"
 sig = "9827e415e4d4e983"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/flow/load.ts#validateFallback"
+sig = "b2e375bce087d8fa"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -321,6 +346,11 @@ target = "src/worker/structured-output.ts#validateStructuredOutput"
 sig = "a36ad25495879f38"
 
 [[bindings]]
+doc = "docs/harness-containment.md"
+target = "src/controller/harness-fallback.ts#fallbackCovers"
+sig = "953861f62cc26230"
+
+[[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/ingress/adapters/slack-events.ts#recordSelection"
 sig = "9057f61c976af39c"
@@ -403,7 +433,7 @@ sig = "d700190944be8d82"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "97b796961e774406"
+sig = "066e48959520eaa2"
 
 [[bindings]]
 doc = "docs/installation.md"
@@ -458,12 +488,17 @@ sig = "aa5cd83d94082911"
 [[bindings]]
 doc = "docs/run-json.md"
 target = "src/run/run-json.ts#buildRunStatus"
-sig = "3f4ec148d182470f"
+sig = "31c6727e25450039"
 
 [[bindings]]
 doc = "docs/run-json.md"
 target = "src/run/run-json.ts#buildRunUsage"
 sig = "db0af00f4c12f926"
+
+[[bindings]]
+doc = "docs/run-json.md"
+target = "src/run/run-json.ts#runFallbacks"
+sig = "576d384a9a3756c3"
 
 [[bindings]]
 doc = "docs/run-json.md"

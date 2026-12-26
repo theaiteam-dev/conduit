@@ -146,7 +146,7 @@ cat >/dev/null
   it('rejects an otherwise successful result when usage names a private binding', async () => {
     const a = adapter(async (_, secret) => [{ ...success, modelUsage: { [secret]: { inputTokens: 1 } } }]);
     const error = await a.invoke(call).catch(e => e);
-    expect(error.code).toBe('harness-nonzero-exit');
+    expect(error.code).toBe('harness-service-binding-exposed');
     expect(error.usage).toBeUndefined();
     expect(JSON.stringify(error) + String(error)).not.toContain(seen[0]![1]!);
   });
@@ -175,7 +175,7 @@ cat >/dev/null
       ...call, tools: ['StructuredOutput'], declaredOutputs: [destination],
       outputFields: [{ name: 'answer', type: 'string', required: true }], gate: () => ({ decision: 'allow' }),
     }).catch(e => e);
-    expect(error.code).toBe('harness-invalid-structured-output');
+    expect(error.code).toBe('harness-service-binding-exposed');
     expect(error.usage.tokens).toBe(2);
     expect(JSON.stringify(error) + String(error)).not.toContain(seen[0]![1]!);
     expect(existsSync(destination.path)).toBe(false);
