@@ -127,22 +127,22 @@ export type RunStopCause<C extends RunStopCode = RunStopCode> = {
 
 export type StopCause = CardStopCause | RunStopCause;
 
-/** Build a card's cause. The compiler checks `detail` against `code`. */
+/** Build a card's cause, its message masked. The compiler checks `detail` against `code`. */
 export function cardStop<K extends CardStopCode>(
   code: K,
   detail: CardStopDetails[K],
   message: string,
 ): CardStopCause {
-  return { code, detail, message } as CardStopCause;
+  return { code, detail, message: redactEnvSecrets(message) } as CardStopCause;
 }
 
-/** Build a run's cause. The compiler checks `detail` against `code`. */
+/** Build a run's cause, its message masked. The compiler checks `detail` against `code`. */
 export function runStop<K extends RunStopCode>(
   code: K,
   detail: RunStopDetails[K],
   message: string,
 ): RunStopCause {
-  return { code, detail, message } as RunStopCause;
+  return { code, detail, message: redactEnvSecrets(message) } as RunStopCause;
 }
 
 /** The last attempt's cause, with the number of attempts that were made. */

@@ -283,7 +283,8 @@ describe('buildRunStatus', () => {
     seedRun('halted', 'halted');
     seedCard(`entry-${RUN}`, 'scrap', 'complete');
     expect(status().cards).toEqual({ total: 1, done: 0, scrapped: 1, held: 0, unfinished: 0 });
-    expect(status().stopped_cards).toHaveLength(1);
+    // No cause was recorded, as on a card stopped before schema version 15.
+    expect(status().stopped_cards).toMatchObject([{ reason: null, cause: null }]);
   });
 
   it('held', () => {

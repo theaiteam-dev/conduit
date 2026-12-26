@@ -498,6 +498,23 @@ it('a pooled worker that refuses to run outside the engine’s cgroup is setup_f
   expect(db.getCard(RUN, CARD)?.lane).toBe('scrap');
 });
 
+it('masks a credential in the error of any stop, on the card and in the log', async () => {
+  process.env.SOME_VENDOR_API_KEY = 'sk-live-0123456789abcdef';
+  seed('work');
+  await drive({ stations: deterministic('true') }, {
+    concurrency: 2, onMessage: () => {}, spawn: () => { throw new Error('refused sk-live-0123456789abcdef by host'); },
+  });
+  expect(recorded().message).toContain('refused [REDACTED] by host');
+});
+
+it('masks a credential a failed command printed, in the reason of its scrap too', async () => {
+  process.env.SOME_VENDOR_API_KEY = 'sk-live-0123456789abcdef';
+  seed('work');
+  await drive({ stations: deterministic('sh', ['leak.sh']), files: { 'leak.sh': 'echo "key sk-live-0123456789abcdef refused" >&2\nexit 1\n' } });
+  expect(recorded().message).toContain('key [REDACTED] refused');
+  expect(JSON.stringify(terminals())).not.toContain('sk-live');
+});
+
 describe('deterministic failures tell a timeout from an exit (issue #208)', () => {
   // A pooled worker reports what runDeterministic told it. The same command
   // runs for real on the synchronous path.

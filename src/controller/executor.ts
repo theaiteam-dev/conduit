@@ -6536,7 +6536,7 @@ function scrapCardDirect(
 ): void {
   moveCard(stateDb, db, {
     runId, cardId, stationId, sourceLane: card.lane, attempt: card.attempt,
-    nextLane: 'scrap', nextStatus: 'scrapped', reworkDelta, stop: { reason, cause },
+    nextLane: 'scrap', nextStatus: 'scrapped', reworkDelta, stop: { reason: redactEnvSecrets(reason), cause },
   });
 }
 

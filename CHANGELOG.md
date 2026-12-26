@@ -72,7 +72,8 @@ historical context, not public releases or public repository history.
 ### Changed
 
 - Values of credential environment variables are replaced with `[REDACTED]` in
-  the harness error messages that the state and journal databases keep (#217).
+  stop causes, in the reasons of stopped cards and in the harness error messages
+  that the state and journal databases keep (#217).
 - `conduit resume` of a run whose engine throws now records the run as halted.
   Before, a run whose last driver had been killed kept reading `running` (#217).
 - The engine image runs `tini` as PID 1, which starts the kernel

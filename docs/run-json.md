@@ -173,10 +173,11 @@ A cause is null when it was not recorded, which is always so for a card or run
 that stopped before the state database was at schema version 15.
 
 An error message from a harness adapter or a model gateway is cut to 500
-characters. Where it holds the value of an environment variable whose name
-looks like a credential's (`..._KEY`, `..._TOKEN` and so on), the value is
-replaced with `[REDACTED]`. Values shorter than 6 characters are not. What a
-deterministic command writes to stderr is recorded as it is.
+characters. Where a cause's `message` or a stopped card's `reason` holds the
+value of an environment variable whose name looks like a credential's
+(`..._KEY`, `..._TOKEN` and so on), the value is replaced with `[REDACTED]`.
+Values shorter than 6 characters are not. The spans of retried attempts can
+still hold what a deterministic command wrote to stderr, as it was.
 
 ### Why a card stopped
 
