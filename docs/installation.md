@@ -623,6 +623,13 @@ the run before using it. A manual resume resets the count. Older databases
 may only have a shared version pin. Check the flow and resume unfinished
 runs manually to establish their per-run versions.
 
+A program should read the JSON form instead of these texts:
+`conduit run status --run job-1 --json` prints the same state as one versioned
+object, `conduit run usage` and `conduit run export` print the run's token use
+and its full record, and `--json` on `conduit run` and `conduit resume` prints
+the status object when the run ends. A run succeeded only when `outcome` is
+`"complete"`. [`run-json.md`](./run-json.md) documents every field.
+
 For automatic interruption recovery, keep the recorded flow name and
 path in the listener allowlist. Keep each state database on
 [one host with one active PID namespace](./single-host-concurrency.md#explicit-non-goals).

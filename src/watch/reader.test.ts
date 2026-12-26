@@ -11,7 +11,8 @@ import { join } from 'node:path';
 import { emptyContext } from './context';
 import type { WatchEvent } from './events';
 import { deriveView, emptyFold, foldEvents, replay, type WatchContext } from './projection';
-import { newestRunId, openReadOnly, openWatchReader, WatchBusyError, type WatchReader } from './reader';
+import { openReadOnly } from '../persistence/read-only';
+import { newestRunId, openWatchReader, WatchBusyError, type WatchReader } from './reader';
 import { card, createWatchFixture, setSpanTime, type WatchFixture } from './test-fixture';
 
 const NOW = 1_000_600;

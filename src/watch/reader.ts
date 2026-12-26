@@ -15,8 +15,8 @@
  * column an older journal lacks reads as NULL, so a pre-current journal loads.
  */
 
-import { Database } from 'bun:sqlite';
-import { existsSync } from 'node:fs';
+import type { Database } from 'bun:sqlite';
+import { openReadOnly } from '../persistence/read-only';
 import type {
   CardLogEvent,
   CardSnapshot,
@@ -62,24 +62,6 @@ export class WatchBusyError extends Error {
 }
 
 const DEFAULT_BUSY_TIMEOUT_MS = 2000;
-
-/** Open one database file read-only, refusing to create it. */
-export function openReadOnly(path: string, label: string, busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS): Database {
-  if (!existsSync(path)) {
-    throw new Error(`${label} not found: ${path}`);
-  }
-  const db = new Database(path, { readonly: true });
-  try {
-    db.exec('PRAGMA query_only = 1');
-    // The kernel holds the write lock in short transactions; wait for it rather
-    // than fail the read.
-    db.exec(`PRAGMA busy_timeout = ${Math.trunc(busyTimeoutMs)}`);
-  } catch (err) {
-    db.close();
-    throw err;
-  }
-  return db;
-}
 
 /** The column names of `table`, or an empty set when the table does not exist. */
 function columnsOf(db: Database, table: string): Set<string> {
