@@ -114,20 +114,23 @@ function cardRows(db: ConduitDB, runId: string): CardRow[] {
 /**
  * Where a card stopped and why. The lane of a scrapped or held card is just
  * 'scrap' or 'hold': the station it was working and the reason come from its
- * last 'terminal' card_log entry. A card with no such entry is still in a
- * station's lane, so the lane is the station.
+ * last 'terminal' card_log entry. A move with no recorded reason has no such
+ * entry, and then the move itself names the station. A card with neither is
+ * still in a station's lane, so the lane is the station.
  */
 export function describeStoppedCard(
   db: ConduitDB,
   runId: string,
   card: { id: string; lane: string; status: string; attempt: number },
 ): StoppedCardJson {
-  const last = db.getCardLogForRun(runId, card.id).findLast((entry) => entry.kind === 'terminal');
+  const log = db.getCardLogForRun(runId, card.id);
+  const last = log.findLast((entry) => entry.kind === 'terminal');
+  const move = log.findLast((entry) => entry.kind === 'entered_lane' && entry.destLane === card.lane && entry.sourceLane !== card.lane);
   return {
     card_id: card.id,
     lane: card.lane,
     status: card.status,
-    station: last?.station ?? card.lane,
+    station: last?.station ?? (card.lane === 'scrap' || card.lane === 'hold' ? move?.station : undefined) ?? card.lane,
     attempt: card.attempt,
     reason: last?.reason ?? null,
   };

@@ -369,6 +369,18 @@ describe('buildRunStatus', () => {
   });
 });
 
+describe('describeStoppedCard', () => {
+  it('takes the station from the move when the scrap has no recorded reason', () => {
+    seedRun('halted', 'halted');
+    seedCard(`entry-${RUN}`, 'scrap', 'scrapped');
+    db.appendCardLog({
+      runId: RUN, cardId: `entry-${RUN}`, station: 'review', attempt: 1, kind: 'entered_lane',
+      sourceLane: 'review', destLane: 'scrap', reasonClass: 'scrap',
+    });
+    expect(status().stopped_cards).toEqual([expect.objectContaining({ lane: 'scrap', station: 'review', reason: null })]);
+  });
+});
+
 describe('ingress and lookup by run key', () => {
   const KEY = ['acme/app', '7'];
   const accept = (eventId: string, runId: string) =>

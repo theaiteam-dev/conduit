@@ -131,6 +131,7 @@ export function leafRows(
             ...row,
             adapter: null, childRunId: null, inputTokens: Math.max(uncovered, 0), outputTokens: 0,
             cacheReadInputTokens: 0, cacheCreationInputTokens: 0, cacheSplit: false, cacheCreationReported: false,
+            // True for a cost with no tokens too: the zeros are the recorded figures.
             hasUsage: true, usageUnknown: false, durationMs: null,
             costUsd: uncoveredCost,
           });
