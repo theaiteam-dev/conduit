@@ -257,8 +257,10 @@ export async function runDeterministic(
   const verdict = checkCommandAllowed(cmd, config);
   if (!verdict.allowed) {
     const station = config.station !== undefined ? ` in station '${config.station}'` : '';
+    // The loader lets a station without `next` omit its command, so it can be undefined here.
+    const command = quoteVisible(String(cmd.command));
     const unsafe = unsafeCommandTokens(cmd).map((token) => `; ${describeUnsafeToken(token)}`).join('');
-    throw new Error(`Law-lite: command refused (${verdict.reason})${station}: ${quoteVisible(cmd.command)}${unsafe}`);
+    throw new Error(`Law-lite: command refused (${verdict.reason})${station}: ${command}${unsafe}`);
   }
 
   // Punch-list #8: an optional wall-clock timeout. A timeout <= 0 or absent

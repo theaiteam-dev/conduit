@@ -158,6 +158,11 @@ describe('runDeterministic refusal message (issue #229)', () => {
     expect(error?.message).toContain('args[2] "c\\nd"');
   });
 
+  it('names the station when it has no command, which the loader allows without next', async () => {
+    await expect(runDeterministic({ command: undefined as unknown as string, args: [] }, { allowlist: ['bun'], station: 'render' }))
+      .rejects.toThrow("Law-lite: command refused (not_allowlisted) in station 'render'");
+  });
+
   it('names the station when the command is not allowlisted', async () => {
     await expect(runDeterministic({ command: 'rm', args: [] }, { allowlist: ['bun'], station: 'render' }))
       .rejects.toThrow("Law-lite: command refused (not_allowlisted) in station 'render': \"rm\"");
