@@ -92,8 +92,9 @@ need a folder they can all write to, for example through a shared group. The loc
 has to be readable.
 
 Any user who can open the lock file can hold it for as long as they like, which is also what lets
-`flock` take part. On a host with users you do not trust, close the folder to them
-(`install -d -m 0750 ...`).
+`flock` take part. On a host with users you do not trust, close the folder to
+them: `install -d -m 0750 -o <user> ...` when every engine runs as one user, or
+`install -d -m 0770 -g <group> ...` with a group that only the engines' users are in.
 
 The folder must be a real mount of a local host folder. A folder inside each container's own
 filesystem is a different folder in each, and then nothing is shared.

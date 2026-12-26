@@ -188,16 +188,17 @@ test.each(["1", "2"])("wait_seconds running out holds the card with no attempt s
   expect((await first.exited()).code).toBe(0);
 }, TIMEOUT_MS);
 
-test("a run refuses to start without a usable folder, and doctor says so", async () => {
+test("a run and a resume refuse to start without a usable folder, and doctor says so", async () => {
   for (const [env, reason] of [
     [{}, "CONDUIT_HOST_LOCK_DIR is not set"],
     [{ CONDUIT_HOST_LOCK_DIR: at("missing") }, "does not exist"],
   ] as const) {
     const flow = makeFlow("one", { env });
-    const { exitCode, stderr } = await flow.run();
-    expect(exitCode).toBe(1);
-    expect(stderr).toContain("worker.host_lock at station(s) 'render' cannot be used");
-    expect(stderr).toContain(reason);
+    for (const { exitCode, stderr } of [await flow.run(), await flow.conduit(["resume", flow.flowPath])]) {
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain("worker.host_lock at station(s) 'render' cannot be used");
+      expect(stderr).toContain(reason);
+    }
     const doctor = await flow.conduit(["doctor", flow.flowPath]);
     expect(doctor.stdout + doctor.stderr).toMatch(new RegExp(`host-lock.*${reason}`));
   }
