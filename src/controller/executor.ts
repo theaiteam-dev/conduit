@@ -1347,12 +1347,9 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         stationConfig.switch_caps === undefined;
 
       // What the worker runs comes from the flow this run loaded, never from
-      // flow.yaml as it is now (issue #240). The card's attempt and
-      // rework_count ride along: the attempt is echoed in MARK_DONE so a stale
-      // completion from a reclaimed-and-re-dispatched worker is dropped, and
-      // both become the CONDUIT_REWORK_COUNT/CONDUIT_ATTEMPT env the
-      // synchronous path builds (PATCH 2). Input references only, never
-      // artifact bytes. Claiming the card changes none of these.
+      // flow.yaml as it is now (issue #240). Input references only, never
+      // artifact bytes. Built before the claim so a message that cannot be sent
+      // claims nothing; the card's counters are read again once it is claimed.
       let startWork: StartWorkMessage | undefined;
       if ((concurrency > 1 || poolMode) && spawn !== undefined && poolEligible) {
         const readyCard = db.getCard(runId, action.cardId);
@@ -1425,6 +1422,14 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
 
         // Count this dispatch for per-wave budget (guard #4).
         cardDispatches.set(action.cardId, (cardDispatches.get(action.cardId) ?? 0) + 1);
+
+        // The card's attempt is echoed in START_WORK → MARK_DONE so a stale
+        // completion from a reclaimed-and-re-dispatched worker is dropped. Both
+        // counters become the CONDUIT_REWORK_COUNT/CONDUIT_ATTEMPT env the
+        // synchronous path builds (PATCH 2).
+        const claimedCard = db.getCard(runId, action.cardId);
+        startWork.attempt = claimedCard?.attempt ?? 0;
+        startWork.reworkCount = claimedCard?.rework_count ?? 0;
 
         // Spawn + pid-write + START_WORK — all must succeed atomically from the
         // slot's perspective. If any step throws (OS limit, IPC failure), release
