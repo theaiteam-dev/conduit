@@ -13,7 +13,9 @@ on:
       - "docker-compose*.yml"
       - ".github/workflows/docker.yml"
       - "native/**"
+      - "container/**"
       - "scripts/run-as-container-test.sh"
+      - "scripts/test-container-entry.sh"
       - "scripts/test-container-init.sh"
       - "scripts/test-container-restart.sh"
       - "scripts/test-parallel.ts"
@@ -128,3 +130,9 @@ jobs:
 
       - name: Reap orphans, stop cleanly and return exit codes under the image's init
         run: scripts/test-container-init.sh
+
+      - name: Start as root with conduit-entry and leave no root process
+        run: scripts/test-container-entry.sh
+
+      - name: The same under rootless Podman
+        run: scripts/test-container-entry.sh conduit-run-as-test podman
