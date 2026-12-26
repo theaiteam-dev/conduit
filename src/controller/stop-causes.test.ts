@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import type { RunEngineArgs } from '../cli/main';
 import { loadFlow } from '../flow/load';
 import { openConduitDB, type ConduitDB, type StoredCardLogEntry } from '../persistence/db';
+import { applyHitlReply, applyHoldTimeout } from '../channels/slack';
 import { buildRunStatus } from '../run/run-json';
 import { parseStopCause, type CardStopCause, type CardStopCode, type RunStopCause, type RunStopCode } from '../run/stop-cause';
 import type { Card } from '../types/kernel';
@@ -618,6 +619,34 @@ it('a card held for a person and scrapped at its deadline in the same attempt re
   const [stopped] = buildRunStatus(db, RUN, 100_000).stopped_cards;
   expect(stopped).toMatchObject({ lane: 'scrap', station: 'pick', cause: { code: 'hold_timed_out' } });
   expect(stopped!.reason).toBe(stopped!.cause!.message);
+});
+
+describe('what happens to a human hold’s cause', () => {
+  function correlationId(): string {
+    const held = cardCause();
+    if (held?.code !== 'awaiting_human') throw new Error('not held for a person');
+    return held.detail.correlation_id;
+  }
+
+  it('escalate at the deadline replaces it', async () => {
+    await driveToHumanHold('escalate');
+    applyHoldTimeout(db, correlationId(), 'escalate', RUN);
+    expect(db.getCard(RUN, CARD)).toMatchObject({ lane: 'hold', status: 'held' });
+    expect(cardCause()).toMatchObject({ code: 'hold_timed_out', detail: { applied: 'escalate' } });
+  });
+
+  it('proceed_with_findings at the deadline clears it', async () => {
+    await driveToHumanHold('proceed_with_findings');
+    applyHoldTimeout(db, correlationId(), 'proceed_with_findings', RUN);
+    expect(db.getCard(RUN, CARD)).toMatchObject({ status: 'ready' });
+    expect(cardCause()).toBeNull();
+  });
+
+  it('a reply clears it', async () => {
+    await driveToHumanHold();
+    expect(applyHitlReply(db, correlationId(), 'a', RUN)).toMatchObject({ resumed: true });
+    expect(cardCause()).toBeNull();
+  });
 });
 
 describe('runExecutor returns why the run stopped', () => {
