@@ -22,7 +22,8 @@ function alive(pid: number): boolean {
 /** A process that owns one detached run, signalled once it has started it. */
 async function signalled(signal: NodeJS.Signals, { ignore = '', ownHandler = false } = {}) {
   const setup = ignore && `trap '' ${ignore}; `;
-  const proc = Bun.spawn(['/bin/sh', '-c', `${setup}exec "$0" -e "$1"`, process.execPath, LISTENER], {
+  // SIGQUIT dumps core, which takes seconds for a Bun process. A limit of 1 byte skips it.
+  const proc = Bun.spawn(['prlimit', '--core=1:1', '/bin/sh', '-c', `${setup}exec "$0" -e "$1"`, process.execPath, LISTENER], {
     env: { ...process.env, ...(ownHandler && { OWN_HANDLER: '1' }) }, stdout: 'pipe', stderr: 'inherit',
   });
   const reader = proc.stdout.getReader();
