@@ -126,7 +126,7 @@ describe("missing cost journey", () => {
 
     const inspected = (await conduit(priced, ["journal", "inspect", "entry-some", "--run", "some"])).stdout;
     expect(inspected).toMatch(/first\.transform cost \$1\.24\n/);
-    expect(inspected).toMatch(/second\.transform cost unknown \(1 call with no reported cost\)\n/);
+    expect(inspected).toMatch(/second\.transform cost unknown\n/);
     // The roll-up span holds two calls and neither reported a cost.
     expect(inspected).toMatch(/nested\.subflow cost unknown \(2 calls with no reported cost\)\n/);
   }, TIMEOUT_MS);

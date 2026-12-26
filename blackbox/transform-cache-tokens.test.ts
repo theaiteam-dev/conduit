@@ -156,9 +156,9 @@ describe("transform cache-read journey: run status and journal inspect report th
     const inspect = await f.journalInspect();
     expect(inspect.exitCode).toBe(0);
     const lines = inspect.stdout.split("\n");
-    expect(lines).toContain(`[${f.cardId}] draft@0 draft.transform cache read 600 of 1000 input tokens (60.0%)`);
-    expect(lines).toContain(`[${f.cardId}] polish@0 polish.transform cache read 200 of 800 input tokens (25.0%)`);
-    expect(lines).toContain(`[${f.cardId}] finish@0 finish.transform`);
+    expect(lines).toContain(`[${f.cardId}] draft@0 draft.transform cache read 600 of 1000 input tokens (60.0%) cost unknown`);
+    expect(lines).toContain(`[${f.cardId}] polish@0 polish.transform cache read 200 of 800 input tokens (25.0%) cost unknown`);
+    expect(lines).toContain(`[${f.cardId}] finish@0 finish.transform cost unknown`);
   });
 
   test("the span columns hold uncached input and cache reads that sum to prompt_tokens", () => {

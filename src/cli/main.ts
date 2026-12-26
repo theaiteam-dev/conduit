@@ -2719,14 +2719,16 @@ async function cmdDoctor(argv: string[], deps: CliDeps): Promise<number> {
 /** A model call's cost for `journal inspect` (issue #235), or null for any other span. */
 function formatSpanCost(span: StoredJournalSpan): string | null {
   const carried = span.attributes['calls_without_cost'];
-  return formatCost(spanCost({
+  const total = spanCost({
     costUsd: span.costUsd ?? null,
     hasUsage: span.inputTokens != null,
     usageUnknown: span.usageUnknown === true,
     tokens: (span.inputTokens ?? 0) + (span.outputTokens ?? 0) + (span.cacheReadInputTokens ?? 0) + (span.cacheCreationInputTokens ?? 0),
     subflow: span.adapter?.startsWith('subflow:') === true,
     carried: typeof carried === 'number' ? carried : 0,
-  }));
+  });
+  // A single call needs no count of what is missing. A subflow span is a sum, so it says how many.
+  return total.usd === null && total.callsWithoutCost === 1 ? 'unknown' : formatCost(total);
 }
 
 /** Default number of trailing spans printed by `journal tail`. */
