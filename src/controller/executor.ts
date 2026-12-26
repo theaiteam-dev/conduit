@@ -628,8 +628,8 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
         `station '${station}' waited ${waited}s for host lock '${lock.name}', and it is still held`));
     }
     stateDb
-      .prepare("UPDATE cards SET release_at = $at WHERE run_id = $runId AND id = $id AND status = 'ready'")
-      .run({ $at: at + HOST_LOCK_RETRY_SECONDS, $runId: runId, $id: cardId });
+      .prepare("UPDATE cards SET release_at = $at WHERE run_id = $runId AND id = $id AND status = 'ready' AND lane = $lane AND attempt = $attempt")
+      .run({ $at: at + HOST_LOCK_RETRY_SECONDS, $runId: runId, $id: cardId, $lane: station, $attempt: card.attempt });
     return null;
   };
 
