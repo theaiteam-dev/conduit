@@ -51,8 +51,10 @@ import type {
   StationDeliverConfig,
   SkipWhenConfig,
   HarnessSessionConfig,
+  SettingType,
 } from '../types/kernel';
 import { findCycleNodes } from './dag-utils';
+import { resolveSettings, substituteSettings, unknownSetting, SETTING_KEYS, typeText, type SettingsInput } from './settings';
 import { validateTokenWeights } from '../control/token-weights';
 import { FEEDBACK_INPUT } from './render';
 import { OUTPUT_FIELD_RULES, outputSchemaProblems } from './schema';
@@ -94,6 +96,8 @@ interface LoadFlowOptions {
   /** The platform worker.switch_caps is checked against (issue #191). Defaults to process.platform; injected by tests. */
   platform?: NodeJS.Platform;
   _subflowChain?: string[];
+  /** Where setting values come from (issue #220). Default: the environment, then the defaults, as for a new run. */
+  settings?: SettingsInput;
 }
 
 /** Default skills directory, next to the flow.yaml — matches src/skills/resolve.ts. */
@@ -297,6 +301,8 @@ interface RawSecurity {
 }
 
 interface RawYaml {
+  /** Checked by resolveSettings. An open dictionary here: each name maps to a declaration. */
+  settings?: Record<string, unknown>;
   flow?: string;
   project_root?: string;
   flow_version?: number;
@@ -348,7 +354,7 @@ type KeyTable<T> = [MappingOf<T>] extends [never] ? true
   : { [K in keyof MappingOf<T>]-?: KeyTable<MappingOf<T>[K]> };
 
 export const FLOW_KEYS = {
-  flow: true, project_root: true, flow_version: true, terminal_lanes: true, prerequisites: true,
+  settings: true, flow: true, project_root: true, flow_version: true, terminal_lanes: true, prerequisites: true,
   defaults: {
     cap_policy: true, on_dep_scrap: true, enforce_owned_paths: true, concurrency: true,
     skill_content_max_bytes: true, workspace: true,
@@ -864,6 +870,12 @@ function validateKeys(yaml: RawYaml, errors: FlowValidationError[]): void {
     }
   }
   visit(yaml, FLOW_KEYS, '');
+  // The names under `settings` are free, so the table above cannot describe them.
+  if (isMapping(yaml.settings)) {
+    for (const [name, declaration] of Object.entries(yaml.settings)) {
+      visit(declaration, SETTING_KEYS, `settings.${name}`);
+    }
+  }
 }
 
 function validateProtections(yaml: RawYaml, errors: FlowValidationError[]): void {
@@ -2506,7 +2518,7 @@ function collectErrors(
   }
 
   // ── skip_when predicates (issue #32) ──────────────────────────────────────
-  errors.push(...validateSkipWhen(stations));
+  errors.push(...validateSkipWhen(stations, yaml.settings));
 
   // ── overlap: true (issue #30, ADR-0012) ───────────────────────────────────
   errors.push(...validateOverlap(stations, yaml.defaults?.enforce_owned_paths === true, harnessRegistry));
@@ -2676,8 +2688,8 @@ function isSkipWhenScalar(value: unknown): boolean {
 
 /** Copy a validated skip_when block onto a fresh object (no stray keys). */
 function copySkipWhen(raw: SkipWhenConfig): SkipWhenConfig {
-  return raw.source === 'seed'
-    ? { source: 'seed', field: raw.field, equals: raw.equals }
+  return raw.source !== 'output'
+    ? { source: raw.source, field: raw.field, equals: raw.equals }
     : { source: 'output', station: raw.station, field: raw.field, equals: raw.equals };
 }
 
@@ -2719,7 +2731,8 @@ function validateHostLock(station: RawStation): FlowValidationError[] {
  *
  *   - INVALID_SKIP_WHEN: the block is a mapping with a known `source`, a
  *     non-empty `field`, and a string/number/boolean `equals`. validateKeys
- *     handles unknown keys. Only `source: output` names a `transform` station whose
+ *     handles unknown keys. `source: setting` names a declared setting of the
+ *     type of `equals` (UNKNOWN_SETTING when there is none). Only `source: output` names a `transform` station whose
  *     `output_schema` declares `field` and whose `next` chain reaches this
  *     station, so the payload exists by the time the card arrives.
  *   - SKIP_WHEN_WITHOUT_NEXT: the skip target is the station's own `next`.
@@ -2733,7 +2746,7 @@ function validateHostLock(station: RawStation): FlowValidationError[] {
  *     so readLatestCheckpoint would return that station's older checkpoint on
  *     a pass where it skips, and the predicate would decide on stale data.
  */
-function validateSkipWhen(stations: readonly RawStation[]): FlowValidationError[] {
+function validateSkipWhen(stations: readonly RawStation[], settings: RawYaml['settings']): FlowValidationError[] {
   const errors: FlowValidationError[] = [];
   const byId = new Map(stations.map((s) => [s.id, s]));
 
@@ -2749,10 +2762,10 @@ function validateSkipWhen(stations: readonly RawStation[]): FlowValidationError[
     } else {
       const block = raw;
       const source = block.source;
-      if (source !== 'seed' && source !== 'output') {
-        invalid(`has unknown source '${String(source)}' — must be one of: seed, output`);
+      if (source !== 'seed' && source !== 'output' && source !== 'setting') {
+        invalid(`has unknown source '${String(source)}' — must be one of: seed, output, setting`);
       } else {
-        if (source === 'seed' && 'station' in block) {
+        if (source !== 'output' && 'station' in block) {
           invalid("can name a station only for source 'output'");
         }
         const field = block.field;
@@ -2764,6 +2777,8 @@ function validateSkipWhen(stations: readonly RawStation[]): FlowValidationError[
         }
         if (source === 'output') {
           validateOutputSource(station, block.station, field, byId, errors, invalid);
+        } else if (source === 'setting' && typeof field === 'string' && field !== '') {
+          validateSettingSource(station, field, block.equals, settings, errors, invalid);
         }
       }
     }
@@ -2801,6 +2816,29 @@ function validateSkipWhen(stations: readonly RawStation[]): FlowValidationError[
   }
 
   return errors;
+}
+
+/** The `source: setting` part of validateSkipWhen (issue #220): the setting exists and `equals` has its type. */
+function validateSettingSource(
+  station: RawStation,
+  name: string,
+  equals: unknown,
+  settings: RawYaml['settings'],
+  errors: FlowValidationError[],
+  invalid: (why: string) => void,
+): void {
+  const declared = isMapping(settings) ? settings : {};
+  if (!Object.hasOwn(declared, name)) {
+    errors.push(unknownSetting(name, `used in station '${station.id}' skip_when`, Object.keys(declared)));
+    return;
+  }
+  const declaration = declared[name];
+  const type = isMapping(declaration) ? declaration.type : undefined;
+  const fits = type === 'integer' ? Number.isSafeInteger(equals) : typeof equals === type;
+  // A declaration with a bad type has its own error.
+  if (!fits && ['string', 'integer', 'number', 'boolean'].includes(type as string)) {
+    invalid(`compares setting '${name}', which is ${typeText(type as SettingType)}, to ${JSON.stringify(equals)}`);
+  }
 }
 
 /** The `source: output` half of validateSkipWhen. */
@@ -2988,6 +3026,13 @@ function validateSubflowReferences(
 ): FlowValidationError[] {
   const errors: FlowValidationError[] = [];
   const chain = options?._subflowChain ?? [];
+  // A child is its own run: it takes values from its environment and defaults
+  // (issue #220). A child of a run that already has saved values keeps its
+  // own, which this load does not know, so only the declarations are checked.
+  const own = options?.settings;
+  const childSettings: SettingsInput = own?.mode === 'declared' || own?.saved !== undefined
+    ? { mode: 'declared' }
+    : { env: own?.env };
 
   for (const station of yaml.stations ?? []) {
     if (station.worker?.kind !== 'subflow') continue;
@@ -3028,6 +3073,7 @@ function validateSubflowReferences(
     const childResult = loadFlow(childPath, {
       ...options,
       _subflowChain: [...chain, absolutePath],
+      settings: childSettings,
     });
     if (!childResult.ok) {
       const detail = childResult.errors.map((e) => `[${e.code}] ${e.message}`).join('; ');
@@ -3088,7 +3134,9 @@ export function loadFlow(
       errors: [
         {
           code: 'YAML_PARSE_ERROR',
-          message: `Failed to parse YAML at '${absolutePath}': ${String(err)}`,
+          message: `Failed to parse YAML at '${absolutePath}': ${String(err)}` +
+            // YAML does not read a bare ${...} inside { } or [ ] as text.
+            (content.includes('${settings.') ? ' (inside { } or [ ], write a setting in quotes: "${settings.name}")' : ''),
         },
       ],
     };
@@ -3097,11 +3145,14 @@ export function loadFlow(
   if (!isMapping(parsed)) {
     return { ok: false, errors: [{ code: 'INVALID_FLOW', message: 'flow.yaml must be a mapping.' }] };
   }
-  const yaml = parsed as RawYaml;
+  // Issue #220: settings first, on the parsed document, so every check below
+  // sees the values this load runs with.
+  const settings = resolveSettings(parsed.settings, options?.settings);
+  const errors: FlowValidationError[] = settings.errors;
+  const yaml = substituteSettings(parsed, settings, errors) as RawYaml;
 
   // Check keys against the original indices. All subsequent passes, including
   // subflow resolution, need a list of mappings even when collecting errors.
-  const errors: FlowValidationError[] = [];
   validateKeys(yaml, errors);
   if (yaml.stations !== undefined) {
     if (!Array.isArray(yaml.stations)) {
@@ -3223,6 +3274,10 @@ export function loadFlow(
     stations,
     terminal_lanes: yaml.terminal_lanes,
     budgets: yaml.budgets,
+    ...(yaml.settings !== undefined && {
+      setting_declarations: Object.freeze(settings.declarations),
+      settings: Object.freeze(settings.resolved),
+    }),
     channels: yaml.channels,
     back_edges: backEdges.length > 0 ? backEdges : undefined,
     happyPathNext,

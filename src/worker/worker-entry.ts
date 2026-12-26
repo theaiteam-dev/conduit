@@ -68,7 +68,7 @@ function makeRunStation(
         throw new CgroupUnavailableError(message);
       }
     }
-    const { command, args, allowlist, timeoutMs, hostLock } = start.run;
+    const { command, args, allowlist, timeoutMs, hostLock, settings } = start.run;
 
     // Inject the same per-card env the synchronous path builds (PATCH 2), sourced
     // from START_WORK. Without this a pool-eligible (plain pure) deterministic
@@ -82,7 +82,7 @@ function makeRunStation(
         station: start.station,
         cwd: projectRoot,
         timeoutMs,
-        env: deterministicCardEnv(start.reworkCount ?? 0, start.attempt),
+        env: deterministicCardEnv(start.reworkCount ?? 0, start.attempt, settings),
         ...(hostLock === true && { hostLockFd: HOST_LOCK_CHILD_FD }),
       },
     );

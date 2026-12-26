@@ -28,6 +28,8 @@ import type {
   WatchEvent,
 } from './events';
 
+import type { ResolvedSetting } from '../types/kernel';
+
 export interface WatchReaderPaths {
   stateDbPath: string;
   journalDbPath: string;
@@ -398,6 +400,9 @@ function createStateSnapshotReader(stateDb: Database, runId: string): () => Stat
         outcome: str(runRow.outcome),
         createdAt: num(runRow.created_at) ?? 0,
       };
+      const settings = statement('run_settings', () => 'SELECT settings_json FROM run_settings WHERE run_id = $run ORDER BY pass DESC LIMIT 1')
+        ?.get({ $run: runId }) as Row | null | undefined;
+      if (settings) run.settings = JSON.parse(String(settings.settings_json)) as ResolvedSetting[];
     }
 
     const cardQuery = statement(

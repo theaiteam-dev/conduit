@@ -729,6 +729,27 @@ describe('quarantine mode (the original multi-flow engine work)', () => {
     expect(spawnCalls).toHaveLength(1);
   });
 
+  it("loads each flow with its own manifest settings, and quarantines one whose settings do not resolve (#220)", async () => {
+    const paths = Object.fromEntries(['good', 'bad', 'none'].map(name => {
+      const path = join(dir, `${name}.yaml`);
+      writeFileSync(path, JSON.stringify({
+        settings: { depth: { type: 'string', enum: ['quick', 'deep'] } },
+        channels: { ingress: webhookIngress(`/${name}`) },
+        stations: [{ id: 'make', worker: { kind: 'deterministic' } }],
+      }));
+      return [name, path];
+    }));
+    const deps = makeDeps({ loadFlow: (path, manifest) => loadFlow(path, { settings: { manifest } }) });
+    const config = baseConfig({ allowlist: paths, settings: { good: { depth: 'deep' }, bad: { depth: 'slow' } } });
+    const strict = await startListener(deps, config);
+    if (strict.ok) throw new Error('unresolved settings accepted');
+    expect(strict.errors.map(e => e.flow)).toEqual(['bad', 'none']);
+    const listener = expectStarted(await startListener(deps, { ...config, quarantine: true }));
+    expect(listener.quarantined.bad![0]!.message).toContain(`[INVALID_SETTING_VALUE] setting 'depth': the engine manifest gives "slow"`);
+    expect(listener.quarantined.none![0]!.message).toContain('[MISSING_SETTING]');
+    expect((await listener.handleWebhook(webhookReq({ route: '/good' }))).status).toBe(202);
+  });
+
   it('quarantines a flow that fails to load while the remaining flows serve', async () => {
     const flows = {
       '/flows/good.yaml': makeFlow(webhookIngress('/hooks/good'), '#good'),

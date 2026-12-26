@@ -37,7 +37,7 @@ export async function runWatch(opts: RunWatchOptions, overrides: Partial<typeof 
   const { runId, reader, run } = start;
 
   try {
-    const session = createLiveSession(reader, loadWatchContext(run.flow), () => Math.floor(Date.now() / 1000));
+    const session = createLiveSession(reader, loadWatchContext(run.flow, run.settings), () => Math.floor(Date.now() / 1000));
     const renderer = await deps.createCliRenderer({ exitOnCtrlC: false });
     type Exit = { code: 0 } | { code: 1; failure: unknown };
     let exit: Exit;

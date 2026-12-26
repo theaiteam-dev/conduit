@@ -419,6 +419,9 @@ function renderPlain(flow: FlowConfig, harnessRegistry?: HarnessRegistry): strin
     out.push(...renderBlock(flow, cp.ids, 2, harnessRegistry));
   }
 
+  const settings = settingLines(flow);
+  if (settings.length > 0) out.push('', 'settings:', ...settings);
+
   out.push('', renderTerminals(flow));
   const legend = renderLegend(flow);
   if (legend) out.push(legend);
@@ -923,6 +926,24 @@ function renderBackflowTableRich(flow: FlowConfig, colors: Colors): string | nul
 }
 
 /** Build the rich compact topology explanation. */
+/**
+ * One line per declared setting (issue #220): type, limits, default or
+ * "required", and the environment variable. `explain` starts nothing, so it
+ * prints the declaration and never a value from the environment.
+ */
+function settingLines(flow: FlowConfig): string[] {
+  const settings = flow.setting_declarations ?? [];
+  const width = Math.max(0, ...settings.map((s) => s.name.length));
+  return settings.map((s) => [
+    `  ${s.name.padEnd(width)}  ${s.type}`,
+    s.enum && `one of ${s.enum.map((v) => JSON.stringify(v)).join(', ')}`,
+    s.min !== undefined && `min ${s.min}`,
+    s.max !== undefined && `max ${s.max}`,
+    s.default === undefined ? 'required' : `default ${JSON.stringify(s.default)}`,
+    s.env && `env ${s.env}`,
+  ].filter(Boolean).join(', '));
+}
+
 function renderRich(flow: FlowConfig, color: boolean, harnessRegistry?: HarnessRegistry): string {
   const colors = pc.createColors(color);
   const lines = [
@@ -939,6 +960,9 @@ function renderRich(flow: FlowConfig, color: boolean, harnessRegistry?: HarnessR
   if (backflowTable !== null) {
     lines.push('', colors.bold('Backflow'), backflowTable.replace(/\n$/, ''));
   }
+
+  const settings = settingLines(flow);
+  if (settings.length > 0) lines.push('', colors.bold('Settings'), ...settings);
 
   lines.push('', `${colors.dim('terminals:')} ${(flow.terminal_lanes ?? DEFAULT_TERMINALS).join(` ${GLYPH.dot} `)}`);
   return lines.join('\n');

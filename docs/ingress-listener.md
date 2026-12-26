@@ -144,6 +144,34 @@ global_alert_channel: "#conduit-alerts"
 Run `conduit listen --manifest engine.yaml --validate` to check every flow
 strictly and exit without serving.
 
+### Run settings per flow (`settings`)
+
+The manifest can give a flow's [run settings](../SPEC.md#run-settings-settings)
+values, by the flow's name under `flows`:
+
+```yaml
+flows:
+  review: ./review.yaml
+settings:
+  review: { depth: deep, review_seconds: 1200 }
+```
+
+A value must have the type the flow declares. The environment variable named by a
+setting's `env` wins over the manifest, and the manifest wins over the flow's
+default. Settings are saved with the run and printed, so **do not put a secret
+here**.
+
+- A flow whose settings do not resolve, for example because a required one has no
+  value or the manifest names one the flow does not declare, is quarantined with
+  the reason, like any flow that fails to load. `--validate` reports the same and
+  exits 1. Settings for a flow that is not under `flows` are a manifest error
+  (`MANIFEST_INVALID_SETTINGS`).
+- A manifest change applies after a listener restart, to new runs. A run that has
+  started keeps its values: a re-drive, a human reply, a rate-limit resume and an
+  interrupted-run resume all use the saved ones.
+- The next pass of a [keyed run](#one-run-per-subject-run_key) takes the values of
+  the manifest and environment the listener runs with at that time.
+
 ### Run backpressure (`max_concurrent_runs`)
 
 By default the listener spawns a `conduit run` for every accepted event immediately — N
@@ -1080,6 +1108,8 @@ The ingress listener adds:
   for pending alerts and `subflow_holds` for parent recovery.
 - Schema v16 adds `runs.driven_seconds` and `runs.tokens_before_allowance`, which
   hold what a run's [current allowance](#the-budget-of-an-automatic-resume) has used.
+- Schema v17 adds `run_settings`, the [setting values](#run-settings-per-flow-settings)
+  each pass started with. A run from before it gets its values on its next resume.
 
 Migrations are idempotent and additive:
 

@@ -202,6 +202,8 @@ export function checkCommandAllowed(
  *     verdict/gate station can flag a human once this reaches the rework cap).
  *   - CONDUIT_ATTEMPT: the current execution attempt (salt a regeneration so a
  *     stuck no-progress card produces a different artifact next time).
+ *   - CONDUIT_SETTING_<NAME>: each of the run's settings (issue #220), from
+ *     `settingsEnv` in flow/settings.ts.
  *
  * SINGLE source of truth for these var names so the synchronous in-process path
  * (executor.executeDeterministicStation) and the out-of-process pool path
@@ -209,8 +211,11 @@ export function checkCommandAllowed(
  * station, which is pool-eligible, would silently see these vars only at
  * concurrency=1 and get empty strings under `--concurrency K>1`.
  */
-export function deterministicCardEnv(reworkCount: number, attempt: number): Record<string, string> {
+export function deterministicCardEnv(
+  reworkCount: number, attempt: number, settings: Record<string, string> = {},
+): Record<string, string> {
   return {
+    ...settings,
     CONDUIT_REWORK_COUNT: String(reworkCount),
     CONDUIT_ATTEMPT: String(attempt),
   };
