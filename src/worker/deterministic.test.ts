@@ -34,7 +34,7 @@ import {
   type DeterministicCommand,
   type LawLiteConfig,
 } from './deterministic';
-import type { Containment } from './cgroup-containment';
+import { CgroupUnavailableError, cgroupJoinError, type Containment } from './cgroup-containment';
 import { describeContainmentConformance } from './harness-containment.conformance';
 
 const ALLOW: LawLiteConfig = { allowlist: ['bun'] };
@@ -487,5 +487,40 @@ describe('runDeterministic: cgroup cleanup when the spawn itself throws (review 
     expect(thrown).toBeInstanceOf(Error);
     expect((thrown as { code?: string }).code).toBe('ENOENT');
     expect(readdirSync(dir).filter((name) => name.startsWith('conduit-'))).toEqual([]);
+  });
+});
+
+describe('runDeterministic: a command that cannot get its own cgroup never ran (issue #244)', () => {
+  const touch = (parent: string) => runDeterministic(
+    { command: 'touch', args: [join(dir, 'ran')] },
+    { allowlist: ['touch'], containment: { mechanism: 'cgroup', parent } },
+  ).then(() => undefined, (err: unknown) => err);
+
+  it('throws CgroupUnavailableError when the cgroup cannot be created', async () => {
+    const err = await touch(join(dir, 'gone'));
+    expect(err).toBeInstanceOf(CgroupUnavailableError);
+    expect((err as Error).message).toContain('(ENOENT)');
+    expect(existsSync(join(dir, 'ran'))).toBe(false);
+  });
+
+  (process.getuid?.() === 0 ? it.skip : it)('throws CgroupUnavailableError when the child cannot join it', async () => {
+    // A plain directory stands in for the cgroup. The umask makes it read-only,
+    // so the wrapper cannot write cgroup.procs.
+    const umask = process.umask(0o222);
+    let err: unknown;
+    try {
+      err = await touch(dir);
+    } finally {
+      process.umask(umask);
+    }
+    expect(err).toBeInstanceOf(CgroupUnavailableError);
+    expect((err as Error).message).toContain('could not join containment cgroup');
+    expect(existsSync(join(dir, 'ran'))).toBe(false);
+  });
+
+  it('does not take a command’s own exit 125 for a failed join', () => {
+    expect(cgroupJoinError('/cg/a', 125, 'bad flag\n')).toBeUndefined();
+    expect(cgroupJoinError('/cg/a', 1, 'conduit: could not join containment cgroup /cg/a/cgroup.procs\n')).toBeUndefined();
+    expect(cgroupJoinError('/cg/a', 125, 'sh: Permission denied\nconduit: could not join containment cgroup /cg/a/cgroup.procs\n')).toBeInstanceOf(CgroupUnavailableError);
   });
 });

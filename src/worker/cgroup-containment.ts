@@ -68,11 +68,22 @@ const PROBE_BUDGET_MS = 3_000;
 export const CGROUP_JOIN_FAILED_EXIT = 125;
 
 /**
+ * This invocation could not get a cgroup of its own, so its command never ran
+ * (issue #244). The host has a problem, not the card: the executor holds it.
+ */
+export class CgroupUnavailableError extends Error {
+  override name = 'CgroupUnavailableError';
+}
+
+/** What the wrapper prints when the child cannot join `procs`, a cgroup.procs path. */
+const joinFailure = (procs: string): string => `conduit: could not join containment cgroup ${procs}`;
+
+/**
  * The shell wrapper. `$0` is the cgroup.procs path and `"$@"` the command.
  * `$$` is the shell's pid, which `exec` hands to the command unchanged.
  */
 const WRAPPER_SCRIPT =
-  `echo $$ > "$0" || { echo "conduit: could not join containment cgroup $0" >&2; exit ${CGROUP_JOIN_FAILED_EXIT}; }; ` +
+  `echo $$ > "$0" || { echo "${joinFailure('$0')}" >&2; exit ${CGROUP_JOIN_FAILED_EXIT}; }; ` +
   'exec "$@"';
 
 /**
@@ -463,6 +474,15 @@ export function createContainmentResolver(
 /** The process-wide resolver both runners use when no containment is injected. */
 export const resolveContainment = createContainmentResolver();
 
+/**
+ * The error for a wrapper that could not join `cgroup`, or undefined when the
+ * command ran. The status alone is not enough: a command can exit 125 itself.
+ */
+export function cgroupJoinError(cgroup: string, exitCode: number, stderr: string): CgroupUnavailableError | undefined {
+  const message = joinFailure(join(cgroup, 'cgroup.procs'));
+  return exitCode === CGROUP_JOIN_FAILED_EXIT && stderr.trimEnd().endsWith(message) ? new CgroupUnavailableError(message) : undefined;
+}
+
 let cgroupSequence = 0;
 
 /** What a runner spawns, and the cgroup to kill and remove afterwards, if any. */
@@ -562,7 +582,7 @@ export function prepareContainedCommand(
   try {
     mkdirSync(cgroup);
   } catch (err) {
-    throw new Error(`conduit: cannot create containment cgroup ${cgroup} (${errorText(err)})`);
+    throw new CgroupUnavailableError(`conduit: cannot create containment cgroup ${cgroup} (${errorText(err)})`);
   }
   return {
     argv: [WRAPPER_SHELL, '-c', runAs !== undefined ? RUN_AS_WRAPPER_SCRIPT : WRAPPER_SCRIPT, join(cgroup, 'cgroup.procs'), ...inner],

@@ -531,6 +531,14 @@ process-tree guarantee is weaker: **a command that calls `setsid`, which include
 command Claude Code's Bash tool runs, can outlive its invocation.** The container boundary
 is then what bounds it, and a stopped container takes it down.
 
+**Where it stops working during a run**, for example because the host made the kernel's
+cgroup read-only, the kernel does not fall back. A deterministic command that cannot get
+its own cgroup is not run. Its card is held at that station with the cause `setup_failed`
+(`what: containment`) and the reason, no execution attempt is spent, and other cards
+continue. This is the same in the kernel and in a pooled worker, which also refuses a
+station when it cannot use the cgroup its kernel uses. A harness call that cannot get a
+cgroup is a failed attempt like any other.
+
 Inside a container, the mechanism needs a writable cgroup namespace and a cgroup the
 kernel's user owns. The next section sets up both.
 

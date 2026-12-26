@@ -68,6 +68,17 @@ export interface WorkerFailureDetail {
   stderrTail?: string;
 }
 
+/**
+ * Why a worker could not run the station, for a 'hold' outcome (issue #244).
+ * `what` becomes the `setup_failed` cause's own `what` (run/stop-cause.ts).
+ */
+export interface WorkerHoldDetail {
+  /** `containment`: the worker or its command could not use the kernel's cgroup. `worker`: anything else. */
+  what: 'containment' | 'worker';
+  /** One line, MAX_STDERR_TAIL characters at most. */
+  reason: string;
+}
+
 /** Codec cap for WorkerFailureDetail.stderrTail (diagnostic tail, not a byte channel). */
 export const MAX_STDERR_TAIL = 500;
 
@@ -91,12 +102,14 @@ export interface MarkDoneMessage {
   attempt: number;
   /**
    * 'failed' (the original deterministic failure-reporting work): the deterministic command exited nonzero / timed out.
-   * Unlike 'scrap' (a terminal verdict), 'failed' asks the KERNEL to apply the
-   * attempt-cap accounting — retry below per_card.max_execution_attempts,
-   * named scrap at it — so pooled stations get the same flaky-command
-   * tolerance as the synchronous path instead of scrap-on-first-failure.
+   * It asks the KERNEL to apply the attempt-cap accounting — retry below
+   * per_card.max_execution_attempts, named scrap at it — so pooled stations
+   * get the same flaky-command tolerance as the synchronous path.
+   *
+   * 'hold' (issue #244): the worker could not run the station. The kernel holds
+   * the card and spends no attempt. A worker has no outcome that scraps a card.
    */
-  outcome: 'success' | 'rework' | 'scrap' | 'failed';
+  outcome: 'success' | 'rework' | 'failed' | 'hold';
   /**
    * Model spend the worker incurred, folded into the run/wave token budget by the
    * kernel. Absent (or 0) for deterministic stations, which never call the model.
@@ -104,6 +117,8 @@ export interface MarkDoneMessage {
   usage?: WorkerUsage;
   /** Present iff outcome === 'failed' — the codec rejects any other pairing. */
   failure?: WorkerFailureDetail;
+  /** Present iff outcome === 'hold' — the codec rejects any other pairing. */
+  hold?: WorkerHoldDetail;
 }
 
 export interface HeartbeatMessage {
@@ -253,7 +268,7 @@ function validateStartWork(obj: Record<string, unknown>): ParseResult {
   };
 }
 
-const MARK_DONE_OUTCOMES = new Set(['success', 'rework', 'scrap', 'failed']);
+const MARK_DONE_OUTCOMES = new Set(['success', 'rework', 'failed', 'hold']);
 
 function validateMarkDone(obj: Record<string, unknown>): ParseResult {
   if (typeof obj['cardId'] !== 'string' || !obj['cardId']) {
@@ -272,7 +287,7 @@ function validateMarkDone(obj: Record<string, unknown>): ParseResult {
   if (typeof obj['outcome'] !== 'string' || !MARK_DONE_OUTCOMES.has(obj['outcome'] as string)) {
     return {
       ok: false,
-      error: `MARK_DONE: outcome must be one of success|rework|scrap|failed, got "${obj['outcome']}"`,
+      error: `MARK_DONE: outcome must be one of success|rework|failed|hold, got "${obj['outcome']}"`,
     };
   }
 
@@ -344,8 +359,25 @@ function validateMarkDone(obj: Record<string, unknown>): ParseResult {
     if (f['stderrTail'] !== undefined) failure.stderrTail = f['stderrTail'] as string;
   }
 
+  let hold: WorkerHoldDetail | undefined;
+  if ((obj['outcome'] === 'hold') !== (obj['hold'] !== undefined)) {
+    return { ok: false, error: `MARK_DONE: hold detail is required with outcome "hold" and only valid there, got "${obj['outcome']}"` };
+  }
+  if (obj['hold'] !== undefined) {
+    const { what, reason, ...rest } = (obj['hold'] ?? {}) as Record<string, unknown>;
+    if (what !== 'containment' && what !== 'worker') {
+      return { ok: false, error: 'MARK_DONE: hold.what must be containment or worker' };
+    }
+    if (typeof reason !== 'string' || reason === '' || reason.length > MAX_STDERR_TAIL) {
+      return { ok: false, error: `MARK_DONE: hold.reason must be a string of 1 to ${MAX_STDERR_TAIL} characters` };
+    }
+    const [unexpected] = Object.keys(rest);
+    if (unexpected !== undefined) return { ok: false, error: `MARK_DONE: hold has unexpected field "${unexpected}"` };
+    hold = { what, reason };
+  }
+
   // Reject unknown fields — no smuggling artifact bytes via extra properties
-  const allowed = new Set(['type', 'cardId', 'station', 'attempt', 'outcome', 'usage', 'failure']);
+  const allowed = new Set(['type', 'cardId', 'station', 'attempt', 'outcome', 'usage', 'failure', 'hold']);
   for (const key of Object.keys(obj)) {
     if (!allowed.has(key)) {
       return {
@@ -360,10 +392,11 @@ function validateMarkDone(obj: Record<string, unknown>): ParseResult {
     cardId: obj['cardId'] as string,
     station: obj['station'] as string,
     attempt: obj['attempt'] as number,
-    outcome: obj['outcome'] as 'success' | 'rework' | 'scrap' | 'failed',
+    outcome: obj['outcome'] as MarkDoneMessage['outcome'],
   };
   if (usage !== undefined) message.usage = usage;
   if (failure !== undefined) message.failure = failure;
+  if (hold !== undefined) message.hold = hold;
 
   return { ok: true, message };
 }
