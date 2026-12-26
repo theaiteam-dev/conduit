@@ -207,6 +207,18 @@ export async function redriveOnBoot(deps: RedriveDeps): Promise<RedriveReport> {
 }
 
 /**
+ * A failed row whose run a relaunch cannot help: it has cards, so only a
+ * resume continues it. The sweep leaves the row alone for good, and so it does
+ * not count as a launch that is still to come (src/ingress/pending-work.ts).
+ */
+export function leftToResume(db: ConduitDB, event: IngressEventRecord): boolean {
+  return event.run_id !== null && event.spawn_state === 'failed' && (
+    (!isKeyedRow(db, event) && skipFailedRelaunch(db, event.run_id)) ||
+    interruptedRun(db, event.run_id)?.eventId === event.event_id
+  );
+}
+
+/**
  * Re-drive one snapshot row. Returns 'stop' when the rest of the snapshot must
  * wait for a free run slot. Throws on a storage error; redriveOnBoot records
  * it and moves on.
@@ -221,13 +233,7 @@ async function redriveRow(
   const { db, respawn, cap, source = 'boot-recovery', slots, alerts, now = Date.now } = deps;
   // An existing pass already has its input. A second 'run' would only
   // print status. Leave it for the resume phase, even at the launch cap.
-  if (event.run_id && (
-    (slots && resumeInFlight(slots, event.run_id)) ||
-    (event.spawn_state === 'failed' && (
-      (!isKeyedRow(db, event) && skipFailedRelaunch(db, event.run_id)) ||
-      interruptedRun(db, event.run_id)?.eventId === event.event_id
-    ))
-  )) {
+  if (event.run_id && ((slots && resumeInFlight(slots, event.run_id)) || leftToResume(db, event))) {
     report.deferred.push(event.event_id);
     return 'next';
   }

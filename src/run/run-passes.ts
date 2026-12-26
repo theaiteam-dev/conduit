@@ -17,6 +17,7 @@
  * state.
  */
 import type { ConduitDB, SpanBudgetRow } from '../persistence/db';
+import { isRunCleaned } from './run-cleanup';
 import { costNotIn } from './run-cost';
 import {
   resolveTokenWeights,
@@ -278,7 +279,10 @@ export function checkRunAppendable(db: ConduitDB, runId: string, _nowSeconds: nu
       detail:
         cards.length === 0
           ? 'the run has no cards'
-          : `the run stopped with ${unfinished} unfinished card(s); resume it with conduit resume`,
+          : isRunCleaned(db, runId)
+            ? `the run stopped with ${unfinished} unfinished card(s) and its files were removed; ` +
+              `delete it with conduit run delete to start over`
+            : `the run stopped with ${unfinished} unfinished card(s); resume it with conduit resume`,
     };
   }
   return { ok: true };

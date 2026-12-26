@@ -3,13 +3,18 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { spawnSync } from 'node:child_process';
 import {
-  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cmdBackup } from '../cli/backup';
 import { openConduitDB, SCHEMA_VERSION, type ConduitDB } from '../persistence/db';
 import { acquireHarnessSessionLease, readHarnessSession, recordHarnessSessionId } from '../run/harness-sessions';
+import { acquireResumeLease } from '../run/interruption';
+import { pruneRunFolders } from '../run/retention';
+import { getRunCleanup } from '../run/run-cleanup';
+import { cleanRunFolder } from '../run/run-folder';
+import type { FlowConfig } from '../types/kernel';
 import {
   copySessionForBackup, ensureHarnessSessionDir, ensureRunAsSessionSlot, harnessSessionDir, runAsSessionSlot, storedSessionPresent,
 } from '../worker/harness-session-store';
@@ -577,5 +582,82 @@ describe('the command', () => {
     const checked = run('verify', dest);
     expect(checked.code).toBe(0);
     expect(checked.out).toContain(`schema version ${SCHEMA_VERSION + 1}; this conduit binary supports up to version ${SCHEMA_VERSION}`);
+  });
+});
+
+/** Issue #222 with #232: docs/backup.md, "What you see after a restore". */
+describe('a backup during a retention cleanup', () => {
+  itLinux('is intact and agrees with itself, and a pass over the restored database deletes only what the cleanup would have', async () => {
+    const flowPath = join(root, 'flow.yaml');
+    const project = join(root, 'project');
+    const folder = (id: string) => join(project, '.conduit', 'runs', id);
+    const runs = ['first', 'second', 'third'];
+    const old = 1_000_000;
+    for (const id of runs) {
+      db.insertRun({ run_id: id, flow: flowPath, project_root: folder(id), input_fingerprint: 'x', status: 'done', outcome: 'complete' });
+      db.insertCard({ run_id: id, id: `entry-${id}`, parent_id: null, lane: 'done', status: 'complete', attempt: 1, wave: 0, owned_paths: [], rework_count: 0 });
+      db.getStateDb().query('UPDATE runs SET created_at = ?1, last_active_at = ?1 WHERE run_id = ?2').run(old, id);
+      journalDb.query("INSERT INTO card_log (run_id, card_id, station, attempt, kind) VALUES (?, ?, 's', 1, 'entered_lane')").run(id, `entry-${id}`);
+      mkdirSync(folder(id), { recursive: true });
+      for (const path of ['a', 'b', '']) {
+        if (path !== '') writeFileSync(join(folder(id), path), path);
+        utimesSync(join(folder(id), path), old, old);
+      }
+    }
+    const flow = { project_root: project, retention: { completedDays: 1, keep: [] } } as unknown as FlowConfig;
+    const prune = (on: ConduitDB, clean = cleanRunFolder) =>
+      pruneRunFolders({ db: on, now: () => Math.floor(Date.now() / 1000), redriveCap: 3, cgroup: null, clean }, flow, flowPath, false);
+    const conduit = (...args: string[]) => {
+      const { status, stderr } = spawnSync(process.execPath, [join(import.meta.dir, '../cli/main.ts'), ...args], {
+        encoding: 'utf8', env: { ...process.env, CONDUIT_STATE_DB: live.stateDbPath, CONDUIT_JOURNAL_DB: live.journalDbPath },
+      });
+      return { status, stderr };
+    };
+
+    // The backup is another process, started when one file of the second run is gone and the other is not.
+    let cleanups = 0;
+    await prune(db, (opened, keep, dryRun, deps) => {
+      if (!dryRun && ++cleanups === 2) {
+        rmSync(join(opened.path, 'a'));
+        expect(conduit('backup', dest)).toMatchObject({ status: 0 });
+        expect(conduit('backup', 'verify', dest)).toMatchObject({ status: 0 });
+      }
+      return cleanRunFolder(opened, keep, dryRun, deps);
+    });
+    expect(cleanups).toBe(3);
+    expect(runs.map((id) => existsSync(folder(id)))).toEqual([false, false, false]);
+
+    const restored = openConduitDB({ stateDbPath: join(dest, 'conduit.sqlite'), journalDbPath: join(dest, 'conduit.journal.sqlite') });
+    try {
+      const [first, second, third] = runs.map((id) => getRunCleanup(restored, id));
+      expect(first!.finishedAt).not.toBeNull();
+      expect(second).toMatchObject({ finishedAt: null, keep: [] });
+      expect(third).toBeNull();
+      const journaled = new Database(join(dest, 'conduit.journal.sqlite'), { readonly: true });
+      expect(journaled.query('SELECT run_id FROM card_log ORDER BY run_id').all()).toEqual(runs.map((run_id) => ({ run_id })));
+      journaled.close();
+
+      // After the backup a pass of each run filled its folder again. The restored database knows nothing of it.
+      for (const id of runs) {
+        mkdirSync(folder(id));
+        writeFileSync(join(folder(id), 'later'), id);
+        utimesSync(folder(id), old, old);
+      }
+      const later = Math.floor(Date.now() / 1000) + 5;
+      utimesSync(join(folder('second'), 'later'), later, later);
+      const { removed, kept } = await prune(restored);
+      expect(removed).toEqual([]);
+      expect(Object.fromEntries(kept.map((k) => [k.runId, k.reason]))).toEqual({ second: 'folder_newer', third: 'within_limit' });
+      for (const id of runs) expect(readFileSync(join(folder(id), 'later'), 'utf8')).toBe(id);
+      expect(acquireResumeLease(restored, 'second', later, 1)).toEqual({ acquired: false, cleaned: true });
+
+      // Without those folders, the pass closes the unfinished record and has nothing else to do.
+      for (const id of runs) rmSync(folder(id), { recursive: true });
+      expect(await prune(restored)).toMatchObject({ removed: [], kept: [] });
+      expect(getRunCleanup(restored, 'second')!.finishedAt).not.toBeNull();
+      expect(getRunCleanup(restored, 'third')).toBeNull();
+    } finally {
+      restored.close();
+    }
   });
 });

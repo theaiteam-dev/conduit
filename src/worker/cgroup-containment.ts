@@ -336,6 +336,16 @@ async function sweepStaleCgroups(parent: string): Promise<void> {
  * the cgroup. Any failure returns `process-group` with the reason.
  */
 export async function detectContainment(options: DetectContainmentOptions = {}): Promise<Containment> {
+  const found = findContainment(options);
+  return found.mechanism === 'cgroup' ? proveContainment(found.parent, options.cgroupMount ?? DEFAULT_CGROUP_MOUNT) : found;
+}
+
+/**
+ * The cgroup `detectContainment` would try, without the sweep and the probe:
+ * it starts, kills and writes nothing. For a command that may only look, such
+ * as `conduit runs prune --dry-run`. Do not run a station on its answer.
+ */
+export function findContainment(options: DetectContainmentOptions = {}): Containment {
   const fallback = (reason: string): Containment => ({ mechanism: 'process-group', reason });
 
   if (process.platform !== 'linux') return fallback(`cgroups are Linux-only (platform ${process.platform})`);
@@ -366,7 +376,12 @@ export async function detectContainment(options: DetectContainmentOptions = {}):
   if (!existsSync(join(parent, 'cgroup.kill'))) {
     return fallback(`${parent} has no cgroup.kill (requires Linux 5.14 or later)`);
   }
+  return { mechanism: 'cgroup', parent };
+}
 
+async function proveContainment(parent: string, mount: string): Promise<Containment> {
+  const fallback = (reason: string): Containment => ({ mechanism: 'process-group', reason });
+  const selfPath = parent === mount ? '/' : parent.slice(join(mount, '/').length - 1);
   let owner: string;
   try {
     owner = ownerTag();

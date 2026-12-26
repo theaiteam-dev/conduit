@@ -33,6 +33,18 @@ historical context, not public releases or public repository history.
 
 ### Added
 
+- Retention for run folders ([#222](https://github.com/theaiteam-dev/conduit/issues/222)):
+  a flow with `defaults.workspace: per_run` can set a `retention` block, and
+  `conduit listen` then removes the files of old runs once a day, by age
+  (`completed_days`, `failed_days`) and total size (`max_size_gb`). `keep`
+  patterns name files that stay, and a `confirm` command can refuse each run.
+  Runs that are live, held, parked, queued or waiting to be resumed are always
+  kept, and so is the database history. A later change in a run's folder counts
+  as activity. `conduit runs prune <flow.yaml>` does the same by hand, with
+  `--dry-run` and `--json`. Without the block nothing is deleted. The state database moves to schema version 20.
+- `conduit run status --json` has `files_removal_started_at` and `files_removed_at`.
+- `conduit resume` refuses a run whose recorded project root does not exist, instead
+  of failing its stations one by one.
 - `conduit backup <folder>` and `conduit backup verify <folder>`
   ([#232](https://github.com/theaiteam-dev/conduit/issues/232)) copy the state
   database, the journal and the keyed agent sessions while the engine runs, and
@@ -151,6 +163,8 @@ historical context, not public releases or public repository history.
 
 ### Changed
 
+- `conduit run delete` refuses a run that a live process holds, with exit code 75
+  ([#222](https://github.com/theaiteam-dev/conduit/issues/222)).
 - A model call with no reported cost is now recorded as unknown, not as $0
   ([#235](https://github.com/theaiteam-dev/conduit/issues/235)). Before, every
   Codex call and every transform call without a cost header stored 0, so totals

@@ -8,14 +8,18 @@ import { keyedRunSlotId, type RunSlots } from './run-slots';
 
 const SOURCE = 'interrupted-resume';
 
+/** Launches recorded as spawned whose run has no card: candidates for `requeueFailedLaunches`. */
+export function unseededLaunches(db: ConduitDB, runId?: string): Array<{ run_id: string; event_id: string; spawn_attempts: number }> {
+  return db.getStateDb().query(`
+    SELECT r.run_id, e.event_id, e.spawn_attempts FROM runs r JOIN ingress_events e ON e.run_id = r.run_id
+    WHERE (r.holder_pid IS NOT NULL OR r.status = 'halted') AND e.flow_path IS NOT NULL AND e.spawn_state = 'spawned'
+      AND NOT EXISTS (SELECT 1 FROM cards c WHERE c.run_id = r.run_id) AND (? IS NULL OR r.run_id = ?)
+  `).all(runId ?? null, runId ?? null) as Array<{ run_id: string; event_id: string; spawn_attempts: number }>;
+}
+
 /** A spawned launch killed before seeding needs its original substrate and launch cap. */
 export function requeueFailedLaunches(db: ConduitDB, slots: RunSlots, cap: number, source: string, alerts?: RedriveAlerting): void {
-  const rows = db.getStateDb().query(`
-    SELECT r.run_id, e.event_id FROM runs r JOIN ingress_events e ON e.run_id = r.run_id
-    WHERE (r.holder_pid IS NOT NULL OR r.status = 'halted') AND e.flow_path IS NOT NULL AND e.spawn_state = 'spawned'
-      AND NOT EXISTS (SELECT 1 FROM cards c WHERE c.run_id = r.run_id)
-  `).all() as Array<{ run_id: string; event_id: string }>;
-  for (const { run_id, event_id } of rows) {
+  for (const { run_id, event_id } of unseededLaunches(db)) {
     if (slots.inFlight(event_id) || slots.inFlight(keyedRunSlotId(run_id)) || resumeInFlight(slots, run_id)) continue;
     const event = db.getStateDb().transaction(() => {
       const row = db.getIngressEvent(event_id);

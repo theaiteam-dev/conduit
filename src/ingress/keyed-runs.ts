@@ -64,6 +64,7 @@ import { resolveAlertChannel, type RedriveAlerting } from './alert-channel';
 import { stampKeyedPass, type PassEventInput } from './envelope';
 import { exitFailure } from './interrupted';
 import { interruptedRun } from '../run/interruption';
+import { isRunCleaned } from '../run/run-cleanup';
 import { resumeInFlight } from './gated-resume';
 import { inspectParkedRun, recordPark } from './parked';
 import { keyedRunSlotId, queuedReason, type RunSlots } from './run-slots';
@@ -164,8 +165,10 @@ function passInFlight(deps: KeyedRunDeps, runId: string, beforeEventId: string |
 function decide(deps: KeyedRunDeps, keyed: KeyedRunRecord, beforeEventId: string | null): Decision {
   const { db } = deps;
   // A stopped run can also have a held card or an older failed event.
-  // Neither will make progress until an operator resumes the run.
-  if (db.getStateDb().query('SELECT 1 FROM runs WHERE run_id = ? AND resume_stopped = 1').get(keyed.run_id)) {
+  // Neither will make progress until an operator resumes the run. Nobody can
+  // resume one whose files were removed (issue #222): it is judged below.
+  if (!isRunCleaned(db, keyed.run_id) &&
+      db.getStateDb().query('SELECT 1 FROM runs WHERE run_id = ? AND resume_stopped = 1').get(keyed.run_id)) {
     return { kind: 'stopped' };
   }
   const why = passInFlight(deps, keyed.run_id, beforeEventId);

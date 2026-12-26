@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { ConduitDB } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
+import { isRunCleaned } from './run-cleanup';
 import { acquireRunLease, cgroupCleared, cgroupIdentity, stationGroupsEmpty, initStartedAfterHolder, isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness, type RunLeaseHolder } from './run-lock';
 
 export const RESUME_LIMIT = 3;
@@ -64,6 +65,22 @@ function sweptRunIsClear(state: Database, runId: string, driver: number, group: 
 }
 
 /**
+ * Is it proven that nothing the run's dead driver started still runs? True for
+ * a run with no recorded holder. `cgroup` is this process's own station cgroup.
+ */
+export function deadDriverIsClear(state: Database, runId: string, cgroup: string | null): boolean {
+  const row = state.query(`
+    SELECT holder_pid AS holderPid, holder_start_time AS holderStartTime, holder_clock AS clock, holder_cgroup AS cgroup
+    FROM runs WHERE run_id = ?
+  `).get(runId) as { holderPid: number | null; holderStartTime: number | null; clock: string | null; cgroup: string | null } | null;
+  if (row === null || row.holderPid === null) return true;
+  const cleared = cgroup !== null && cgroup === row.cgroup
+    ? sweptRunIsClear(state, runId, row.holderPid, cgroup)
+    : cgroupCleared(row.cgroup);
+  return cleared || initStartedAfterHolder(row.holderStartTime, row.clock);
+}
+
+/**
  * A newer reservation or manual resume invalidates a child still loading
  * its flow. Check the reservation and take the lease under one write lock.
  * A manual resume clears the limit only once it owns the run.
@@ -77,20 +94,17 @@ export function acquireResumeLease(
     const reservation = parseResumeClaim(claim ?? null);
     if (claim !== undefined) {
       const row = state.query(`
-        SELECT holder_pid AS holderPid, holder_start_time AS holderStartTime, holder_clock AS clock, holder_cgroup AS cgroup
+        SELECT holder_pid AS holderPid, holder_start_time AS holderStartTime, holder_clock AS clock
         FROM runs WHERE run_id = ? AND resume_claim = ?
-      `).get(runId, claim) as { holderPid: number | null; holderStartTime: number | null; clock: string | null; cgroup: string | null } | null;
+      `).get(runId, claim) as { holderPid: number | null; holderStartTime: number | null; clock: string | null } | null;
       if (!reservation || !row) return null;
       if (row.holderPid !== null) {
         if (isLeaseHolderAlive({ holderPid: row.holderPid, holderStartTime: row.holderStartTime, holderClock: row.clock })) return null;
-        const cleared = cgroup !== null && cgroup === row.cgroup
-          ? sweptRunIsClear(state, runId, row.holderPid, cgroup)
-          : cgroupCleared(row.cgroup);
-        if (!cleared && !initStartedAfterHolder(row.holderStartTime, row.clock)) {
-          return { acquired: false as const, unsafe: true };
-        }
+        if (!deadDriverIsClear(state, runId, cgroup)) return { acquired: false as const, unsafe: true };
       }
     }
+    // The run's files were removed (issue #222), so nothing it would continue from is there.
+    if (isRunCleaned(db, runId)) return { acquired: false as const, cleaned: true };
     // Recheck after the CLI preflight in case a concurrent rebind won.
     const pinned = runFlowVersion(db, runId);
     if (!rebind && pinned !== null && pinned !== version) return { acquired: false as const, pinned };
@@ -153,6 +167,7 @@ export interface InterruptedRun {
  * Shared by status, keyed routing and the sweep. Use the latest launch of a
  * keyed run. A queued or folded event belongs to a future pass. A failed row
  * can predate automatic recovery, when exit watchers marked crashes failed.
+ * A run whose files were removed (issue #222) cannot resume, so it is not one.
  */
 export function interruptedRun(
   db: ConduitDB,
@@ -170,6 +185,7 @@ export function interruptedRun(
       AND e.spawn_state IN ('spawned', 'failed')
       AND (r.holder_pid IS NOT NULL OR r.resume_stopped = 1)
       AND NOT (r.status = 'halted' AND r.outcome IS 'parked')
+      AND NOT EXISTS (SELECT 1 FROM run_cleanups c WHERE c.run_id = r.run_id)
     ORDER BY e.received_at DESC, e.event_id DESC LIMIT 1
   `).get(runId) as Omit<InterruptedRun, 'releaseAt'> | null;
   if (!run) return null;

@@ -135,6 +135,10 @@ import { verifySlackSignature, type HitlResumeSpawn } from '../ingress/adapters/
 import type { SocketSeam } from '../ingress/adapters/slack-socket';
 import { parseIngressBinding } from '../ingress/binding';
 import { describeSchedule } from '../ingress/schedule';
+import type { PruneSeam } from '../ingress/daily-retention';
+import { redriveCapFromEnv } from '../ingress/redrive-cap';
+import { clearRunCleanup, finishRunCleanup, formatRunCleanup, getRunCleanup, isRunCleaned } from '../run/run-cleanup';
+import { cmdRuns, isPruneDryRun, readPruneOutcome } from './runs-prune';
 import { formatHarnessEvent } from '../worker/harness-events-journal';
 import type { StoredHarnessEvent, StoredJournalSpan } from '../persistence/db';
 
@@ -1008,7 +1012,7 @@ function formatRunLeaseSkip(runId: string, holderPid: number): string {
  * and either the outcome (terminal) or the held-card count (held). `grant` is
  * what a manual resume adds, shown once the listener has stopped trying.
  */
-export function formatRunState(runId: string, state: RunStateResult, grant?: string): string {
+export function formatRunState(runId: string, state: RunStateResult, grant: string | undefined, canResume: boolean): string {
   switch (state.status) {
     case 'not_found':
       return `run ${runId}: not_found`;
@@ -1021,14 +1025,21 @@ export function formatRunState(runId: string, state: RunStateResult, grant?: str
     case 'halted':
       if (state.recovery === 'pending') return `run ${runId}: interrupted. The listener will resume this run.`;
       if (state.recovery === 'stopped') {
-        return `run ${runId}: the listener stopped trying.${grant ? ` ${grant}` : ''} ${formatHaltedRun(runId, state)}`;
+        return `run ${runId}: the listener stopped trying.${grant && canResume ? ` ${grant}` : ''} ${formatHaltedRun(runId, state, canResume)}`;
       }
-      return `run ${runId}: ${formatHaltedRun(runId, state)}`;
+      return `run ${runId}: ${formatHaltedRun(runId, state, canResume)}`;
     case 'launch_failed':
       return `run ${runId}: ${formatLaunchFailedRun()}`;
     case 'terminal':
       return `run ${runId}: terminal (outcome=${state.outcome})`;
   }
+}
+
+/** The state line of `conduit run status`, and when the run's files were removed (issue #222). */
+function printRunState(runId: string, state: RunStateResult, deps: CliDeps): void {
+  const cleanup = getRunCleanup(deps.db, runId);
+  deps.io.out(formatRunState(runId, state, manualResumeGrant(deps.db, runId), cleanup === null));
+  if (cleanup !== null) deps.io.out(formatRunCleanup(cleanup));
 }
 
 /**
@@ -1358,7 +1369,8 @@ function admitAppendPass(
     return { ok: false, code: passEventExit };
   }
 
-  if (deps.db.getStateDb().query('SELECT 1 FROM runs WHERE run_id = ? AND resume_stopped = 1').get(runId)) {
+  if (!isRunCleaned(deps.db, runId) &&
+      deps.db.getStateDb().query('SELECT 1 FROM runs WHERE run_id = ? AND resume_stopped = 1').get(runId)) {
     return refusePass('automatic recovery stopped. Review the run before resuming manually.');
   }
 
@@ -1594,7 +1606,9 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   if (flow.defaults?.workspace === 'per_run' && projectRootOverride === undefined) {
     projectRoot = join(resolvedProjectRoot, '.conduit', 'runs', effectiveRunId);
     try {
-      mkdirSync(projectRoot, { recursive: true });
+      // A run whose folder was removed gets it back below, under the lease: a
+      // command that starts nothing must not leave an empty one (issue #222).
+      if (!isRunCleaned(deps.db, effectiveRunId)) mkdirSync(projectRoot, { recursive: true });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       refuse(deps, 'engine_error', `error: cannot create per-run workspace '${projectRoot}': ${detail}`);
@@ -1776,7 +1790,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       return 1;
     }
     const state = getRunState(deps.db, effectiveRunId, deps.now());
-    deps.io.out(formatRunState(effectiveRunId, state, manualResumeGrant(deps.db, effectiveRunId)));
+    printRunState(effectiveRunId, state, deps);
     deps.report?.ran(effectiveRunId);
     return 0;
   }
@@ -1842,6 +1856,33 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   let pool: WorkerPool | undefined;
 
   try {
+    // Issue #222: a cleanup of this run's folder that an earlier process did not
+    // finish is finished first, so that the run starts with only the kept files.
+    // An explicit --project-root can name the same folder, so the record decides.
+    const cleanup = getRunCleanup(deps.db, effectiveRunId);
+    if (cleanup?.finishedAt === null) {
+      // Without a retention block nothing is deleted, whatever an older flow file began.
+      const left = flow.retention === undefined
+        ? ["the flow no longer has a retention block; put it back, or remove the run with 'conduit run delete'"]
+        : finishRunCleanup(
+          { db: deps.db, now: deps.now, cgroup }, resolve(projectRoot, '..', '..', '..'), cleanup.folderRunId, { keepLeaseOf: effectiveRunId },
+        ).left.samples;
+      if (left.length > 0) {
+        // The record stays, so the next pass over the flow tries again.
+        const message = `the removal of this run's old files could not be finished: ${left.join(', ')}`;
+        abandonLaunch(message);
+        refuse(deps, appendPass ? 'pass_refused' : 'engine_error', `error: refusing to start run ${JSON.stringify(effectiveRunId)}: ${message}`);
+        return appendPass ? EXIT_PASS_REFUSED : 1;
+      }
+    }
+    if (seedTargetPath !== undefined && cleanup !== null) {
+      // It was read before the lease was taken, so a cleanup may have removed it since. A failed seed must not bring it back.
+      const existed = existsSync(seedTargetPath);
+      seedPriorState = { existed, content: existed ? readFileSync(seedTargetPath) : Buffer.alloc(0) };
+      seedTargetPreStaged &&= existed;
+    }
+    // The folder can have gone since it was created above, before the lease.
+    if (projectRoot !== resolvedProjectRoot || cleanup !== null) mkdirSync(projectRoot, { recursive: true });
     if (seedBuffer !== undefined) {
       // Write the entry artifact to the project root, unless the pre-registration
       // guard above already found a byte-identical pre-staged file there (an
@@ -1851,7 +1892,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       // step 2) starts empty, so a nested entry input (`work/in.json`) has no
       // pre-existing directory to land in. No-op for shared roots that already
       // have the directory.
-      if (artifactName && seedTargetPath && !seedTargetPreStaged) {
+      if (artifactName && seedTargetPath && (!seedTargetPreStaged || !existsSync(seedTargetPath))) {
         mkdirSync(dirname(seedTargetPath), { recursive: true });
         writeFileSync(seedTargetPath, seedBuffer);
       }
@@ -1914,6 +1955,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
             WHERE run_id = ? AND holder_pid = ?
           `).run(flow.version, cgroup, effectiveRunId, process.pid);
           if (pin.changes !== 1) throw new Error('lost the run lease before seeding the pass');
+          clearRunCleanup(deps.db, effectiveRunId);
           deps.db.insertCard(entryCard);
           saveRunSettings(deps.db.getStateDb(), effectiveRunId, passNumber ?? 1, flow.settings ?? []);
           if (passEvents.length > 0) deps.db.recordPassEvents(effectiveRunId, passNumber ?? 1, passEvents);
@@ -2012,6 +2054,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
         abandonLaunch(message);
         return 1;
       }
+      clearRunCleanup(deps.db, effectiveRunId);
       // The cards were seeded by someone else, so the values are saved here.
       saveRunSettings(stateDb, effectiveRunId, 1, flow.settings ?? []);
     }
@@ -2224,6 +2267,13 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
   const projectRootOverride = parseProjectRootFlag(argv.slice(1), usageErrors);
   if (projectRootOverride === null) return 1;
 
+  // Issue #222: a run whose files were removed has nothing left to continue from.
+  const refuseCleaned = (runId: string): number => {
+    refuse(deps, 'pass_refused', `error: cannot resume run ${JSON.stringify(runId)}: its files were removed by the flow's retention rules`);
+    return 1;
+  };
+  if (scopedRunId !== undefined && isRunCleaned(deps.db, scopedRunId)) return refuseCleaned(scopedRunId);
+
   // Build the list of run ids to resume. With --run: just the one specified run.
   // Without --run: query the runs table for all non-terminal runs.
   const runIdsToResume: string[] = scopedRunId !== undefined
@@ -2235,7 +2285,11 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
             `SELECT run_id FROM runs WHERE status NOT IN ('done', 'complete', 'terminal', 'scrapped')`,
           )
           .all() as { run_id: string }[];
-        return rows.map((r) => r.run_id);
+        return rows.map((r) => r.run_id).filter((runId) => {
+          if (!isRunCleaned(deps.db, runId)) return true;
+          deps.io.err(`warning: skipping run ${JSON.stringify(runId)}: its files were removed by the flow's retention rules`);
+          return false;
+        });
       })();
 
   // If no runs registered (e.g. legacy single-run DB with no runs table rows),
@@ -2333,6 +2387,18 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       continue;
     }
 
+    // Its folder can be gone without a record of a cleanup: the state database was
+    // restored from a backup made before it. Every command would fail to start there.
+    if (projectRootOverride === undefined && recordedRun?.project_root != null && !existsSync(recordedRun.project_root)) {
+      const why = `its project root '${recordedRun.project_root}' does not exist`;
+      if (scopedRunId !== undefined) {
+        refuse(deps, 'pass_refused', `error: cannot resume run ${JSON.stringify(runId)}: ${why}`);
+        return 1;
+      }
+      deps.io.err(`warning: skipping run ${JSON.stringify(runId)}: ${why}`);
+      continue;
+    }
+
     // WI-593 (FR-9): an explicit --project-root override that RE-ANCHORS
     // containment away from the run's recorded root must never be silent —
     // resume still proceeds with the override, but the operator is told.
@@ -2360,6 +2426,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       deps.db, runId, deps.now(), result.flow.version, listenerClaim, hasRebind, cgroupIdentity(containment),
     );
     if (leaseResult && 'unsafe' in leaseResult) return EXIT_RESUME_NO_CONTAINMENT;
+    if (leaseResult && 'cleaned' in leaseResult) return refuseCleaned(runId);
     if (leaseResult && 'pinned' in leaseResult) return versionMismatch(leaseResult.pinned);
     if (leaseResult === null || (listenerClaim && !leaseResult.acquired)) return EXIT_RUN_LEASE_CONFLICT;
     if (!leaseResult.acquired) {
@@ -3396,7 +3463,7 @@ async function cmdBuild(argv: string[], deps: CliDeps): Promise<number> {
 /** The text form of `conduit run status`. A run that does not exist is a lookup miss, exit 1. */
 function printRunStatus(runId: string, deps: CliDeps): number {
   const state = getRunState(deps.db, runId, deps.now());
-  deps.io.out(formatRunState(runId, state, manualResumeGrant(deps.db, runId)));
+  printRunState(runId, state, deps);
   for (const setting of readRunSettings(deps.db.getStateDb(), runId) ?? []) deps.io.out(formatSetting(setting));
   // Issue #230: which cards wait for a host lock, also when another card is held.
   const holder = peekRunLeaseHolder(deps.db, runId);
@@ -3490,7 +3557,17 @@ async function cmdRunManage(argv: string[], deps: CliDeps): Promise<number> {
     );
     return 1;
   }
-  deps.db.deleteRun(runId);
+  // Issue #222: with the lease, no process can start to drive the run, or be cleaning it, while its rows go.
+  // One transaction, so a failed delete also puts the previous holder back: `run status` reads from a dead one why the run stopped.
+  const lease = withBusyRetry(() => deps.db.getStateDb().transaction(() => {
+    const taken = acquireRunLease(deps.db, runId, process.pid, deps.now());
+    if (taken.acquired) deps.db.deleteRun(runId);
+    return taken;
+  }).immediate());
+  if (!lease.acquired) {
+    deps.io.err(formatRunLeaseConflict(runId, lease.holderPid));
+    return EXIT_RUN_LEASE_CONFLICT;
+  }
   deps.io.out(`run ${runId}: deleted`);
   return 0;
 }
@@ -3615,6 +3692,9 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     case 'session':
       return cmdSession(argv, deps);
 
+    case 'runs':
+      return cmdRuns(argv, deps);
+
     case 'backup':
       // Issue #232: opens the databases itself, without migrating them, and never touches deps.db.
       return cmdBackup(argv, deps);
@@ -3622,7 +3702,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     default:
       deps.io.err(
         `unknown command: ${cmd ?? '(none)'}. Available: run, run delete, run status, ` +
-          `run usage, run export, resume, doctor, journal, reply, listen, build, explain, watch, session drop, backup, backup verify`,
+          `run usage, run export, resume, doctor, journal, reply, listen, build, explain, watch, session drop, runs prune, backup, backup verify`,
       );
       return 1;
   }
@@ -3734,21 +3814,7 @@ export function buildProductionDeps(): CliDeps {
     },
   ];
 
-  // ── #12: NaN-guarded re-drive cap ─────────────────────────────────────────
-  // parseInt returns NaN for an unparseable env value; an unguarded NaN would
-  // make listRedrivable(cap) compare every spawn_attempts < NaN → false, silently
-  // disabling boot re-drive. Fall back to the default and warn if it was set.
-  const redriveCapRaw = process.env.CONDUIT_REDRIVE_CAP;
-  let redriveCap = parseInt(redriveCapRaw ?? '3', 10);
-  if (Number.isNaN(redriveCap)) {
-    if (redriveCapRaw !== undefined) {
-      io.err(
-        `warning: CONDUIT_REDRIVE_CAP='${redriveCapRaw}' is not an integer — ` +
-          `falling back to the default re-drive cap of 3`,
-      );
-    }
-    redriveCap = 3;
-  }
+  const redriveCap = redriveCapFromEnv(io.err);
 
   // Issue #223: set when this process is a listener with a shutdown grace. The
   // runs it launches then get their own session, and it ends them itself.
@@ -3944,6 +4010,16 @@ export function buildProductionDeps(): CliDeps {
       : { ok: false, error: `conduit resume exited with code ${exitCode}` };
   };
 
+  // Issue #222: the listener's daily cleanup, in its own process. Its lines go
+  // to the listener's stderr, and its JSON object comes back here.
+  const spawnRunsPrune: PruneSeam = async ({ flowId, flowPath }, signal) => {
+    const proc = Bun.spawn([process.execPath, import.meta.path, 'runs', 'prune', flowPath, '--json'], {
+      stdin: 'ignore', stdout: 'pipe', stderr: 'inherit', signal, env: { ...process.env, ...manifestEnv(flowId) },
+    });
+    const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    return readPruneOutcome(stdout, exitCode);
+  };
+
   // Harness adapter registry (WI-560/586/587/588): engine-config-defined,
   // env/DI adapter definitions — never a flow-supplied command line. Parsed
   // from CONDUIT_HARNESS_* (WI-586); an unshipped adapter name or a malformed
@@ -4136,6 +4212,7 @@ export function buildProductionDeps(): CliDeps {
           }),
           // The original HITL reply-and-resume work: HITL replies relaunch the parked run via `conduit resume`.
           resumeSpawn: spawnConduitResume,
+          pruneRuns: spawnRunsPrune,
           // Alert seam: surface spawn failures to stderr.
           alert: async (a) => {
             io.err(formatIngressAlert(a));
@@ -4691,10 +4768,10 @@ async function runBinary(args: string[]): Promise<number> {
   // branch writes to stderr directly rather than through deps.io.err.
   let deps: CliDeps;
   try {
-    // `watch`, `backup` and the run read commands open their own DB handles;
+    // `watch`, `backup`, `runs prune --dry-run` and the run read commands open their own DB handles;
     // the read-write open in buildProductionDeps migrates the schema, which
     // they must not do.
-    if (runReadCommand(args) !== null || args[0] === 'backup') deps = buildReadOnlyProductionDeps({});
+    if (runReadCommand(args) !== null || isPruneDryRun(args) || args[0] === 'backup') deps = buildReadOnlyProductionDeps({});
     else if (args[0] === 'explain' || args[0] === 'watch') deps = buildReadOnlyProductionDeps();
     else deps = buildProductionDeps();
   } catch (err) {

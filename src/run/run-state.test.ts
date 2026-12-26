@@ -819,13 +819,13 @@ describe('formatLaunchFailedRun: what the operator needs after a failed launch',
 
 describe('formatHaltedRun — what the operator needs to continue a halt', () => {
   it('names the unfinished cards and the exact resume command', () => {
-    const line = formatHaltedRun('job-7', { status: 'halted', flow: '/flows/research.yaml', unfinished: 2, cause: null });
+    const line = formatHaltedRun('job-7', { status: 'halted', flow: '/flows/research.yaml', unfinished: 2, cause: null }, true);
     expect(line).toContain('halted with 2 unfinished cards');
     expect(line).toContain('resume with: conduit resume /flows/research.yaml --run job-7');
   });
 
   it('uses the singular for one card and quotes a flow path with spaces', () => {
-    const line = formatHaltedRun('job-7', { status: 'halted', flow: '/home/me/My Flows/f.yaml', unfinished: 1, cause: null });
+    const line = formatHaltedRun('job-7', { status: 'halted', flow: '/home/me/My Flows/f.yaml', unfinished: 1, cause: null }, true);
     expect(line).toContain('halted with 1 unfinished card;');
     expect(line).toContain(`conduit resume '/home/me/My Flows/f.yaml' --run job-7`);
   });

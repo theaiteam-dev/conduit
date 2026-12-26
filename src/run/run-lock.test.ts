@@ -12,7 +12,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
-import { acquireRunLease, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive, initStartedAfterHolder, cgroupCleared, cgroupIdentity, stationGroupsEmpty } from './run-lock';
+import { acquireRunLease, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive, initStartedAfterHolder, cgroupCleared, cgroupIdentity, restoreRunLease, saveRunLease, stationGroupsEmpty } from './run-lock';
 
 let dir: string;
 let db: ConduitDB;
@@ -228,6 +228,40 @@ describe('releaseRunLease', () => {
 // (the original run-lock and busy-retry work part 2 follow-up: both lease writes now go through
 // withBusyRetry, same as the claim-path transactions in src/dispatch/claim.ts)
 // ---------------------------------------------------------------------------
+
+describe('saveRunLease / restoreRunLease', () => {
+  const columns = () => db.getStateDb()
+    .query("SELECT holder_pid, lease_acquired_at, holder_start_time, holder_clock, holder_cgroup FROM runs WHERE run_id = 'run-a'").get();
+  const hold = (...values: Array<number | string | null>) => db.getStateDb()
+    .query("UPDATE runs SET holder_pid = ?, lease_acquired_at = ?, holder_start_time = ?, holder_clock = ?, holder_cgroup = ? WHERE run_id = 'run-a'").run(...values);
+
+  it('puts back every column of a dead holder', () => {
+    hold(2 ** 30, 5, 6, 'clock', 'cgroup');
+    const before = columns();
+    const saved = saveRunLease(db, 'run-a');
+    expect(acquireRunLease(db, 'run-a', process.pid, 1_000).acquired).toBe(true);
+    expect(columns()).not.toEqual(before);
+    restoreRunLease(db, 'run-a', process.pid, saved);
+    expect(columns()).toEqual(before);
+  });
+
+  it('changes nothing when another process holds the run', () => {
+    const saved = saveRunLease(db, 'run-a');
+    hold(process.ppid, 5, 6, 'clock', 'cgroup');
+    const before = columns();
+    restoreRunLease(db, 'run-a', process.pid, saved);
+    expect(columns()).toEqual(before);
+  });
+
+  it('leaves no holder without a saved lease, and changes nothing when it cannot be read', () => {
+    acquireRunLease(db, 'run-a', process.pid, 1_000);
+    const before = columns();
+    expect(() => restoreRunLease(db, 'run-a', process.pid, '{')).toThrow();
+    expect(columns()).toEqual(before);
+    restoreRunLease(db, 'run-a', process.pid, null);
+    expect(Object.values(columns() as object)).toEqual([null, null, null, null, null]);
+  });
+});
 
 /**
  * Rationale for the cross-process shape (mirrors

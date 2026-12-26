@@ -560,3 +560,17 @@ describe('runDeterministic output limit and abort', () => {
     await expect(runDeterministic({ command: 'sleep', args: ['60'] }, config)).rejects.toThrow('abort');
   }, 10_000);
 });
+
+// Issue #222: `retention.confirm` reads its run from stdin. A station has none.
+describe('runDeterministic stdin', () => {
+  it('gives the command the text and then end of file', async () => {
+    const text = `${'x'.repeat(200_000)}\nend`;
+    expect((await runDeterministic({ command: 'cat', args: [] }, { allowlist: ['cat'], stdin: text })).stdout).toBe(text);
+  });
+  it('does not wait on a command that reads nothing', async () => {
+    expect(await runDeterministic({ command: 'true', args: [] }, { allowlist: ['true'], stdin: 'x'.repeat(200_000) })).toMatchObject({ ok: true });
+  });
+  it('a command without it reads an empty stdin', async () => {
+    expect((await runDeterministic({ command: 'cat', args: [] }, { allowlist: ['cat'] })).stdout).toBe('');
+  });
+});
