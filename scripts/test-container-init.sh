@@ -19,7 +19,7 @@ cleanup() {
     if [ "$status" -ne 0 ]; then docker logs "$container" >&2 || true; fi
     docker rm -f "$container" >/dev/null || true
   fi
-  docker volume rm "$volume" >/dev/null
+  docker volume rm "$volume" >/dev/null || true
 }
 trap cleanup EXIT
 
@@ -103,12 +103,13 @@ start() {
   container=$(docker run -d $options -v "$volume:/data" -e CONDUIT_PROJECT_ROOT=/data \
     -e CONDUIT_API_KEY=fake -e CONDUIT_BASE_URL=http://127.0.0.1:9 -e SECRET=test "$image" "$@")
 }
+# tini starts each of its messages with `[<level> tini (<pid>)]`.
 expect_exit() {
   want=$1; shift
   start "$@"
   got=$(docker wait "$container")
   test "$got" = "$want" || fail "exit code $got, expected $want, for: $*"
-  if docker logs "$container" 2>&1 | grep -i tini; then fail "the init printed a message for: $*"; fi
+  if docker logs "$container" 2>&1 | grep -F 'tini ('; then fail "the init printed a message for: $*"; fi
   drop
 }
 
@@ -153,7 +154,7 @@ check() { # check <label> [docker option]
   # A listener that ignored the signal would be killed after 30 s, exit code 137.
   docker stop -t 30 "$container" >/dev/null
   test "$(exit_code)" = 0 || fail "docker stop: listener exit code $(exit_code), expected 0"
-  if docker logs "$container" 2>&1 | grep -i tini; then fail "the init printed a message"; fi
+  if docker logs "$container" 2>&1 | grep -F 'tini ('; then fail "the init printed a message"; fi
   drop
   echo "ok: docker stop ends the listener with exit code 0"
 
