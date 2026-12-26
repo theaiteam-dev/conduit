@@ -39,10 +39,9 @@ historical context, not public releases or public repository history.
   (`completed_days`, `failed_days`) and total size (`max_size_gb`). `keep`
   patterns name files that stay, and a `confirm` command can refuse each run.
   Runs that are live, held, parked, queued or waiting to be resumed are always
-  kept, and so is the database history. So is a folder that is newer than its
-  run's record, as after a restore of an older state database. `conduit runs prune <flow.yaml>` does
-  the same by hand, with `--dry-run` and `--json`. Without the block nothing is
-  deleted. The state database moves to schema version 20.
+  kept, and so is the database history. A later change in a run's folder counts
+  as activity. `conduit runs prune <flow.yaml>` does the same by hand, with
+  `--dry-run` and `--json`. Without the block nothing is deleted. The state database moves to schema version 20.
 - `conduit run status --json` has `files_removal_started_at` and `files_removed_at`.
 - `conduit resume` refuses a run whose recorded project root does not exist, instead
   of failing its stations one by one.

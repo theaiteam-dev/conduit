@@ -123,7 +123,8 @@ Three constraints in the current engine affect this rule:
   you need them, and `max_size_gb` below the size of the volume. Check the block with
   `conduit runs prune <flow.yaml> --dry-run` before the listener serves it. Keep the
   `confirm` script on the read-only mount with the flow, never in the run folder, where a
-  worker could write it. The folders are deleted, not overwritten.
+  worker could write it. The script must not write in the run folder either. The folders are
+  deleted, not overwritten.
 - Do not mount a flow checkout at `/app`. The engine image keeps the kernel source there,
   and a mount over it fails at startup with `Module not found "src/cli/main.ts"`. Use a
   path such as `/flows` ([#55](https://github.com/theaiteam-dev/conduit/issues/55)).

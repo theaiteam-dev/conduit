@@ -28,7 +28,7 @@ sig = "5a9c280c7a52c1d6"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/run/run-cleanup.ts#finishRunCleanup"
-sig = "d79cfb340fe54d9b"
+sig = "de56165dd2519a7c"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -238,7 +238,7 @@ sig = "b9df1d46ce1ee043"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/retention.ts#pruneRunFolders"
-sig = "30c54c5d835ce40b"
+sig = "153fb2dc83f5e591"
 
 [[bindings]]
 doc = "SPEC.md"

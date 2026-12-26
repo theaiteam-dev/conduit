@@ -647,7 +647,7 @@ describe('a backup during a retention cleanup', () => {
       utimesSync(join(folder('second'), 'later'), later, later);
       const { removed, kept } = await prune(restored);
       expect(removed).toEqual([]);
-      expect(Object.fromEntries(kept.map((k) => [k.runId, k.reason]))).toEqual({ second: 'folder_newer', third: 'folder_newer' });
+      expect(Object.fromEntries(kept.map((k) => [k.runId, k.reason]))).toEqual({ second: 'folder_newer', third: 'within_limit' });
       for (const id of runs) expect(readFileSync(join(folder(id), 'later'), 'utf8')).toBe(id);
       expect(acquireResumeLease(restored, 'second', later, 1)).toEqual({ acquired: false, cleaned: true });
 

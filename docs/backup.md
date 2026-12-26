@@ -201,7 +201,8 @@ When there is no manifest that can be read, `verify` prints only `path`, `ok` an
    exception: an event that was accepted before the backup and launched after it is launched
    again.
 
-6. **Start the engine.** `conduit doctor` opens the databases, and `conduit run status --run
+6. **Start the engine.** If a flow has a `retention` block, first check what a cleanup would
+   remove: see [run folders](#what-you-see-after-a-restore) below. `conduit doctor` opens the databases, and `conduit run status --run
    <id>` shows a run as it was at the backup. A held run can be answered, and a parked or
    interrupted one resumes. Remove `before-restore` when you no longer need it.
 
@@ -222,11 +223,18 @@ When there is no manifest that can be read, `verify` prints only `path`, `ok` an
 - **Run folders can be ahead.** With [`retention`](../SPEC.md#removing-old-run-folders-retention),
   the restored database can name runs whose files were removed after the backup. A later
   pass can also have filled such a folder again.
-  - **A cleanup deletes nothing it does not know about.** It skips a run whose folder is
-    gone. It keeps a folder in which anything changed after the last activity on record, and
-    reports it as `folder_newer`. This also holds for a cleanup that the backup caught
-    halfway: the next pass finishes it only if no file is newer than its start. A folder of a
-    run that the database does not know is reported and left alone.
+  - **Before you start the listener**, run `conduit runs prune <flow.yaml> --dry-run` and
+    read what it would remove, or take the `retention` block out of the flow. The listener
+    runs a cleanup when it starts.
+  - **Recent files stay for the full age limit.** A run's age counts from the newest
+    modification time in its folder, so files that a later pass wrote are not removed because
+    of an old row. A run whose folder is gone is skipped. A folder of a run that the database
+    does not know is reported and left alone. A cleanup that the backup caught halfway is
+    finished only if no file is newer than its start; otherwise the run is kept as
+    `folder_newer`.
+  - **What can still go wrong:** the old database does not know how a later pass ended. Once
+    the files are older than the limit, or the folders are over `max_size_gb`, a run that it
+    calls completed can be removed even if a later pass was held or failed.
   - **`conduit resume` refuses a run whose folder is gone**, and so does the listener, which
     sends one alert and stops trying. If `keep` patterns left some files, the folder exists.
     The resume then goes ahead, and the run fails or is held at the first station that needs
@@ -236,6 +244,5 @@ When there is no manifest that can be read, `verify` prints only `path`, `ok` an
   - **A new pass** of a keyed run starts with what is in the folder. It is refused when the
     backup caught that run's cleanup halfway and the folder has newer files. Move the folder
     away, and the next pass starts with an empty one.
-  - A folder kept as `folder_newer` is yours to delete, or a new pass of the run brings its
-    record up to date. If you restore the project root too, keep the modification times
-    (`cp -a`, `rsync -a`, `tar`). Otherwise every folder looks newer than its run and stays.
+  - If you restore the project root too, keep the modification times (`cp -a`, `rsync -a`,
+    `tar`). Otherwise every run's age starts again.

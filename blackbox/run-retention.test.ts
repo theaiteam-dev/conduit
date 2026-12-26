@@ -171,7 +171,7 @@ test("a database restored from a backup deletes no newer files, and does not res
     for (const suffix of ["", "-wal", "-shm"]) rmSync(join(root, `${name}.sqlite${suffix}`), { force: true });
     cpSync(join(backup, `${copy}.sqlite`), join(root, `${name}.sqlite`));
   }
-  expect(json("runs", "prune", flowPath())).toMatchObject({ removed: [], kept: [{ run_id: "again", reason: "folder_newer", past_limit: true }] });
+  expect(json("runs", "prune", flowPath())).toMatchObject({ removed: [], kept: [{ run_id: "again", reason: "within_limit", past_limit: false }] });
   expect(files("again")).toEqual(all);
   expect(conduit("resume", flowPath(), "--run", "bad")).toMatchObject({ code: 1, err: expect.stringContaining("does not exist") });
   expect(conduit("resume", flowPath()).err).toContain('skipping run "bad"');

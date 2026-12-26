@@ -470,7 +470,7 @@ object when it could not. The text form of the report goes to stderr.
 | `flow_path` | string | The flow file. |
 | `dry_run` | boolean | With `--dry-run`, `removed` lists what a pass would remove. |
 | `removed[].kind` | string | `completed` or `failed`: the limit that applied. |
-| `removed[].last_active_at` | string | The run's last activity, from which its age counts. |
+| `removed[].last_active_at` | string | The run's last activity, from which its age counts. A later change in its folder is activity too. |
 | `removed[].removed_files` | number | Files and links removed. |
 | `removed[].kept_files` | number | Files that match a `keep` pattern. |
 | `removed[].freed_bytes` | number | Disk space freed. A file with hard links elsewhere is counted where its last link goes, and not at all while a link is left. |

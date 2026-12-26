@@ -547,23 +547,93 @@ describeLinux('run folder retention (issue #222)', () => {
 
   // ── A state database that is older than the folders (docs/backup.md) ─────
 
+  /** Change one path's modification time to `days` before NOW. */
+  const touch = (path: string, days: number) => lutimesSync(path, NOW - days * DAY, NOW - days * DAY);
+  /** An app read a finished run's output and left a marker in its folder, `days` before NOW. */
+  function mark(id: string, days: number): void {
+    writeFileSync(join(folder(id), '.seen'), '');
+    touch(join(folder(id), '.seen'), days);
+    touch(folder(id), days);
+  }
+
+  it('counts the limit from a later change in the folder', async () => {
+    for (const id of ['old', 'recent']) run(id, { days: 20 });
+    backdate();
+    mark('old', 16);
+    mark('recent', 3);
+    const report = await prune(BOTH, { asWritten: true });
+    expect(removed(report)).toEqual(['old']);
+    expect(report.removed[0]!.lastActiveAt).toBe(NOW - 16 * DAY);
+    expect(report.kept).toMatchObject([{ runId: 'recent', reason: 'within_limit', lastActiveAt: NOW - 3 * DAY, pastLimit: false }]);
+    expect(files('recent')).toEqual(['.seen', 'out.txt']);
+  });
+
   it.each([
-    ['a file written over', () => writeFileSync(join(folder('r'), 'out.txt'), 'newer')],
-    ['a kept file', () => writeFileSync(join(folder('r'), 'a.md'), 'newer')],
-    ['a file deep in it', () => { mkdirSync(join(folder('r'), 'a/b'), { recursive: true }); writeFileSync(join(folder('r'), 'a/b/f'), ''); }],
-    ['a directory a file went from', () => { writeFileSync(join(folder('r'), 'f'), ''); backdate(); rmSync(join(folder('r'), 'f')); }],
-  ])('keeps a run whose folder changed after its last recorded activity: %s', async (_what, change) => {
+    ['a file written over', () => touch(join(folder('r'), 'out.txt'), 3)],
+    ['a kept file', () => touch(join(folder('r'), 'a.md'), 3)],
+    ['a file deep in it', () => touch(join(folder('r'), 'a/b/f'), 3)],
+    ['a directory a file went from', () => touch(join(folder('r'), 'a'), 3)],
+  ])('a later change is %s', async (_what, change) => {
     run('r', { days: 400 });
+    mkdirSync(join(folder('r'), 'a/b'), { recursive: true });
+    for (const file of ['a.md', 'a/b/f']) writeFileSync(join(folder('r'), file), '');
     backdate();
     change();
-    const before = files('r');
+    expect(reasons(await prune({ ...BOTH, keep: ['*.md'] }, { asWritten: true }))).toEqual({ r: 'within_limit' });
+  });
+
+  it('removes many old runs that all have later markers, without an alert', async () => {
+    const ids = Array.from({ length: 40 }, (_, i) => `r${i}`);
+    for (const [i, id] of ids.entries()) run(id, { days: 60 + i });
+    backdate();
+    for (const [i, id] of ids.entries()) mark(id, i < 30 ? 20 + i : 5);
+    const report = await prune(BOTH, { asWritten: true });
+    expect(new Set(removed(report))).toEqual(new Set(ids.slice(0, 30)));
+    expect(new Set(Object.values(reasons(report)))).toEqual(new Set(['within_limit']));
+    expect(report.alert).toBeNull();
+  });
+
+  it('over the size limit, later markers decide the order and exempt no run', async () => {
+    run('a', { days: 9, bytes: 1_000_000 });
+    run('b', { days: 8, bytes: 1_000_000 });
+    run('c', { days: 7, bytes: 1_000_000 });
+    backdate();
+    mark('a', 1);
+    mark('b', 3);
+    mark('c', 2);
+    const report = await prune({ completedDays: 14, maxSizeBytes: 1_500_000 }, { asWritten: true });
+    expect(removed(report)).toEqual(['b', 'c']);
+    expect(reasons(report)).toEqual({ a: 'within_limit' });
+    expect(report.alert).toBeNull();
+  });
+
+  it('keeps and reports a run with a modification time in the future', async () => {
+    for (const id of ['r', 'near']) run(id);
+    backdate();
+    lutimesSync(join(folder('r'), 'out.txt'), NOW + 61, NOW + 61);
+    lutimesSync(join(folder('near'), 'out.txt'), NOW + 60, NOW + 60);
     for (const dryRun of [true, false]) {
-      const report = await prune({ completedDays: 0, failedDays: 0, maxSizeBytes: 1, keep: ['*.md'] }, { asWritten: true, dryRun });
-      expect(report.kept).toMatchObject([{ runId: 'r', reason: 'folder_newer', pastLimit: true }]);
+      const report = await prune({ ...BOTH, maxSizeBytes: 1 }, { asWritten: true, dryRun });
+      expect(report.kept.find((k) => k.runId === 'r')).toMatchObject({
+        reason: 'folder_newer', detail: expect.stringContaining('in the future'), lastActiveAt: NOW - 30 * DAY, pastLimit: true,
+      });
     }
-    expect(files('r')).toEqual(before);
+    expect(files('r')).toEqual(['out.txt']);
+  });
+
+  it.each([
+    ['a new file', () => writeFileSync(join(folder('r'), 'note'), '')],
+    ['a file written over', () => writeFileSync(join(folder('r'), 'out.txt'), 'new')],
+  ])('keeps a run whose folder changed while confirm ran: %s', async (_what, write) => {
+    run('r');
+    const rules = { ...BOTH, confirm: { command: 'x', args: [], timeoutSeconds: 1 } };
+    const report = await prune(rules, { confirm: async () => { write(); return { verdict: 'yes' }; } });
+    expect(report.kept).toMatchObject([{ runId: 'r', reason: 'changed', detail: expect.stringContaining('during this pass') }]);
+    expect(removed(report)).toEqual([]);
+    expect(files('r')).toContain('out.txt');
     expect(isRunCleaned(db, 'r')).toBe(false);
-    expect(removed(await prune({ completedDays: 0 }))).toEqual(['r']);
+    expect(db.getRun('r')!.holder_pid).toBeNull();
+    expect(removed(await prune(rules, { confirm: async () => ({ verdict: 'yes' }) }))).toEqual(['r']);
   });
 
   it('an unfinished cleanup deletes nothing when a file is newer than its record', async () => {

@@ -832,32 +832,33 @@ names the first:
 | `confirm_not_yet`, `confirm_failed` | was refused by `confirm`, or `confirm` gave no answer |
 | `unknown_state` | has a status or outcome this version does not know, or a state that could not be read |
 | `folder_refused` | is recorded with another project root, or its folder is a link or not a directory |
-| `folder_newer` | has a folder that changed after the last activity on record, so the state database is older than the files or something else wrote there |
+| `folder_newer` | has something in its folder with a modification time more than 60 seconds in the future, or an unfinished cleanup whose folder has a newer file |
 | `nothing_to_remove` | has only files that match `keep` |
 | `not_removable` | has files the engine could not remove, such as those of a `run_as` login (§7). They do not count as freed, and each pass tries again |
-| `changed` | was active while the pass ran |
+| `changed` | was active, or had its folder changed, while the pass ran |
 
 A folder without a `runs` row is reported and left alone. Age counts from the last
-activity: the newest of the last driver's last sign of life, the last journal row and the
-last event. For a keyed run that is its latest pass.
+activity: the newest of the last driver's last sign of life, the last journal row, the last
+event, and the newest modification time of the folder or anything in it. For a keyed run
+that covers its latest pass. A change after the run ended counts too, such as a marker file
+that an app writes into a finished run's folder. The same time decides which run is oldest
+for `max_size_gb`; a later change does not exempt a run from it.
 
-**An old state database.** A database restored from a backup can name a run whose folder
-was cleaned, or filled again by a later pass, since the backup. Its age and state are then
-not those of the files. So a pass compares modification times. When the folder, or anything
-in it, changed more than 60 seconds after the last activity on record, the run is kept as
-`folder_newer`, whatever its age and the size limit. An unfinished cleanup removes nothing
-when a file is newer than its record. See [what a restore
-does](docs/backup.md#what-you-see-after-a-restore).
+**An old state database.** A database restored from a backup can name a run whose folder a
+later pass has filled again since. Because modification times count, those files stay for
+the full age limit from when they were written. The state on record can still be wrong: see
+[what a restore does](docs/backup.md#what-you-see-after-a-restore). An unfinished cleanup
+removes nothing when a file is newer than its record.
 
 **`confirm`** starts in the run folder, so a script in the project root is
 `../../../<name>`. Keep it outside the run folder, where a worker could have written it.
 It reads `{ "run_id", "event_id", "outcome" }` from stdin, with `event_id` null for a run
 started by hand and `outcome` `completed` or `failed`, and it gets the run's settings as
 `CONDUIT_SETTING_*`. Exit 0 allows the cleanup and exit 10 means not yet. Any other exit, a
-timeout or a command that cannot start keeps the files. A command that writes in the run
-folder makes it `folder_newer`, so `GIT_OPTIONAL_LOCKS=0` is set to keep `git status` from
-doing that. After ten failures in a row the
-pass stops asking.
+timeout or a command that cannot start keeps the files. After ten failures in a row the
+pass stops asking. The command must not write in the run folder. A write there is a change
+like any other, so the run is kept as `changed`, each time it is asked.
+`GIT_OPTIONAL_LOCKS=0` is set so that `git status` does not write.
 
 **Subflow children.** A child run works in its parent's folder and has none of its own.
 The parent's folder is therefore judged by the parent and by every run recorded with a
@@ -871,7 +872,9 @@ of the old ones are gone.
 **One cleanup** happens in this order. (1) One write transaction checks every rule except
 `confirm` again, takes the run's lease and those of its children, and records the cleanup
 in `run_cleanups`. (2) The files go with the leases held. (3) The record is marked finished
-and the leases are put back as they were. The folder must be exactly
+and the leases are put back as they were. Right before the first file goes, the folder's
+newest modification time must be the one the decision was based on; otherwise the record is
+undone and the run is kept as `changed`. The folder must be exactly
 `<project_root>/.conduit/runs/<run-id>` and the run's recorded project root, compared by
 real path right before the deletion.
 Every entry is opened through its parent directory's descriptor without following links,

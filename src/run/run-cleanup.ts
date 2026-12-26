@@ -136,11 +136,13 @@ interface CleanupRow { run_id: string; prior_lease_json: string | null; keep_jso
  * Steps 2 and 3, for a cleanup this process began or one that an earlier
  * process left unfinished. Throws `RunInUseError` when another live process has
  * one of the runs. `keepLeaseOf` is a run this process goes on to drive.
+ * `plannedNewestMs` is the folder's newest modification time when the caller
+ * decided. With a newer one nothing is removed, and `changed` says why.
  */
 export function finishRunCleanup(
   { db, now, cgroup = null }: CleanupContext, projectRoot: string, folderRunId: string,
-  opts: { keepLeaseOf?: string; clean?: typeof cleanRunFolder } = {},
-): FolderReport {
+  opts: { keepLeaseOf?: string; clean?: typeof cleanRunFolder; plannedNewestMs?: number } = {},
+): FolderReport & { changed?: string } {
   const state = db.getStateDb();
   const rows = withBusyRetry(() => state.transaction(() => {
     const unfinished = state.query('SELECT run_id, prior_lease_json, keep_json, started_at FROM run_cleanups WHERE folder_run_id = ? AND finished_at IS NULL')
@@ -151,7 +153,7 @@ export function finishRunCleanup(
 
   const nothing: FolderReport = { ...emptyReport(), gone: true };
   const failed = (why: string): FolderReport => ({ ...nothing, gone: false, left: { count: 1, samples: [why] } });
-  let report = nothing;
+  let report: FolderReport & { changed?: string } = nothing;
   const opened = openRunFolder(projectRoot, folderRunId);
   try {
     // The record allows a removal in the run's own folder only. The flow can name another project root since.
@@ -161,8 +163,12 @@ export function finishRunCleanup(
     else if (opened.status === 'open' && rows.length > 0) {
       // One cleanup writes the same patterns on every record. If they ever differ, a file that any of them keeps stays.
       const keep = [...new Set(rows.flatMap((row) => JSON.parse(row.keep_json) as string[]))];
-      const newer = filesNewerThan(Math.max(...rows.map((row) => row.started_at)), cleanRunFolder(opened.folder, keep, true));
-      report = newer === null ? (opts.clean ?? cleanRunFolder)(opened.folder, keep, false) : failed(newer);
+      const clean = opts.clean ?? cleanRunFolder;
+      const found = clean(opened.folder, keep, true);
+      const changed = found.newestEntryMs > (opts.plannedNewestMs ?? Infinity)
+        ? `something in the folder changed ${new Date(found.newestEntryMs).toISOString()}, during this pass`
+        : filesNewerThan(Math.max(...rows.map((row) => row.started_at)), found);
+      report = changed === null ? clean(opened.folder, keep, false) : { ...failed(changed), changed };
     }
   } catch (err) {
     report = failed(err instanceof Error ? err.message : String(err));

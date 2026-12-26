@@ -11,6 +11,10 @@
  * folder is judged by every run that uses it: while any of them is live, held,
  * parked, queued or waiting to resume, the folder stays, and its age is counted
  * from the last activity of all of them.
+ *
+ * A later change in the folder is activity too. Apps write marker files into
+ * finished run folders, and a database restored from a backup does not know
+ * what a later pass wrote there.
  */
 import { dirname, join, resolve } from 'node:path';
 import type { ConduitDB, RunRecord } from '../persistence/db';
@@ -34,7 +38,7 @@ export const CONFIRM_NOT_YET = 10;
 const MAX_CONFIRM_STDOUT_BYTES = 1024 * 1024;
 /** After this many `confirm` failures in a row the pass stops asking, so a broken command cannot hold it for hours. */
 const MAX_CONFIRM_FAILURES = 10;
-/** The clocks of the file system and the engine may differ by this much. */
+/** The clock of the file system may be ahead of the engine's by this much. */
 const CLOCK_SLACK_SECONDS = 60;
 /** More blocked runs than this, with nothing removed, is worth an alert. */
 const BLOCKED_ALERT_THRESHOLD = 10;
@@ -198,7 +202,8 @@ interface FolderVerdict {
   verdict: RunVerdict;
   /** How the run counts for the limits: a run that has not ended counts as failed. */
   limitKind: RetentionKind;
-  lastActiveAt: number;
+  /** The last activity in the databases. */
+  recordedAt: number;
   /** Every run that worked in the folder and has not been cleaned already. */
   runs: string[];
 }
@@ -251,20 +256,13 @@ function judgeFolder(deps: RetentionDeps, run: RunRecord, byFolder: RunsByFolder
     verdict = keep('unknown_state', `its state could not be read (${safeErrorText(err)})`);
   }
   const runs = [run.run_id, ...others.map((o) => o.run_id)];
-  return { verdict, limitKind, runs, lastActiveAt: Math.max(...runs.map((id) => lastActivity(db, id))) };
+  return { verdict, limitKind, runs, recordedAt: Math.max(...runs.map((id) => lastActivity(db, id))) };
 }
 
-/**
- * Was the folder written to after everything the state database knows about it?
- * Then the database was restored from a backup, or something else wrote there,
- * and neither the age nor the state on record is that of these files.
- */
-function newerThanRecord(plan: FolderReport, lastActiveAt: number): Keep | null {
-  if (plan.newestEntryMs / 1000 <= lastActiveAt + CLOCK_SLACK_SECONDS) return null;
-  return {
-    reason: 'folder_newer',
-    detail: `something in it changed ${new Date(plan.newestEntryMs).toISOString()}, after the last activity on record`,
-  };
+/** A modification time in the future says nothing about the folder's age. */
+function changedInTheFuture(plan: FolderReport, now: number): Keep | null {
+  if (plan.newestEntryMs / 1000 <= now + CLOCK_SLACK_SECONDS) return null;
+  return { reason: 'folder_newer', detail: `something in it has the modification time ${new Date(plan.newestEntryMs).toISOString()}, which is in the future` };
 }
 
 // ---------------------------------------------------------------------------
@@ -307,8 +305,10 @@ export function retentionProjectRoot(flow: FlowConfig, flowPath: string): string
 interface Candidate extends FolderVerdict {
   run: RunRecord;
   path: string;
+  /** Epoch seconds: the newest of `recordedAt` and what changed in the folder. */
+  lastActiveAt: number;
   /** What a removal would do, from a walk that changes nothing. */
-  plan: FolderReport | null;
+  plan: FolderReport;
 }
 
 /**
@@ -377,9 +377,9 @@ export async function pruneRunFolders(
   const realPaths = new Map<string, string>();
   const byFolder = readRunsByFolder(db, projectRoot, realPaths);
   const limitDays = (kind: RetentionKind): number | undefined => (kind === 'completed' ? rules.completedDays : rules.failedDays);
-  const isPastLimit = (f: FolderVerdict): boolean => {
-    const days = limitDays(f.limitKind);
-    return days !== undefined && deps.now() - f.lastActiveAt >= days * DAY_SECONDS;
+  const isPastLimit = (kind: RetentionKind, lastActiveAt: number): boolean => {
+    const days = limitDays(kind);
+    return days !== undefined && deps.now() - lastActiveAt >= days * DAY_SECONDS;
   };
   const keepRun = (c: Pick<Candidate, 'run' | 'lastActiveAt'>, why: Keep, pastLimit: boolean): void => {
     result.kept.push({ runId: c.run.run_id, lastActiveAt: c.lastActiveAt, pastLimit, ...why });
@@ -405,7 +405,8 @@ export async function pruneRunFolders(
       continue;
     }
     if (opened.status === 'refused') {
-      keepRun({ run, lastActiveAt: lastActivity(db, run_id) }, { reason: 'folder_refused', detail: opened.reason }, cleanup === null && isPastLimit(judgeFolder(deps, run, byFolder)));
+      const { limitKind, recordedAt } = judgeFolder(deps, run, byFolder);
+      keepRun({ run, lastActiveAt: recordedAt }, { reason: 'folder_refused', detail: opened.reason }, cleanup === null && isPastLimit(limitKind, recordedAt));
       continue;
     }
     const { folder } = opened;
@@ -427,18 +428,19 @@ export async function pruneRunFolders(
       }
 
       const judged = judgeFolder(deps, run, byFolder);
-      const plan = measured || 'kind' in judged.verdict ? (deps.clean ?? cleanRunFolder)(folder, rules.keep, true) : null;
-      if (plan !== null) disk.add(plan);
-      const candidate: Candidate = { ...judged, run, path: folder.path, plan };
-      const pastLimit = isPastLimit(judged);
-      const newer = plan === null ? null : newerThanRecord(plan, judged.lastActiveAt);
+      const plan = (deps.clean ?? cleanRunFolder)(folder, rules.keep, true);
+      disk.add(plan);
+      const future = changedInTheFuture(plan, deps.now());
+      const lastActiveAt = future === null ? Math.max(judged.recordedAt, Math.floor(plan.newestEntryMs / 1000)) : judged.recordedAt;
+      const candidate: Candidate = { ...judged, run, path: folder.path, lastActiveAt, plan };
+      const pastLimit = isPastLimit(judged.limitKind, lastActiveAt);
       if (recorded !== folder.path) {
         keepRun(candidate, elsewhere, pastLimit);
       } else if ('keep' in judged.verdict) {
         keepRun(candidate, judged.verdict.keep, pastLimit);
-      } else if (newer !== null) {
-        keepRun(candidate, newer, pastLimit);
-      } else if (plan!.removedFiles === 0 && !plan!.gone && plan!.left.count === 0) {
+      } else if (future !== null) {
+        keepRun(candidate, future, pastLimit);
+      } else if (plan.removedFiles === 0 && !plan.gone && plan.left.count === 0) {
         keepRun(candidate, { reason: 'nothing_to_remove', detail: 'every file matches a keep pattern' }, pastLimit);
       } else {
         (pastLimit ? due : early).push(candidate);
@@ -469,7 +471,7 @@ export async function pruneRunFolders(
       }
       const answer = await (deps.confirm ?? runConfirm(dryRun ? { mechanism: 'process-group', reason: 'a dry run changes nothing' } : undefined))(
         rules.confirm, confirmInput(db, c.run.run_id, kind), c.path,
-        // `git status` would write to the index, and the folder would then look newer than the run.
+        // `git status` would write to the index, and that would count as a change in the folder.
         { ...settingsEnv(readRunSettings(db.getStateDb(), c.run.run_id) ?? []), GIT_OPTIONAL_LOCKS: '0' }, deps.signal,
       );
       deps.signal?.throwIfAborted();
@@ -477,7 +479,7 @@ export async function pruneRunFolders(
       if (answer.verdict === 'not_yet') return keepRun(c, { reason: 'confirm_not_yet', detail: 'confirm answered not yet' }, pastLimit);
       if (answer.verdict === 'failed') return keepRun(c, { reason: 'confirm_failed', detail: `confirm failed: ${answer.detail}` }, pastLimit);
     }
-    if (dryRun) return settle(result, c, kind, { ...c.plan!, freedBytes: disk.remove(c.plan!) }, true);
+    if (dryRun) return settle(result, c, kind, { ...c.plan, freedBytes: disk.remove(c.plan) }, true);
 
     const { run_id } = c.run;
     const begun = beginRunCleanup<Keep>(deps, run_id, rules.keep, () => {
@@ -485,22 +487,23 @@ export async function pruneRunFolders(
       if (run === null || isRunCleaned(db, run_id)) return { refused: { reason: 'changed', detail: 'it changed during this pass' } };
       const again = judgeFolder(deps, run, readRunsByFolder(db, projectRoot, realPaths));
       if ('keep' in again.verdict) return { refused: again.verdict.keep };
-      if (again.limitKind !== kind || again.lastActiveAt !== c.lastActiveAt) return { refused: { reason: 'changed', detail: 'it was active during this pass' } };
+      if (again.limitKind !== kind || again.recordedAt !== c.recordedAt) return { refused: { reason: 'changed', detail: 'it was active during this pass' } };
       return { runs: again.runs };
     });
     if ('refused' in begun) return keepRun(c, begun.refused, pastLimit);
-    const report = finishRunCleanup(deps, projectRoot, run_id, { ...(deps.clean !== undefined && { clean: deps.clean }) });
+    const report = finishRunCleanup(deps, projectRoot, run_id, { plannedNewestMs: c.plan.newestEntryMs, ...(deps.clean !== undefined && { clean: deps.clean }) });
     if (report.removedFiles === 0 && report.left.count > 0) undoRunCleanup(db, run_id);
+    if (report.changed !== undefined) return keepRun(c, { reason: 'changed', detail: report.changed }, pastLimit);
     settle(result, c, kind, { ...report, freedBytes: disk.remove(report) }, false);
   };
 
   for (const c of due.sort(oldestFirst)) await remove(c, true);
   // Over the limit, completed runs go before their age limit. Failed ones never do.
   const evictable = new Map<string, number>();
-  for (const c of early) if (c.limitKind === 'completed') countLinks(evictable, c.plan!, 1);
+  for (const c of early) if (c.limitKind === 'completed') countLinks(evictable, c.plan, 1);
   for (const c of early.sort(oldestFirst)) {
-    const useful = c.limitKind === 'completed' && (disk.freedBy(c.plan!) > 0 || disk.sharesOnlyWith(c.plan!, evictable));
-    if (c.limitKind === 'completed') countLinks(evictable, c.plan!, -1);
+    const useful = c.limitKind === 'completed' && (disk.freedBy(c.plan) > 0 || disk.sharesOnlyWith(c.plan, evictable));
+    if (c.limitKind === 'completed') countLinks(evictable, c.plan, -1);
     if (measured && disk.total > rules.maxSizeBytes! && useful) await remove(c, false);
     else keepRun(c, { reason: 'within_limit', detail: describeLimit(c.limitKind, limitDays(c.limitKind)) }, false);
   }
