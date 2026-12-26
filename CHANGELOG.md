@@ -33,6 +33,19 @@ historical context, not public releases or public repository history.
 
 ### Added
 
+- Scheduled ingress ([#219](https://github.com/theaiteam-dev/conduit/issues/219)):
+  a flow with `channels.ingress.type: schedule` is started by `conduit listen`
+  at set times (`cron` and `timezone`). With `poll:` the listener runs a script
+  at those times and starts one run for each new item it prints, in the
+  script's order and only while run slots are free. Times missed while the
+  listener was down run once, and a set time is skipped while the flow's
+  previous scheduled run is queued, running or parked, or while the listener
+  will still launch or resume it. A failing poll alerts once, and once
+  when it works again. `conduit listen --validate` prints the next three times.
+  A listener that serves only schedules opens no HTTP port. New
+  `ingress_log` outcomes: `skipped_overlap` and `poll_failed`. The state
+  database moves to schema version 19. See [Scheduled
+  flows](./docs/ingress-listener.md#scheduled-flows-type-schedule).
 - `budgets.run.max_cost_usd`
   ([#236](https://github.com/theaiteam-dev/conduit/issues/236)): a run halts
   once its model calls have reported that many dollars, critics, billed failures
@@ -191,6 +204,8 @@ historical context, not public releases or public repository history.
 
 ### Fixed
 
+- A `security.bash.allow` that is not a list is now the load error
+  `INVALID_BASH_ALLOW`. Before, loading such a flow could crash.
 - A deterministic command that ran longer than `no_progress_minutes` at
   `--concurrency 1` no longer makes the run stop as `stalled` when the next
   station is due (#230).

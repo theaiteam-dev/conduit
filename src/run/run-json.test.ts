@@ -267,7 +267,7 @@ describe('buildRunStatus', () => {
     seedCard(`entry-${RUN}`, 'done', 'complete');
     expect(status()).toEqual({
       schema: 'conduit.run-status/v1', run_id: RUN, flow_path: flowPath,
-      state: 'terminal', outcome: 'complete', created_at: iso(CREATED), driven: false, release_at: null, cause: null,
+      state: 'terminal', outcome: 'complete', created_at: iso(CREATED), driven: false, files_removed_at: null, release_at: null, cause: null,
       cards: { total: 1, done: 1, scrapped: 0, held: 0, unfinished: 0 },
       stopped_cards: [], host_lock_waits: [],
       passes: { last: 1, can_append: true, blocked_by: null, detail: null },
@@ -335,7 +335,7 @@ describe('buildRunStatus', () => {
     seedCard(`entry-${RUN}`, 'draft', 'ready');
     seedCard('c1', 'done', 'complete', { parent_id: `entry-${RUN}` });
     expect(status()).toMatchObject({
-      state: 'halted', outcome: 'halted', driven: false, release_at: null,
+      state: 'halted', outcome: 'halted', driven: false, files_removed_at: null, release_at: null,
       cards: { total: 2, done: 1, unfinished: 1 },
       passes: { last: 1, can_append: false, blocked_by: 'unfinished' },
     });
@@ -392,6 +392,7 @@ describe('buildRunStatus', () => {
   it('unknown run', () => {
     expect(status()).toMatchObject({
       run_id: RUN, state: 'not_found', flow_path: null, outcome: null, created_at: null, driven: false,
+      files_removed_at: null,
       cards: { total: 0 }, passes: { last: 0, can_append: false, blocked_by: 'not_found' }, ingress: null,
     });
   });

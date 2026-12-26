@@ -927,7 +927,12 @@ export type IngressOutcome =
   // Issue #47: a re-drive sweep hit an error, a storage error in practice.
   // With an event id, that row threw and the sweep moved on; without one, the sweep
   // could not read its snapshot. Written only when the journal accepts it.
-  | 'sweep_error';
+  | 'sweep_error'
+  // Issue #219. 'skipped_overlap': a set time came while the flow's previous
+  // scheduled run was still queued, running or parked. 'poll_failed': a poll
+  // script failed, so its poll started nothing.
+  | 'skipped_overlap'
+  | 'poll_failed';
 
 export interface IngressLogInput {
   source: string;
@@ -986,6 +991,8 @@ const VALID_INGRESS_OUTCOMES: ReadonlySet<string> = new Set<IngressOutcome>([
   'pass_failed',
   'already_applied',
   'sweep_error',
+  'skipped_overlap',
+  'poll_failed',
 ]);
 
 // ---------------------------------------------------------------------------
@@ -3043,7 +3050,7 @@ export function openConduitDB({
     needsV12ToV13Migration = true;
   } else if (user_version === 12) {
     needsV12ToV13Migration = true;
-  } else if (user_version !== 13 && user_version !== 14 && user_version !== 15 && user_version !== 16 && user_version !== 17 && user_version !== 18 && user_version !== 19 && user_version !== SCHEMA_VERSION) {
+  } else if (user_version < 13 || user_version > SCHEMA_VERSION) {
     stateDb.close();
     throw new SchemaMismatchError(stateSchemaMismatchMessage(stateDbPath, user_version));
   }
@@ -3419,6 +3426,15 @@ export function openConduitDB({
     )
   `);
 
+  // v19 (issue #219): one row per flow with a schedule binding, written by src/ingress/scheduler.ts. Times are unix
+  // milliseconds. last_due_at is NULL for a poll, which does not catch up on missed times.
+  stateDb.exec(`
+    CREATE TABLE IF NOT EXISTS ingress_schedules (
+      flow_id TEXT PRIMARY KEY, cron TEXT NOT NULL, timezone TEXT NOT NULL, last_due_at INTEGER,
+      last_poll_at INTEGER, last_poll_outcome TEXT, last_poll_items INTEGER, poll_failing INTEGER NOT NULL DEFAULT 0
+    )
+  `);
+
   if (user_version >= 2 && user_version < 20) {
     // v20 (issue #222). No backfill: src/run/retention.ts reads the journal's times for an older run.
     try {
@@ -3726,10 +3742,24 @@ const READ_ONLY_BUSY_TIMEOUT_MS = 5000;
  *
  * Calling a write method of the ConduitDB passed to `read` throws.
  */
-export function withReadOnlyConduitDB<T>(
-  { stateDbPath, journalDbPath }: { stateDbPath: string; journalDbPath: string },
-  read: (db: ConduitDB) => T,
-): T {
+export function withReadOnlyConduitDB<T>(paths: DatabasePaths, read: (db: ConduitDB) => T): T {
+  return readOnly(paths, (db) => ({ db, result: read(db) }), true).result;
+}
+
+/**
+ * The same read-only opening for a command that awaits something between its
+ * reads, such as `conduit runs prune --dry-run` running `confirm`. It takes no
+ * snapshot, which would stop the engine's WAL from being checkpointed for that
+ * long. The caller closes the databases.
+ */
+export function openReadOnlyConduitDB(paths: DatabasePaths): ConduitDB {
+  return readOnly(paths, (db) => ({ db }), false).db;
+}
+
+interface DatabasePaths { stateDbPath: string; journalDbPath: string }
+
+function readOnly<T>({ stateDbPath, journalDbPath }: DatabasePaths, read: (db: ConduitDB) => T, once: boolean): T {
+  let keepOpen = false;
   const opened: Database[] = [];
   const open = (path: string, label: string): Database => {
     const db = openReadOnly(path, label, READ_ONLY_BUSY_TIMEOUT_MS);
@@ -3741,7 +3771,7 @@ export function withReadOnlyConduitDB<T>(
     const stateDb = open(stateDbPath, 'state database');
     journalDb = open(journalDbPath, 'journal database');
     // A deferred transaction takes its snapshot at its first read of a page.
-    stateDb.exec('BEGIN');
+    if (once) stateDb.exec('BEGIN');
     const { user_version: found } = stateDb.query('PRAGMA user_version').get() as { user_version: number };
     stateDb.query('SELECT COUNT(*) FROM sqlite_master').get();
     if (found !== SCHEMA_VERSION) {
@@ -3750,9 +3780,11 @@ export function withReadOnlyConduitDB<T>(
           `${SCHEMA_VERSION}. Read it with the image that runs the engine. Nothing was changed.`,
       );
     }
-    journalDb.exec('BEGIN');
+    if (once) journalDb.exec('BEGIN');
     journalDb.query('SELECT COUNT(*) FROM sqlite_master').get();
-    return read(new ConduitDBImpl(stateDb, journalDb));
+    const result = read(new ConduitDBImpl(stateDb, journalDb));
+    keepOpen = !once;
+    return result;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     // Only a journal that does lack something is a mismatch. Otherwise the query is wrong.
@@ -3764,6 +3796,6 @@ export function withReadOnlyConduitDB<T>(
     }
     throw err;
   } finally {
-    for (const db of opened) db.close();
+    if (!keepOpen) for (const db of opened) db.close();
   }
 }

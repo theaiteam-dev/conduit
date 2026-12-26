@@ -31,6 +31,7 @@ import { safeErrorText } from './stop-cause';
 const DAY_SECONDS = 86_400;
 /** `confirm` exits with this for "not yet". */
 export const CONFIRM_NOT_YET = 10;
+const MAX_CONFIRM_STDOUT_BYTES = 1024 * 1024;
 /** After this many `confirm` failures in a row the pass stops asking, so a broken command cannot hold it for hours. */
 const MAX_CONFIRM_FAILURES = 10;
 /** More blocked runs than this, with nothing removed, is worth an alert. */
@@ -177,8 +178,7 @@ function lastActivity(db: ConduitDB, runId: string): number {
       COALESCE((SELECT MAX(received_at) FROM ingress_events e WHERE e.run_id = r.run_id), 0) / 1000) AS at
     FROM runs r WHERE run_id = ?
   `).get(runId) as { at: number };
-  const span = db.getJournalDb().query('SELECT MAX(created_at) AS at FROM journal WHERE run_id = ?').get(runId) as { at: number | null };
-  return Math.max(run.at, span.at ?? 0);
+  return Math.max(run.at, db.getHarnessTimingsForRun(runId).lastSpanAt ?? 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -259,9 +259,10 @@ const runConfirm: NonNullable<RetentionDeps['confirm']> = async (confirm, input,
   try {
     const result = await runDeterministic(
       { command: confirm.command, args: confirm.args },
-      { allowlist: [confirm.command], cwd, env, stdin: JSON.stringify(input), timeoutMs: confirm.timeoutSeconds * 1000 },
+      { allowlist: [confirm.command], cwd, env, stdin: JSON.stringify(input), maxStdoutBytes: MAX_CONFIRM_STDOUT_BYTES, timeoutMs: confirm.timeoutSeconds * 1000 },
     );
     if (result.timedOut === true) return { verdict: 'failed', detail: `it did not finish in ${confirm.timeoutSeconds} seconds` };
+    if (result.stdoutTooLong === true) return { verdict: 'failed', detail: 'it printed more than 1 MiB to stdout' };
     if (result.exitCode === 0) return { verdict: 'yes' };
     if (result.exitCode === CONFIRM_NOT_YET) return { verdict: 'not_yet' };
     const said = result.stderr.trim().split('\n').at(-1)!;
@@ -504,4 +505,9 @@ export function claimDailyPass(db: ConduitDB, flowPath: string, now: number): bo
     ON CONFLICT(flow) DO UPDATE SET last_pass_at = ?2
       WHERE last_pass_at IS NULL OR last_pass_at <= ?2 - ${DAY_SECONDS} OR last_pass_at > ?2
   `).run(flowPath, now)).changes > 0;
+}
+
+/** The listener stopped before the pass ended, so the next start runs it again. */
+export function forgetDailyPass(db: ConduitDB, flowPath: string): void {
+  withBusyRetry(() => db.getStateDb().query('UPDATE retention_passes SET last_pass_at = NULL WHERE flow = ?').run(flowPath));
 }

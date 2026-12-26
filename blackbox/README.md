@@ -28,6 +28,11 @@ user or CI consumer actually sees, not internal implementation details.
   nothing, a resume and a listener restart keep the values a run started with,
   a new pass of a keyed run takes the current ones, and `CONDUIT_SETTING_*` is
   the same at `--concurrency` 1 and 4. The recovered run needs cgroup v2.
+- `scheduled-ingress.test.ts` serves flows with a `schedule` binding (#219): a
+  poll that prints nothing, one that prints more items than there are run
+  slots, a listener restart, a failing poll script, a set time missed while the
+  listener was down, SIGTERM during a poll with and without a grace, and
+  `--validate`. It never waits for a clock minute.
 - `host-lock.test.ts` runs two flows with their own state databases that share
   a `worker.host_lock` (#230), at `--concurrency` 1 and 2: their commands never
   overlap, `flock(1)` takes part, a SIGKILL of the kernel keeps the lock until

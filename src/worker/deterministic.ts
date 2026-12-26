@@ -77,6 +77,13 @@ export interface LawLiteConfig {
   stdin?: string;
   /** Issue #230: the open, locked host lock file. The command inherits it; the caller closes its own copy. */
   hostLockFd?: number;
+  /**
+   * Issue #219: kill the command once it has written more than this many bytes
+   * to stdout, and keep only the end of a long stderr. A station sets no limit.
+   */
+  maxStdoutBytes?: number;
+  /** Issue #219: abort to kill the command. A command that has not started is refused. */
+  signal?: AbortSignal;
   /** The ambient-set operations for keepSwitchCaps. Injected by tests; defaults to prctl through libc. */
   ambientOps?: AmbientCapabilityOps;
 }
@@ -98,6 +105,8 @@ export interface DeterministicResult {
    * failure path (cap_policy → rework/scrap) — never thrown.
    */
   timedOut?: boolean;
+  /** True iff the command was killed for writing more than `maxStdoutBytes`. */
+  stdoutTooLong?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -249,6 +258,23 @@ function spawnCommand(
   });
 }
 
+const STDERR_TAIL_BYTES = 64 * 1024;
+
+/** Read `stream` to its end, keeping at most the last `max` bytes. `onOver` is called at each chunk past `max`. */
+async function readBounded(stream: ReadableStream<Uint8Array>, max: number, onOver: () => void = () => {}): Promise<string> {
+  let chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of stream) {
+    chunks.push(chunk);
+    size += chunk.length;
+    if (size <= max) continue;
+    onOver();
+    chunks = [Buffer.concat(chunks).subarray(-max)];
+    size = max;
+  }
+  return Buffer.concat(chunks).toString();
+}
+
 /**
  * Run a deterministic command and return its captured output.
  *
@@ -293,6 +319,7 @@ export async function runDeterministic(
 
   const env = hasEnv ? { ...process.env, ...config.env } : undefined;
   const containment = config.containment ?? (await resolveContainment());
+  config.signal?.throwIfAborted();
   const contained = prepareContainedCommand(containment, [cmd.command, ...cmd.args], {
     ...(config.cwd ? { cwd: config.cwd } : {}),
     ...(env !== undefined ? { env } : {}),
@@ -318,17 +345,29 @@ export async function runDeterministic(
   // immediate child (#10). Killing the group also closes the pipes any
   // descendant inherited, so the drains below settle at the deadline.
   let timerFired = false;
+  let exited = false;
+  const kill = () => killContained(proc.pid, cgroup);
   const timer = hasTimeout
     ? setTimeout(() => {
         timerFired = true;
-        killContained(proc.pid, cgroup);
+        kill();
       }, config.timeoutMs)
     : undefined;
+  config.signal?.addEventListener('abort', kill, { once: true });
 
   // Start draining now so a command that writes more than a pipe buffer is not
   // blocked on a full pipe while we wait for it to exit.
-  const stdoutText = new Response(proc.stdout).text();
-  const stderrText = new Response(proc.stderr as ReadableStream).text();
+  const { maxStdoutBytes } = config;
+  let stdoutTooLong = false;
+  const stdoutText = maxStdoutBytes === undefined
+    ? new Response(proc.stdout).text()
+    : readBounded(proc.stdout, maxStdoutBytes, () => {
+        stdoutTooLong = true;
+        if (!exited) kill();
+      });
+  const stderrText = maxStdoutBytes === undefined
+    ? new Response(proc.stderr as ReadableStream).text()
+    : readBounded(proc.stderr as ReadableStream<Uint8Array>, STDERR_TAIL_BYTES);
   // Attach a handler now: a drain that rejects while we await proc.exited
   // would otherwise be an unhandled rejection. `await drains` below rethrows it.
   const drains = Promise.all([stdoutText, stderrText]);
@@ -338,7 +377,9 @@ export async function runDeterministic(
   try {
     exitCode = await proc.exited;
   } finally {
+    exited = true;
     clearTimeout(timer);
+    config.signal?.removeEventListener('abort', kill);
     // #17: the command has exited, but a descendant it backgrounded may still
     // be running and holding the pipes. Kill the group BEFORE awaiting the
     // drains so they settle. Bytes already written stay readable, so no output
@@ -387,6 +428,8 @@ export async function runDeterministic(
       timedOut: true,
     };
   }
+
+  if (stdoutTooLong) return { ok: false, exitCode, stdout, stderr, stdoutTooLong };
 
   return {
     ok: exitCode === 0,

@@ -50,6 +50,7 @@
     "@opentui/core": "0.5.12",
     "@opentui/react": "0.5.12",
     "@terrastruct/d2": "^0.1.33",
+    "croner": "11.2.1",
     "picocolors": "^1.1.1",
     "react": "19.2.0",
     "table": "^6.9.0",
