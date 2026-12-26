@@ -8,17 +8,17 @@ sig = "590ee08aafd66b64"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/controller/executor.ts#runExecutor"
-sig = "38297e63f4ee269f"
+sig = "32bd1e0a4084dd55"
 
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/persistence/db.ts#SCHEMA_VERSION"
-sig = "6fd09104272cb66a"
+sig = "f5ccfcec5394a51c"
 
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/run/interruption.ts#acquireResumeLease"
-sig = "15f24793f03e0af5"
+sig = "975a8558be0baba5"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -38,12 +38,12 @@ sig = "f809423f1f3dabd4"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/cli/main.ts#cmdRun"
-sig = "704734634b888e74"
+sig = "08535cdbec0c1003"
 
 [[bindings]]
 doc = "SPEC.md"
 target = "src/cli/main.ts#recordRunExit"
-sig = "54c3229ccd9fb9a6"
+sig = "f24e54bb4327826b"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -283,7 +283,7 @@ sig = "10a931cd4d3ba8e7"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "fda1c78b70c0b376"
+sig = "408e00fd0322cb8f"
 
 [[bindings]]
 doc = "docs/installation.md"
@@ -323,17 +323,27 @@ sig = "81d06b05636a48df"
 [[bindings]]
 doc = "docs/run-json.md"
 target = "src/run/run-json.ts#buildRunExport"
-sig = "69cbd3f502a1d858"
+sig = "aa5cd83d94082911"
 
 [[bindings]]
 doc = "docs/run-json.md"
 target = "src/run/run-json.ts#buildRunStatus"
-sig = "fd5561fd2bccb1f2"
+sig = "41b3752cf464c91d"
 
 [[bindings]]
 doc = "docs/run-json.md"
 target = "src/run/run-json.ts#buildRunUsage"
 sig = "d8f01832bca89229"
+
+[[bindings]]
+doc = "docs/run-json.md"
+target = "src/run/stop-cause.ts#CardStopDetails"
+sig = "e99141ea1ed308de"
+
+[[bindings]]
+doc = "docs/run-json.md"
+target = "src/run/stop-cause.ts#RunStopDetails"
+sig = "ce65b929dfcb2851"
 
 [[bindings]]
 doc = "docs/single-host-concurrency.md"
