@@ -410,6 +410,7 @@ budgets:
   run:                         # consumption andon (§8)
     wall_clock_minutes: 90
     max_tokens: 2000000
+    max_cost_usd: 20           # optional: dollars the providers report (§8); set max_tokens too
   per_wave:                    # subtree andon keyed by parent_id — all children of one parent card (rev-1 H3)
     max_tokens: 400000
     max_dispatches: 200
@@ -869,7 +870,7 @@ whose first launch failed before seeding any card (no cards, recorded halted or 
 `running` by a dead lease holder) is refused too: it has no pass to follow, and a plain
 `conduit run` with the same run id retries that launch in place. Checkpoints, outbox keys, rework counters, and
 journal spans are all keyed per card, so a pass never replays or collides with an earlier
-pass. The run token budget is a ceiling over all passes together: `--append-pass` caps a
+pass. The run's token budget and cost cap are ceilings over all passes together: `--append-pass` caps a
 pass at what earlier passes left and refuses one when nothing is left, and `conduit
 resume` of a run that has taken more than one pass applies the same cap and refusal. The
 wall-clock budget is per pass: seeding a pass starts a new wall-clock allowance (§8). A pass's invocation may name the ingress events it covers
@@ -963,8 +964,9 @@ the exact child when holding a parent. A manual parent resume may release
 that hold once the child has completed. Verify the input and workspace
 fingerprint even for a completed child. Deduct the interrupted child's
 journaled spend from its remaining allowance before dispatch. Enforce
-each caller's ceiling with its own token weights when resuming a child.
-Fresh children keep the numeric cap passed by the parent.
+each caller's token ceiling with its own weights when resuming a child. Cost
+has no weights, so one remainder covers every caller.
+Fresh children keep the numeric caps passed by the parent.
 Count cumulative usage once per child run ID. Keep the weighted amount
 deducted per child when computing the allowance. Charge only the increase
 if the child finishes after that calculation.
@@ -1585,8 +1587,8 @@ split is harder and needs this in-transaction reservation.)*
   bucket-aware.
 
 ### Two distinct andons
-1. **Consumption andon** — wall-clock + tokens at run/wave/card scope. Trips on a
-   *busy* runaway.
+1. **Consumption andon** — wall-clock + tokens at run/wave/card scope, and reported cost at
+   run scope. Trips on a *busy* runaway.
 
 **Budget tokens (issue #125, ADR-0014).** `max_tokens` at run and wave scope compares
 against a weighted total, not raw tokens: uncached input and output count at 1, and cache
@@ -1608,25 +1610,47 @@ which the journal records as uncached input so a journal-derived budget counts i
 journal keeps raw figures; `conduit run status` prints the budget figure beside the raw one
 when they differ.
 
-**Allowances across resumes (issue #226).** A run gets one allowance of `max_tokens`
-when it is launched, and one of `wall_clock_minutes` for each pass. A resume that no person
+**Cost cap (issue #236).** `budgets.run.max_cost_usd` stops a run whose calls have reported
+that many dollars. It is checked wherever the token budget is, after each call, so the call in
+flight finishes and the run can end slightly over. The cap counts what the token budget counts:
+transform calls and critics, harness makers and critics, failed and rate-limited attempts that
+reported their usage, and subflow children. A child runs under what is left of its parent's
+cap or its own, whichever is lower. The andon line states the spend and the limit, and the stop
+cause is `budget_exceeded` with `budget: "cost"`.
+
+- The figure is the one the provider's tool or gateway reports. On a subscription it is an
+  estimate at list prices, not a bill. A paid call made inside a deterministic station's
+  command is not seen at all.
+- The loader refuses the cap (`COST_CAP_WITHOUT_COST`) when a maker or `check.critic` uses an
+  adapter that never reports a cost (`codex-exec`, `codex-app-server`), unless the model the
+  call would use is in `CONDUIT_FREE_MODELS` (§11). A subflow child under a cap is checked the
+  same way, by the parent's load and again by its own when it starts.
+- A call that reports no cost does not stop the run. The driver warns once that the cap may be
+  missing some spend, and `run status` counts such calls. Set `max_tokens` as well, because it
+  bounds those calls too.
+- There is no cost cap at wave or card scope, across runs, or before a call.
+
+**Allowances across resumes (issue #226).** A run gets one allowance of `max_tokens` and
+`max_cost_usd` when it is launched, and one of `wall_clock_minutes` for each pass. A resume that no person
 asked for shares them: the listener's resume after an interruption, after a rate-limit park, or
 after a human reply gets only what is left. A subflow child follows the resume of its parent. This holds for every run,
-so neither a completed station nor a new process adds budget. When nothing is left of either,
+so neither a completed station nor a new process adds budget. When nothing is left of one of them,
 the resume is refused with a `budget_exceeded` cause, and the listener stops recovery and
 alerts once (§4A).
 
 - *Tokens* already spent are read from the journal, weighted as above. The total is a lower
   bound: a harness call that was killed leaves no journal row, so its tokens are not in it
   (issue #201).
+- *Cost* follows the token rules, with the reported dollars in the journal. A call with no
+  reported cost adds nothing.
 - *Wall clock* already used is the time drivers have run the engine, kept in
   `runs.driven_seconds`. The driver saves it every 5 seconds, at exit and on SIGTERM. Waiting in
   the process for a rate limit or a host lock counts. Time with no driver never does: after a crash, while
   parked, or while a card waits for a person after the driver has exited.
-- A manual `conduit resume` starts a new allowance. For a run with one pass that is tokens and
-  wall clock. For a run with several passes it is wall clock only, because its passes share one
-  token budget. Later automatic resumes deduct from the new allowance.
-- A new pass gets a new wall clock and no new tokens.
+- A manual `conduit resume` starts a new allowance. For a run with one pass that is tokens, cost
+  and wall clock. For a run with several passes it is wall clock only, because its passes share one
+  token budget and one cost cap. Later automatic resumes deduct from the new allowance.
+- A new pass gets a new wall clock and no new tokens or cost.
 
 2. **Liveness watchdog** (rev-1 C5) — "no card has changed lane in `no_progress_minutes`
    AND no worker is active" → **immediate** deadlock alert *with the blocking reason*.

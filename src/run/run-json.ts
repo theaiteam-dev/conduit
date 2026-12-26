@@ -311,7 +311,8 @@ export interface UsageRowJson extends UsageTotalsJson {
 export interface RunUsageJson {
   schema: typeof RUN_USAGE_SCHEMA;
   run_id: string;
-  budget: { used: number | null; max: number | null; raw: number };
+  /** The run's limits and its budget tokens. The cost to compare with `max_cost_usd` is `totals.cost_usd`. */
+  budget: { used: number | null; max: number | null; raw: number; max_cost_usd: number | null };
   totals: UsageTotalsJson;
   rows: UsageRowJson[];
 }
@@ -395,6 +396,7 @@ export function buildRunUsage(db: ConduitDB, runId: string): RunUsageJson {
       used: view === null ? null : Math.ceil(runBudgetTokens(db, runId, view.override)),
       max: view?.maxTokens ?? null,
       raw: totals.input_tokens_total + totals.output_tokens,
+      max_cost_usd: view?.maxCostUsd ?? null,
     },
     totals,
     rows: [...rows.values()],
@@ -407,7 +409,8 @@ export function formatRunUsage(usage: RunUsageJson): string[] {
   const max = budget.max === null ? '' : ` of run max_tokens ${budget.max}`;
   const lines = [
     `run ${usage.run_id}: ${totals.calls} call(s), ${budget.raw} raw tokens, ` +
-      (budget.used === null ? 'budget tokens unknown (flow file not readable)' : `${budget.used} budget tokens${max}`),
+      (budget.used === null ? 'budget tokens unknown (flow file not readable)' : `${budget.used} budget tokens${max}`) +
+      (budget.max_cost_usd === null ? '' : `, run max_cost_usd ${budget.max_cost_usd}`),
   ];
   if (rows.length === 0) return lines;
   const cell = (value: string | number | null): string => (value === null ? '-' : String(value));

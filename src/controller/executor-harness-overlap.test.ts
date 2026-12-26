@@ -193,6 +193,7 @@ interface FlowOpts {
   /** Add a second, serial harness station after walk. */
   settle?: boolean;
   maxTokens?: number;
+  maxCostUsd?: number;
   perWave?: string;
   extra?: string;
 }
@@ -204,7 +205,7 @@ flow: harness-overlap
 project_root: .
 flow_version: 1
 budgets:
-  run: { wall_clock_minutes: 600, max_tokens: ${opts.maxTokens ?? 1_000_000} }
+  run: { wall_clock_minutes: 600, max_tokens: ${opts.maxTokens ?? 1_000_000}${opts.maxCostUsd === undefined ? '' : `, max_cost_usd: ${opts.maxCostUsd}`} }
   per_card: { max_execution_attempts: 3 }
   liveness: { no_progress_minutes: 600 }
 ${opts.perWave !== undefined ? `  per_wave: ${opts.perWave}\n` : ''}${
@@ -826,6 +827,21 @@ describe('overlap: token attribution', () => {
     // card reached settle.
     expect(walker.calls).toHaveLength(3);
     expect(errLines.join('\n')).toMatch(/andon/i);
+    for (const c of ['c1', 'c2', 'c3']) expect(spans(c, 'settle')).toHaveLength(0);
+  });
+
+  it('counts the cost of every overlapped call: the cap stops dispatch after the batch (issue #236)', async () => {
+    const walker = makeWalker(() => dir, { startBarrier: 3 });
+    const registry = createHarnessRegistry([walker.adapter]);
+    const flow = loadOk({ settle: true, maxCostUsd: 0.025 }, registry);
+    for (const c of ['c1', 'c2', 'c3']) seedChild(c);
+    const errLines: string[] = [];
+
+    await run(flow, registry, 3, errLines);
+
+    // 3 x $0.01. Two calls are under the cap, so all three were counted.
+    expect(walker.calls).toHaveLength(3);
+    expect(errLines.join('\n')).toContain('cost budget exceeded ($0.0300 spent, limit $0.0250)');
     for (const c of ['c1', 'c2', 'c3']) expect(spans(c, 'settle')).toHaveLength(0);
   });
 });

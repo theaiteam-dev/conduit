@@ -633,9 +633,9 @@ status says the listener will resume it. If a resume is refused or three
 automatic resumes are interrupted without a completed station, status
 says the listener stopped trying and shows the manual command. Review
 the run before using it. A manual resume resets the count and grants a new
-[allowance](./ingress-listener.md#the-budget-of-an-automatic-resume): tokens and
-wall clock for a run with one pass, wall clock only for a run with several,
-because its passes share one token budget that a resume does not reset. A resume
+[allowance](./ingress-listener.md#the-budget-of-an-automatic-resume): tokens, cost
+and wall clock for a run with one pass, wall clock only for a run with several,
+because its passes share one token budget and one cost cap that a resume does not reset. A resume
 that the listener starts grants nothing new: it gets what is left. Older databases
 may only have a shared version pin. Check the flow and resume unfinished
 runs manually to establish their per-run versions.
@@ -679,7 +679,8 @@ and complete the original child.
 Then run `conduit resume <parent-flow> --run <parent-id>`. The parent
 rechecks that specific child before continuing. A parent cannot bypass
 the child's cleanup check. Resumed children enforce each caller's
-remaining token budget with that caller's cache weights. A bare resume checks all
+remaining token budget with that caller's cache weights, and what is left of the
+parent's cost cap. A bare resume checks all
 selected flow versions before driving the first run. Review a changed
 flow before using `conduit resume --rebind`. After a pass concludes,
 `conduit run --append-pass` can use a new flow version without a rebind.
@@ -724,6 +725,32 @@ both, for example `budget tokens: 2610 of run max_tokens 6000 (raw 14040; cache
 weights per adapter)`. See
 [ADR-0014](../adr/0014-cache-weighted-token-budgets.md).
 
+`budgets.run.max_cost_usd` stops a run once its model calls have reported that
+many dollars, subflows included:
+
+```yaml
+budgets:
+  run:
+    max_tokens: 2000000
+    max_cost_usd: 20
+```
+
+The call that passes the cap finishes, so a run can end slightly over it. The
+message has both figures: `andon: run halted — cost budget exceeded ($20.31
+spent, limit $20.00)`. Know what the figure covers:
+
+- It is what the provider's tool or gateway reports. On a subscription it is an
+  estimate at list prices, not a bill.
+- A paid call made by a deterministic station's command is not in it.
+- A call that reports no cost is not in it either. The run goes on, prints one
+  warning, and `run status` counts those calls. Set `max_tokens` too, since it
+  limits them.
+- `codex-exec` and `codex-app-server` never report a cost. A flow with a cap
+  that uses one for a harness station or a critic, in the flow itself or in a
+  subflow child, does not load (`COST_CAP_WITHOUT_COST`), unless the model is
+  one [that costs nothing](#models-that-cost-nothing). A child is checked again with its own
+  settings when it starts, and one that is refused there fails its station.
+
 `run status` also prints what the run's model calls cost, subflows included:
 
 ```text
@@ -732,7 +759,8 @@ cost: $1.24 + 3 calls with no reported cost
 
 The dollar figure is what providers reported. A call without one is counted
 beside it, and when no call has a figure the line reads `cost: unknown (4 calls
-with no reported cost)`. The summary of a halted run has the same line, and
+with no reported cost)`. With a cap it reads `cost: $1.24 of run max_cost_usd
+$20.00 + 3 calls with no reported cost`. The summary of a halted run has the same line, and
 `journal inspect` prints the cost of each call. Calls recorded before this
 existed stored 0 for a missing cost and still count as $0. To declare a model
 free, see [Models that cost nothing](#models-that-cost-nothing).
@@ -753,13 +781,13 @@ listener uses it for webhook bindings that declare `run_key` (see
 [`ingress-listener.md`](./ingress-listener.md#one-run-per-subject-run_key)).
 Besides 0 and 1 it has two exit codes of its own: **3** when the run cannot take
 a pass (it is running, parked, holding a card, stopped with unfinished cards,
-or out of run token budget), and **75** when another live process holds the run's lease.
+or out of run token budget or cost cap), and **75** when another live process holds the run's lease.
 `--pass-event <event-id>` (repeatable) names the ingress events the pass
 covers. They are recorded with the pass's entry card. When every named event
 was already consumed by an earlier pass, the invocation is a repeat launch and
 exits 0 without doing anything. When only some were, it exits **3** and names
 the consumed events and their passes, because its input mixes a consumed event
-with new ones. A run's token budget is shared
+with new ones. A run's token budget and cost cap are shared
 by its passes, so `conduit resume` of a run that has taken more than one pass
 gets only what earlier invocations left, and is refused when nothing is left.
 Earlier passes' spend counts with the same per-adapter cache weights as the run budget.

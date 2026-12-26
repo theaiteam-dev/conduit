@@ -131,7 +131,7 @@ const TOTALS_SHAPE = {
 
 const USAGE_SHAPE: Shape = {
   schema: 'string', run_id: 'string',
-  budget: { used: 'number|null', max: 'number|null', raw: 'number' },
+  budget: { used: 'number|null', max: 'number|null', raw: 'number', max_cost_usd: 'number|null' },
   totals: TOTALS_SHAPE,
   rows: [{
     run_id: 'string', station: 'string', span: 'string', adapter: 'string|null', model: 'string|null', ...TOTALS_SHAPE,
@@ -497,7 +497,7 @@ describe('buildRunUsage', () => {
     });
     expect(totals).toMatchObject({ calls: 3, calls_without_usage: 1, input_tokens_total: 14000, cost_usd: 0.12, duration_ms: 157 });
     // 1000 + 12000 x 0.1 + 1000 x 2 + 800
-    expect(budget).toEqual({ used: 5000, max: 6000, raw: 14800 });
+    expect(budget).toEqual({ used: 5000, max: 6000, raw: 14800, max_cost_usd: null });
   });
 
   it('a call without a split adds to the total and is counted as missing from the classes', () => {
@@ -583,7 +583,7 @@ describe('buildRunUsage', () => {
   it('used and max are null when the flow file cannot be read; raw does not need it', () => {
     span('draft.transform', { usage: { model: 'm', inputTokens: 5, outputTokens: 1, costUsd: 0 } });
     rmSync(flowPath);
-    expect(buildRunUsage(db, RUN).budget).toEqual({ used: null, max: null, raw: 6 });
+    expect(buildRunUsage(db, RUN).budget).toEqual({ used: null, max: null, raw: 6, max_cost_usd: null });
   });
 
   it('the text form has a line per row, a total, and says what is missing', () => {

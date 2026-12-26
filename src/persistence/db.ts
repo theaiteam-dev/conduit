@@ -84,7 +84,7 @@ export function parseColumn(cardId: string, column: string, raw: string): unknow
 // Schema version — stored as PRAGMA user_version on the state DB.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 17;
+export const SCHEMA_VERSION = 18;
 
 export const DEFAULT_RUN_ID = 'default';
 
@@ -252,7 +252,9 @@ CREATE TABLE IF NOT EXISTS runs (
   -- v16 (issue #226): what the current allowance of the run has used, for a resume
   -- the listener starts. See src/run/run-allowance.ts.
   driven_seconds INTEGER NOT NULL DEFAULT 0,
-  tokens_before_allowance REAL NOT NULL DEFAULT 0
+  tokens_before_allowance REAL NOT NULL DEFAULT 0,
+  -- v18 (issue #236): the same for the reported cost, in dollars. Calls that reported none are not in it.
+  cost_before_allowance REAL NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS ingress_events (
@@ -3037,7 +3039,7 @@ export function openConduitDB({
     needsV12ToV13Migration = true;
   } else if (user_version === 12) {
     needsV12ToV13Migration = true;
-  } else if (user_version !== 13 && user_version !== 14 && user_version !== 15 && user_version !== 16 && user_version !== SCHEMA_VERSION) {
+  } else if (user_version !== 13 && user_version !== 14 && user_version !== 15 && user_version !== 16 && user_version !== 17 && user_version !== SCHEMA_VERSION) {
     stateDb.close();
     throw new SchemaMismatchError(stateSchemaMismatchMessage(stateDbPath, user_version));
   }
@@ -3393,6 +3395,15 @@ export function openConduitDB({
       } catch (err) {
         if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
       }
+    }
+  }
+
+  if (user_version >= 2 && user_version < 18) {
+    // v18 (issue #236).
+    try {
+      stateDb.exec('ALTER TABLE runs ADD COLUMN cost_before_allowance REAL NOT NULL DEFAULT 0');
+    } catch (err) {
+      if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
     }
   }
 

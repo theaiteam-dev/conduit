@@ -13,6 +13,7 @@
  * drops such a key and everything under it.
  */
 
+import type { RunBudgetKind } from '../control/watchdog';
 import { isSensitiveKey } from '../persistence/db';
 import { sanitizeStderrTail } from '../worker/ipc-protocol';
 
@@ -103,9 +104,9 @@ export interface RunStopDetails {
   /** Every card not done is held for a person's choice, or waits on one that is. */
   awaiting_human: { card_ids: string[] };
   /** The run parked behind a provider's rate limit until `release_at` (ISO-8601 UTC). */
-  rate_limited: { release_at: string; budget?: 'tokens' | 'wall_clock' };
-  /** The consumption andon tripped. */
-  budget_exceeded: { budget: 'tokens' | 'wall_clock'; limit: number; used: number };
+  rate_limited: { release_at: string; budget?: RunBudgetKind };
+  /** The consumption andon tripped. `limit` and `used` are budget tokens, seconds or dollars. */
+  budget_exceeded: { budget: RunBudgetKind; limit: number; used: number };
   /** The liveness watchdog tripped, or cards were left with no legal action. */
   stalled: { blocking_reason: string };
   /** The engine threw. */

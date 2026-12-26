@@ -24,6 +24,7 @@ let db: ConduitDB;
 let paths: { stateDbPath: string; journalDbPath: string };
 let clock: number;
 let modelCalls: number;
+let costPerCall: number | null;
 let engineArgs: RunEngineArgs[];
 let errors: string[];
 const saved = { ...process.env };
@@ -37,6 +38,7 @@ beforeEach(() => {
   writeFileSync(join(dir, 'p.md'), 'Idea from {{in.json}}');
   clock = 1_700_000_000;
   modelCalls = 0;
+  costPerCall = 0;
   engineArgs = [];
   errors = [];
 });
@@ -89,7 +91,7 @@ function engine({ seconds = 0, stopAfterOne = false } = {}) {
         }
         modelCalls++;
         clock += seconds;
-        return { text: '{"idea":"x"}', inputTokens: TOKENS_PER_CALL, outputTokens: 0, costUsd: 0 };
+        return { text: '{"idea":"x"}', inputTokens: TOKENS_PER_CALL, outputTokens: 0, costUsd: costPerCall };
       },
     };
     return Promise.race([runExecutor({ ...args, adapter }), gone.promise]);
@@ -175,6 +177,80 @@ describe('tokens', () => {
     expect(await listener()).toBe(REFUSED);
     exited();
     expect(getRunStopCause(db, RUN)).toMatchObject({ code: 'budget_exceeded', detail: { budget: 'tokens', limit: 100, used: 120 } });
+  });
+});
+
+describe('cost (issue #236)', () => {
+  beforeEach(() => {
+    costPerCall = 0.4;
+    writeFlow(9, 'max_cost_usd: 1');
+  });
+
+  it('the listener resumes with the remainder, and is refused once it is spent', async () => {
+    expect(await start({ stopAfterOne: true })).toBe('gone');
+    expect(await listener({ stopAfterOne: true })).toBe('gone');
+    expect(last().budgetMaxCostUsd).toBeCloseTo(0.6, 9);
+    // $0.20 is left. One more call finishes over the cap and stops the run.
+    expect(await listener()).toBe(0);
+    expect(modelCalls).toBe(3);
+    expect(getRunStopCause(db, RUN)).toMatchObject({ code: 'budget_exceeded', detail: { budget: 'cost', used: 0.4 } });
+    expect(errors.join('\n')).toContain('cost budget exceeded ($0.4000 spent, limit $0.2000)');
+
+    expect(await listener()).toBe(REFUSED);
+    expect(modelCalls).toBe(3);
+    exited();
+    const stop = getRunStopCause(db, RUN)!;
+    expect(stop).toMatchObject({ code: 'budget_exceeded', detail: { budget: 'cost', limit: 1 } });
+    expect(stop.message).toBe('earlier work has spent the run cost budget ($1.20 spent, limit $1.00)');
+  });
+
+  it('a manual resume grants the full cap, and the listener deducts only what was spent since', async () => {
+    await start({ stopAfterOne: true });
+    await manual({ stopAfterOne: true });
+    expect(last().budgetMaxCostUsd).toBeUndefined();
+    await listener({ stopAfterOne: true });
+    expect(last().budgetMaxCostUsd).toBeCloseTo(0.6, 9);
+  });
+
+  it('a manual resume of a run with no reported cost starts its allowance at 0', async () => {
+    costPerCall = null;
+    await start({ stopAfterOne: true });
+    await manual({ stopAfterOne: true });
+    costPerCall = 0.4;
+    await listener({ stopAfterOne: true });
+    expect(last().budgetMaxCostUsd).toBe(1);
+    await listener({ stopAfterOne: true });
+    expect(last().budgetMaxCostUsd).toBeCloseTo(0.6, 9);
+  });
+
+  it('is shared by all passes, so a manual resume of a second pass gets the remainder', async () => {
+    writeFlow(1, 'max_cost_usd: 1');
+    expect(await start()).toBe(0);
+    writeFlow(2, 'max_cost_usd: 1');
+    const append = ['run', flowPath(), '--run-id', RUN, '--append-pass', '--input-inline', '{"a":2}'];
+    expect(await conduit(append, engine({ stopAfterOne: true }))).toBe('gone');
+    expect(last().budgetMaxCostUsd).toBeCloseTo(0.6, 9);
+    await manual();
+    expect(last().budgetMaxCostUsd).toBeCloseTo(0.2, 9);
+  });
+
+  it("a child gets the lower of its own remainder and its parent's", async () => {
+    await start({ stopAfterOne: true });
+    await listener({ stopAfterOne: true }, ['--budget-cost-usd', '0.5']);
+    expect(last().budgetMaxCostUsd).toBe(0.5);
+    await listener({ stopAfterOne: true }, ['--budget-cost-usd', '0.5']);
+    expect(last().budgetMaxCostUsd).toBeCloseTo(0.2, 9);
+  });
+
+  it('a version 17 database opens, and spend from before the upgrade counts', async () => {
+    await start({ stopAfterOne: true });
+    db.close();
+    const raw = new Database(paths.stateDbPath);
+    raw.exec('ALTER TABLE runs DROP COLUMN cost_before_allowance; PRAGMA user_version = 17;');
+    raw.close();
+    db = openConduitDB(paths);
+    await listener();
+    expect(last().budgetMaxCostUsd).toBeCloseTo(0.6, 9);
   });
 });
 
@@ -273,16 +349,16 @@ it('run status says what a manual resume grants once the listener has stopped', 
     io: { out: (l) => out.push(l), err: () => {} }, now: () => clock, db,
     adapter: { call: async () => { throw new Error('unused'); } }, runEngine: runExecutor, prereqs: [],
   });
-  expect(out[0]).toContain('the listener stopped trying. A manual resume grants a new token and wall-clock allowance. halted (');
+  expect(out[0]).toContain('the listener stopped trying. A manual resume grants a new token, cost and wall-clock allowance. halted (');
   expect(formatRunState(RUN, getRunState(db, RUN))).toContain('stopped trying. halted');
 });
 
 it('says that a manual resume of a run with several passes keeps its shared token budget', async () => {
   writeFlow(1, 'max_tokens: 200');
   await start();
-  expect(manualResumeGrant(db, RUN)).toContain('a new token and wall-clock allowance');
+  expect(manualResumeGrant(db, RUN)).toContain('a new token, cost and wall-clock allowance');
   await conduit(['run', flowPath(), '--run-id', RUN, '--append-pass', '--input-inline', '{"a":2}'], engine());
-  expect(manualResumeGrant(db, RUN)).toBe('A manual resume grants a new wall-clock allowance. Tokens stay shared by all passes of the run.');
+  expect(manualResumeGrant(db, RUN)).toBe('A manual resume grants a new wall-clock allowance. Tokens and cost stay shared by all passes of the run.');
 });
 
 it('a version 15 database opens, and time spent before the upgrade counts as zero', async () => {
