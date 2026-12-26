@@ -83,6 +83,16 @@ historical context, not public releases or public repository history.
     `progress_signal`, and `deny_shell_metachars` must be true if set.
     `network_egress: deny` warns that denial is still unenforced (#173).
 
+### Fixed
+
+- Changing `flow.yaml` during a run with `--concurrency` above 1 no longer
+  affects its workers ([#240](https://github.com/theaiteam-dev/conduit/issues/240)).
+  Each pooled worker used to load the file again. If it did not load at that
+  moment, the worker scrapped a card that had never run, and a valid edit
+  reached workers partway through the run. Workers now run the command from the
+  flow loaded at run start and never open the file. `conduit resume` still
+  loads the current file.
+
 ## [2.2.0] - 2026-12-25
 
 **Before upgrading:** stop every process that uses the state DB, back it up, and

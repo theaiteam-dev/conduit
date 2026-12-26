@@ -38,8 +38,8 @@ import { processStartTime } from '../worker/owner-tag';
 import { runBudgetTokens } from '../run/run-passes';
 import type { CallerBudget, RunEngineArgs, SpawnedWorker } from '../cli/main';
 import { deriveSubflowRunId } from '../run/run-id';
-import type { StartWorkMessage } from '../worker/ipc-protocol';
-import { sanitizeStderrTail } from '../worker/ipc-protocol';
+import type { StartWorkCommand, StartWorkMessage } from '../worker/ipc-protocol';
+import { fitsIpcMessage, parseWorkerMessage, sanitizeStderrTail, serializeWorkerMessage } from '../worker/ipc-protocol';
 import type { ModelAdapter } from '../worker/adapter';
 import { sweepStaleRunScopedDirsOnce } from '../worker/stale-temp-dirs';
 import { DEFAULT_RUN_ID, parseColumn, type ConduitDB, type JournalSpanInput, type JournalProvenance } from '../persistence/db';
@@ -1346,7 +1346,30 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         // could not pass them on; a station that keeps them runs in-process.
         stationConfig.switch_caps === undefined;
 
+      // What the worker runs comes from the flow this run loaded, never from
+      // flow.yaml as it is now (issue #240). The card's attempt and
+      // rework_count ride along: the attempt is echoed in MARK_DONE so a stale
+      // completion from a reclaimed-and-re-dispatched worker is dropped, and
+      // both become the CONDUIT_REWORK_COUNT/CONDUIT_ATTEMPT env the
+      // synchronous path builds (PATCH 2). Input references only, never
+      // artifact bytes. Claiming the card changes none of these.
+      let startWork: StartWorkMessage | undefined;
       if ((concurrency > 1 || poolMode) && spawn !== undefined && poolEligible) {
+        const readyCard = db.getCard(runId, action.cardId);
+        startWork = {
+          type: 'START_WORK',
+          cardId: action.cardId,
+          station: action.station,
+          attempt: readyCard?.attempt ?? 0,
+          reworkCount: readyCard?.rework_count ?? 0,
+          inputRefs: stationConfig.inputs ?? [],
+          run: startWorkCommand(stationConfig, commandAllowlist),
+        };
+        // An argument list too long for one IPC message runs in-process instead.
+        if (!fitsIpcMessage(startWork)) startWork = undefined;
+      }
+
+      if (startWork !== undefined && spawn !== undefined) {
         // ── Pool path (plain pure deterministic stations, spawn+onMessage wired) ─
         // The concurrency cap bounds in-flight count (min(K, station.wip)); the
         // path activates when concurrency>1 OR when both spawn+onMessage are wired
@@ -1360,6 +1383,23 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
           .get({ $runId: runId }) as { n: number };
         if (currentInFlight >= concurrency) {
           capBlocked = true; // a ready card was deferred by the K ceiling
+          continue;
+        }
+
+        // The worker refuses a message its codec rejects and cannot say so, which
+        // would leave the card to its lease. Apply the same codec first and hold
+        // the card: it never ran, so it is not scrapped and spends no attempt.
+        const checked = parseWorkerMessage(serializeWorkerMessage(startWork));
+        if (!checked.ok) {
+          const card = db.getCard(runId, action.cardId);
+          if (card && card.status !== 'held') {
+            escalateToHold(
+              stateDb, db, action.cardId, action.station, card,
+              `cannot send the work of station '${action.station}' to a worker: ${checked.error}`,
+              io.err, runId,
+            );
+            lastLaneChangeAt = currentNow;
+          }
           continue;
         }
 
@@ -1386,16 +1426,6 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         // Count this dispatch for per-wave budget (guard #4).
         cardDispatches.set(action.cardId, (cardDispatches.get(action.cardId) ?? 0) + 1);
 
-        // The card's attempt is echoed in START_WORK → MARK_DONE so a stale
-        // completion from a reclaimed-and-re-dispatched worker is dropped. Its
-        // rework_count rides along too so the pooled deterministic worker can
-        // inject CONDUIT_REWORK_COUNT/CONDUIT_ATTEMPT — the same env the
-        // synchronous path builds (otherwise a pool-eligible station would see
-        // these only at concurrency=1). PATCH 2.
-        const claimedCard = db.getCard(runId, action.cardId);
-        const claimedAttempt = claimedCard?.attempt ?? 0;
-        const claimedReworkCount = claimedCard?.rework_count ?? 0;
-
         // Spawn + pid-write + START_WORK — all must succeed atomically from the
         // slot's perspective. If any step throws (OS limit, IPC failure), release
         // the claimed slot and reset the card to 'ready' so a later tick can
@@ -1413,16 +1443,6 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
             .prepare('UPDATE active_workers SET pid = $pid, pid_start_time = $start WHERE run_id = $runId AND card_id = $cardId AND station = $station')
             .run({ $pid: worker.pid, $start: processStartTime(worker.pid) ?? null, $runId: runId, $cardId: action.cardId, $station: action.station });
 
-          // Send START_WORK with input references (paths/names), never artifact bytes.
-          const inputRefs: string[] = stationConfig.inputs ?? [];
-          const startWork: StartWorkMessage = {
-            type: 'START_WORK',
-            cardId: action.cardId,
-            station: action.station,
-            attempt: claimedAttempt,
-            reworkCount: claimedReworkCount,
-            inputRefs,
-          };
           worker.send(startWork);
           dispatchedThisTick = true;
         } catch (spawnErr) {
@@ -2600,6 +2620,20 @@ function countDeterministicFailure(
     })
     .immediate();
   return true;
+}
+
+/** The command a pooled worker runs for `station`, with the run's allowlist (issue #240). */
+function startWorkCommand(station: StationConfig, allowlist: string[]): StartWorkCommand {
+  const timeoutMs = (station.timeout_seconds ?? 0) * 1000;
+  return {
+    // The loader lets a station without `next` omit its command. The codec
+    // refuses the message, and the card is held.
+    command: station.command!,
+    args: station.args ?? [],
+    allowlist: [...new Set(allowlist)],
+    // runDeterministic also ignores a limit that is not above 0.
+    ...(Number.isFinite(timeoutMs) && timeoutMs > 0 && { timeoutMs }),
+  };
 }
 
 async function executeDeterministicStation(args: DeterministicArgs): Promise<boolean> {
