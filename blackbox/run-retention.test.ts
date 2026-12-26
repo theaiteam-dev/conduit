@@ -177,7 +177,7 @@ test("the listener cleans once a day, alerts when the folders stay over the size
   writeFlow("retention: { max_size_gb: 0.004 }");
   start("bad", { fail: true });
   start("bad2", { fail: true });
-  start("good");
+  expect(start("good").code).toBe(0);
   const first = await listen();
   await until("the cleanup and its alert", first, () => files("good") === null && first.out.includes("over max_size_gb"));
   // Failed runs never go early, so what is left is still over the limit.

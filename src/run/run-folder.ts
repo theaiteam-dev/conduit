@@ -90,12 +90,14 @@ export function openRunFolder(projectRoot: string, name: string): OpenedRunFolde
   }
 }
 
-/** The names in the project root's folder of run folders. Empty when there is none, or when it may not be used. */
+/** The names in the project root's folder of run folders. Empty when there is none, or when it may not or cannot be used. */
 export function listRunFolders(projectRoot: string): string[] {
   if (process.platform !== 'linux') return [];
   const fds: number[] = [];
   try {
     return openChain(projectRoot, RUNS_DIR, fds) === 'open' ? readdirSync(at(fds.at(-1)!, '.')).sort() : [];
+  } catch {
+    return [];
   } finally {
     for (const fd of fds) closeSync(fd);
   }
@@ -236,7 +238,7 @@ export function cleanRunFolder(
 
   /** Returns whether the entry went. */
   const visit = (dirFd: number, name: Buffer, path: string, keepAll: boolean, removable: boolean): boolean => {
-    const st = lstatAt(dirFd, name);
+    let st = lstatAt(dirFd, name);
     if (st === undefined) return true;
     const keepThis = keepAll || kept(path);
     if (st.isDirectory()) {
@@ -261,6 +263,7 @@ export function cleanRunFolder(
       const now = lstatAt(dirFd, name);
       if (now === undefined) return true;
       if (now.isDirectory()) throw new Error('it changed during the cleanup');
+      st = now;
       if (keepThis) return false;
     }
     if (keepThis) {

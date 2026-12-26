@@ -225,12 +225,14 @@ function readRunsByFolder(db: ConduitDB, projectRoot: string, real: Map<string, 
   return byFolder;
 }
 
+const recordedKind = (run: RunRecord): RetentionKind => (run.status === 'done' && run.outcome === 'complete' ? 'completed' : 'failed');
+
 /** Judge the folder named after `run` by the run itself and every other run in it: its subflow children. */
 function judgeFolder(deps: RetentionDeps, run: RunRecord, byFolder: RunsByFolder): FolderVerdict {
   const { db } = deps;
   const others = (byFolder.get(run.run_id) ?? []).filter((id) => id !== run.run_id).flatMap((id) => db.getRun(id) ?? []);
   let verdict: RunVerdict;
-  let limitKind: RetentionKind = run.status === 'done' && run.outcome === 'complete' ? 'completed' : 'failed';
+  let limitKind = recordedKind(run);
   try {
     verdict = judgeRun(deps, run);
     if ('kind' in verdict) {
@@ -382,13 +384,12 @@ export async function pruneRunFolders(
       if (cleanup !== null && cleanup.finishedAt === null && !dryRun) {
         deps.signal?.throwIfAborted();
         const report = finishIfFree(deps, projectRoot, run_id);
-        if (!('reason' in report) && report.left.count > 0) settle(result, { run, lastActiveAt: lastActivity(db, run_id) }, 'failed', report, false);
+        if (!('reason' in report) && report.left.count > 0) settle(result, { run, lastActiveAt: lastActivity(db, run_id) }, recordedKind(run), report, false);
       }
       continue;
     }
-    const lastActiveAt = lastActivity(db, run_id);
     if (opened.status === 'refused') {
-      keepRun({ run, lastActiveAt }, { reason: 'folder_refused', detail: opened.reason }, cleanup === null && isPastLimit(judgeFolder(deps, run, byFolder)));
+      keepRun({ run, lastActiveAt: lastActivity(db, run_id) }, { reason: 'folder_refused', detail: opened.reason }, cleanup === null && isPastLimit(judgeFolder(deps, run, byFolder)));
       continue;
     }
     const { folder } = opened;
@@ -401,6 +402,7 @@ export async function pruneRunFolders(
         const left = (deps.clean ?? cleanRunFolder)(folder, cleanup.keep, true);
         disk.add(left);
         if (cleanup.finishedAt !== null) continue;
+        const lastActiveAt = lastActivity(db, run_id);
         if (recorded === folder.path) unfinished.push({ run, lastActiveAt, left });
         else keepRun({ run, lastActiveAt }, elsewhere, true);
         continue;
@@ -430,10 +432,9 @@ export async function pruneRunFolders(
 
   for (const { run, lastActiveAt, left } of unfinished) {
     deps.signal?.throwIfAborted();
-    const kind: RetentionKind = run.status === 'done' && run.outcome === 'complete' ? 'completed' : 'failed';
     const report = dryRun ? left : finishIfFree(deps, projectRoot, run.run_id);
     if ('reason' in report) keepRun({ run, lastActiveAt }, report, true);
-    else settle(result, { run, lastActiveAt }, kind, { ...report, freedBytes: disk.remove(report) }, dryRun);
+    else settle(result, { run, lastActiveAt }, recordedKind(run), { ...report, freedBytes: disk.remove(report) }, dryRun);
   }
 
   const oldestFirst = (a: Candidate, b: Candidate): number => a.lastActiveAt - b.lastActiveAt;

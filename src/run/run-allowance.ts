@@ -84,8 +84,8 @@ export function trackDriveTime(
   const startedAt = now();
   // MAX: a clock set back must not return time already counted.
   const save = () => db.getStateDb().query(`
-    UPDATE runs SET driven_seconds = MAX(driven_seconds, ?), last_active_at = unixepoch() WHERE run_id = ? AND holder_pid = ?
-  `).run(before + now() - startedAt, runId, process.pid);
+    UPDATE runs SET driven_seconds = MAX(driven_seconds, ?), last_active_at = ? WHERE run_id = ? AND holder_pid = ?
+  `).run(before + now() - startedAt, Math.floor(now()), runId, process.pid);
   const trySave = () => {
     try { save(); } catch { /* The next save covers this one. */ }
   };

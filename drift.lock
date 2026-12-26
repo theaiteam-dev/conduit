@@ -228,12 +228,12 @@ sig = "b9df1d46ce1ee043"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/retention.ts#pruneRunFolders"
-sig = "3992dea0893a4c14"
+sig = "bf6ba6c2e428abb5"
 
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/run-allowance.ts#trackDriveTime"
-sig = "2326eda254707b84"
+sig = "8762caef9838212b"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -248,7 +248,7 @@ sig = "108aa1c5b5cb05d2"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/run-folder.ts#cleanRunFolder"
-sig = "31d0dc1c6541c820"
+sig = "cf1de27f6afbaa99"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -443,7 +443,7 @@ sig = "9bc82be06b4cfe6d"
 [[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/run/run-allowance.ts#trackDriveTime"
-sig = "2326eda254707b84"
+sig = "8762caef9838212b"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"

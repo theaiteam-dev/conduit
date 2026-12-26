@@ -219,6 +219,7 @@ function buildPasses(db: ConduitDB, runId: string, driven: boolean, now: number)
   if (!appendable.ok) return blocked(appendable.state, appendable.detail);
   // `conduit run --append-pass` refuses these two on its own.
   if (runId === DEFAULT_RUN_ID) return blocked('default_run', 'the default run cannot take passes; use --run-id');
+  // The stop protects work a resume would continue. A cleaned run has none left, and a pass starts afresh.
   if (!isRunCleaned(db, runId) && db.getStateDb().query('SELECT 1 FROM runs WHERE run_id = ? AND resume_stopped = 1').get(runId)) {
     return blocked('recovery_stopped', 'automatic recovery stopped; review the run before resuming manually');
   }
