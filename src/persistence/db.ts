@@ -15,6 +15,7 @@ import type { Card, Status } from '../types/kernel';
 import { withBusyRetry } from './busy-retry';
 import { openReadOnly } from './read-only';
 import type { RateLimitWindow, UsageBreakdown } from '../worker/harness-adapter';
+import type { CardStopCause } from '../run/stop-cause';
 
 // ---------------------------------------------------------------------------
 // Read-side trust boundary (finding #12)
@@ -83,7 +84,7 @@ export function parseColumn(cardId: string, column: string, raw: string): unknow
 // Schema version — stored as PRAGMA user_version on the state DB.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 
 export const DEFAULT_RUN_ID = 'default';
 
@@ -171,6 +172,9 @@ CREATE TABLE IF NOT EXISTS cards (
   -- release_at = now + child_stagger_seconds so planTick holds them until the
   -- first child has warmed the shared prompt-prefix cache.
   release_at   INTEGER,
+  -- v15 (issue #217): why the card is in scrap or held now, as a StopCause.
+  -- NULL when it is in neither, and on a card stopped before v15.
+  stop_cause_json TEXT,
   PRIMARY KEY (run_id, id)
 );
 
@@ -241,7 +245,10 @@ CREATE TABLE IF NOT EXISTS runs (
   flow_version INTEGER,
   resume_attempts INTEGER NOT NULL DEFAULT 0,
   resume_stopped INTEGER NOT NULL DEFAULT 0,
-  resume_claim TEXT
+  resume_claim TEXT,
+  -- v15 (issue #217): why the engine last stopped driving, as a StopCause.
+  -- NULL for a completed run, while a pass runs, and on a run last stopped before v15.
+  stop_cause_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS ingress_events (
@@ -407,6 +414,9 @@ CREATE TABLE IF NOT EXISTS card_log (
   return_to     TEXT,
   -- terminal fields
   reason        TEXT,
+  -- issue #217: the typed StopCause behind a terminal row. NULL on other rows
+  -- and on rows written before the column existed.
+  cause_json    TEXT,
   -- Idempotency key: a replayed append with the same (card,station,attempt,kind)
   -- is a no-op via INSERT OR IGNORE (NFR-3, FR-7).
   UNIQUE(run_id, card_id, station, attempt, kind)
@@ -571,7 +581,7 @@ export type CardLogEntryInput =
       findings: string[];
       returnTo: string | null;
     })
-  | (CardLogBase & { kind: 'terminal'; reason: string })
+  | (CardLogBase & { kind: 'terminal'; reason: string; cause: CardStopCause })
   /**
    * Issue #32: a station's skip_when matched. `reason` names the predicate and
    * the value read, e.g. `skip_when seed.no_test_needed == true matched (read true)`.
@@ -595,7 +605,7 @@ export type StoredCardLogEntry =
       findings: string[];
       returnTo: string | null;
     })
-  | (CardLogBase & { kind: 'terminal'; reason: string })
+  | (CardLogBase & { kind: 'terminal'; reason: string; /** Null: not recorded. */ cause: CardStopCause | null })
   /**
    * Issue #32: a station's skip_when matched. `reason` names the predicate and
    * the value read, e.g. `skip_when seed.no_test_needed == true matched (read true)`.
@@ -2451,6 +2461,7 @@ class ConduitDBImpl implements ConduitDB {
     let findingsJson: string | null = null;
     let returnTo: string | null = null;
     let reason: string | null = null;
+    let causeJson: string | null = null;
 
     if (kind === 'entered_lane') {
       sourceLane = safe.sourceLane as string;
@@ -2469,6 +2480,7 @@ class ConduitDBImpl implements ConduitDB {
       returnTo = (safe.returnTo as string | null) ?? null;
     } else if (kind === 'terminal' || kind === 'skip') {
       reason = safe.reason as string;
+      if (kind === 'terminal') causeJson = JSON.stringify(safe.cause);
     }
 
     // INSERT OR IGNORE implements idempotency: a duplicate (run_id,card,station,attempt,kind)
@@ -2479,12 +2491,12 @@ class ConduitDBImpl implements ConduitDB {
            (run_id, card_id, station, attempt, kind,
             source_lane, dest_lane, reason_class,
             verdict, findings_json, return_to,
-            reason)
+            reason, cause_json)
          VALUES
            ($run_id, $card_id, $station, $attempt, $kind,
             $source_lane, $dest_lane, $reason_class,
             $verdict, $findings_json, $return_to,
-            $reason)`,
+            $reason, $cause_json)`,
       )
       .run({
         $run_id: entry.runId ?? DEFAULT_RUN_ID,
@@ -2499,6 +2511,7 @@ class ConduitDBImpl implements ConduitDB {
         $findings_json: findingsJson,
         $return_to: returnTo,
         $reason: reason,
+        $cause_json: causeJson,
       });
   }
 
@@ -2508,7 +2521,7 @@ class ConduitDBImpl implements ConduitDB {
         `SELECT run_id, card_id, station, attempt, kind,
                 source_lane, dest_lane, reason_class,
                 verdict, findings_json, return_to,
-                reason
+                reason, cause_json
          FROM card_log
          WHERE card_id = $card_id
          ORDER BY id ASC`,
@@ -2526,6 +2539,7 @@ class ConduitDBImpl implements ConduitDB {
         findings_json: string | null;
         return_to: string | null;
         reason: string | null;
+        cause_json: string | null;
       }[];
 
     return rows.map((row): StoredCardLogEntry => {
@@ -2565,6 +2579,8 @@ class ConduitDBImpl implements ConduitDB {
           ...base,
           kind: 'terminal',
           reason: row.reason ?? '',
+          cause:
+            row.cause_json === null ? null : (parseColumn(row.card_id, 'cause_json', row.cause_json) as CardStopCause),
         };
       }
 
@@ -2588,7 +2604,7 @@ class ConduitDBImpl implements ConduitDB {
         `SELECT run_id, card_id, station, attempt, kind,
                 source_lane, dest_lane, reason_class,
                 verdict, findings_json, return_to,
-                reason
+                reason, cause_json
          FROM card_log
          WHERE run_id = $run_id${cardFilter(cardId)}
          ORDER BY id ASC`,
@@ -2606,6 +2622,7 @@ class ConduitDBImpl implements ConduitDB {
         findings_json: string | null;
         return_to: string | null;
         reason: string | null;
+        cause_json: string | null;
       }[];
 
     return rows.map((row): StoredCardLogEntry => {
@@ -2645,6 +2662,8 @@ class ConduitDBImpl implements ConduitDB {
           ...base,
           kind: 'terminal',
           reason: row.reason ?? '',
+          cause:
+            row.cause_json === null ? null : (parseColumn(row.card_id, 'cause_json', row.cause_json) as CardStopCause),
         };
       }
 
@@ -2974,7 +2993,7 @@ export function openConduitDB({
     needsV12ToV13Migration = true;
   } else if (user_version === 12) {
     needsV12ToV13Migration = true;
-  } else if (user_version !== 13 && user_version !== SCHEMA_VERSION) {
+  } else if (user_version !== 13 && user_version !== 14 && user_version !== SCHEMA_VERSION) {
     stateDb.close();
     throw new SchemaMismatchError(stateSchemaMismatchMessage(stateDbPath, user_version));
   }
@@ -3308,6 +3327,18 @@ export function openConduitDB({
         if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
       }
     }
+  }
+
+  if (user_version >= 2 && user_version < 15) {
+    // v15 (issue #217): the typed stop causes. Nullable, no backfill: NULL means "not recorded".
+    for (const table of ['cards', 'runs']) {
+      if (!tableExists(table) || colExists(table, 'stop_cause_json')) continue;
+      try {
+        stateDb.exec(`ALTER TABLE ${table} ADD COLUMN stop_cause_json TEXT`);
+      } catch (err) {
+        if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
+      }
+    }
     // The only stamp on the migration ladder. Every migratable DB passes through this branch, and stamping in an
     // earlier branch would mark the DB current before the later migrations ran, so an interrupted upgrade would
     // never be retried.
@@ -3529,6 +3560,15 @@ export function openConduitDB({
       journalDb.exec('ALTER TABLE card_log_v6 RENAME TO card_log');
       journalDb.exec('CREATE INDEX IF NOT EXISTS idx_card_log_card ON card_log(card_id)');
     }
+  }
+
+  // (c) card_log — issue #217 ADDITIVE ALTER: the typed cause of a terminal
+  // row. After (b), whose recreated table lacks it. Nullable, no backfill.
+  try {
+    journalDb.exec('ALTER TABLE card_log ADD COLUMN cause_json TEXT');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.includes('duplicate column name') && !msg.includes('no such table')) throw err;
   }
 
   // Always run JOURNAL_DDL — every statement is CREATE TABLE/INDEX IF NOT EXISTS,

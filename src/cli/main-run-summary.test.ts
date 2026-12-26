@@ -20,6 +20,7 @@ import { DEFAULT_RUN_ID, openConduitDB, type ConduitDB } from '../persistence/db
 import type { ModelAdapter } from '../worker/adapter';
 import { ensureCheckpointSchema } from '../checkpoint/checkpoint';
 import { main, buildHaltedRunSummary, type CliDeps, type CliIO, type RunEngineArgs } from './main';
+import { cardStop } from '../run/stop-cause';
 
 function makeIO(): CliIO & { lines: string[]; errors: string[] } {
   const lines: string[] = [];
@@ -115,6 +116,7 @@ describe('cmdRun halted-run summary (the original silent deterministic-failure w
           station: 'ideate',
           attempt: 3,
           reason: 'per-card rework cap exceeded',
+          cause: cardStop('kernel_error', {}, 'per-card rework cap exceeded'),
         });
       };
 
@@ -204,6 +206,7 @@ describe('buildHaltedRunSummary (the original silent deterministic-failure work)
       station: 'review',
       attempt: 2,
       reason: 'gate rejected twice',
+      cause: cardStop('kernel_error', {}, 'gate rejected twice'),
     });
 
     const lines = buildHaltedRunSummary(db, DEFAULT_RUN_ID);

@@ -21,6 +21,7 @@ import { resolveInputPath, SEED_INPUT } from '../flow/resolve-input';
 import { runTransformStation, coerciveParse, type OutputSchema, type TransformResult } from '../worker/transform';
 import type { HarnessAdapter, HarnessResult, MountedInput, UsageReport } from '../worker/harness-adapter';
 import type { HarnessEventSink } from '../worker/harness-events';
+import { redactEnvSecrets } from '../run/stop-cause';
 import { usageFromThrow } from '../worker/harness-adapter';
 import { HARNESS_GATE_HOLD_CODE, type HarnessToolGate } from '../worker/harness-gate';
 
@@ -477,11 +478,11 @@ export async function runHarnessGateCheck(config: HarnessGateConfig): Promise<Ga
       usage: usageFromThrow(err) ?? { unknown: true },
     };
     if ((err as { code?: string }).code === HARNESS_GATE_HOLD_CODE) {
-      return { action: 'hold', reason: (err as Error).message || String(err), criticUsage: failedUsage };
+      return { action: 'hold', reason: redactEnvSecrets((err as Error).message || String(err)), criticUsage: failedUsage };
     }
     return {
       action: 'scrapped',
-      reason: `harness-critic-invoke-failed: ${(err as Error).message ?? String(err)}`,
+      reason: `harness-critic-invoke-failed: ${redactEnvSecrets((err as Error).message ?? String(err))}`,
       criticUsage: failedUsage,
     };
   }

@@ -23,6 +23,7 @@ import type { ModelAdapter } from '../worker/adapter';
 import { createHarnessRegistry, type HarnessAdapter } from '../worker/harness-adapter';
 import { runExecutor } from '../controller/executor';
 import { main, type CliDeps, type CliIO, type RunEngineArgs } from './main';
+import { cardStop } from '../run/stop-cause';
 
 // ---------------------------------------------------------------------------
 // IO capture + stub adapter
@@ -244,8 +245,8 @@ describe('#4 journal --run scoping', () => {
   });
 
   it('inspect --run scopes the card_log too', async () => {
-    db.appendCardLog({ runId: 'run-A', cardId: 'c1', station: 's', attempt: 0, kind: 'terminal', reason: 'scrap-A' });
-    db.appendCardLog({ runId: 'run-B', cardId: 'c1', station: 's', attempt: 0, kind: 'terminal', reason: 'scrap-B' });
+    db.appendCardLog({ runId: 'run-A', cardId: 'c1', station: 's', attempt: 0, kind: 'terminal', reason: 'scrap-A', cause: cardStop('kernel_error', {}, 'scrap-A') });
+    db.appendCardLog({ runId: 'run-B', cardId: 'c1', station: 's', attempt: 0, kind: 'terminal', reason: 'scrap-B', cause: cardStop('kernel_error', {}, 'scrap-B') });
     await main(['journal', 'inspect', 'c1', '--run', 'run-A'], makeDeps());
     const out = io.lines.join('\n');
     expect(out).toContain('scrap-A');

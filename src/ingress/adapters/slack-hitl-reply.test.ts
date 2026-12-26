@@ -16,6 +16,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { openConduitDB, type ConduitDB, DEFAULT_RUN_ID } from '../../persistence/db';
 import { getRecordedHitlSelection, applyHitlReply } from '../../channels/slack';
 import { routeHitlThreadReply, processSlackInteractive, resumeAfterHitlReply } from './slack-events';
+import { cardStop } from '../../run/stop-cause';
 
 const RUN = DEFAULT_RUN_ID;
 const CARD = 'root';
@@ -48,6 +49,7 @@ beforeEach(() => {
     station: STATION,
     attempt: 0,
     reason: CORRELATION,
+    cause: cardStop('awaiting_human', { correlation_id: CORRELATION }, CORRELATION),
   });
   // ... and the ask's thread address journaled (the original HITL reply-and-resume work FR-3b).
   db.appendJournalSpan({
@@ -158,7 +160,7 @@ describe('routeHitlThreadReply — multiple asks on one thread root (Fix 4)', as
       wave: 0,
       owned_paths: [],
     });
-    db.appendCardLog({ runId: RUN, kind: 'terminal', cardId: CARD2, station: STATION, attempt: 0, reason: CORRELATION2 });
+    db.appendCardLog({ runId: RUN, kind: 'terminal', cardId: CARD2, station: STATION, attempt: 0, reason: CORRELATION2, cause: cardStop('awaiting_human', { correlation_id: CORRELATION2 }, CORRELATION2) });
     db.appendJournalSpan({
       runId: RUN,
       cardId: CARD2,

@@ -41,6 +41,17 @@ historical context, not public releases or public repository history.
   read-only and accept `--flow <flow id> --run-key <part>` in place of `--run`.
   [`docs/run-json.md`](./docs/run-json.md) documents every field and the
   versioning rule.
+- Runs and cards record why they stopped as a typed cause
+  ([#217](https://github.com/theaiteam-dev/conduit/issues/217),
+  [#208](https://github.com/theaiteam-dev/conduit/issues/208)): a `code`, a
+  `detail` and a `message`. `run status --json` has `cause` on the run and on
+  each stopped card, `run export` has it on `card_log` rows and on the spans of
+  retried attempts, and the text form of `run status` names it for a halted run.
+  A deterministic command killed for its timeout now differs from one that
+  exited 137 by itself. [`docs/run-json.md`](./docs/run-json.md#stop-causes)
+  lists every code. The state database moves to schema version 15, so an older
+  binary refuses it. Stops from before the upgrade have no
+  recorded cause.
 - `output_schema` can describe lists: `type: array` with `items`, `min_items`,
   `max_items`, `unique` and `item_min_length`. String fields accept
   `min_length`. Transform stations, harness stations and `StructuredOutput` on
@@ -61,6 +72,11 @@ historical context, not public releases or public repository history.
 
 ### Changed
 
+- Values of credential environment variables are replaced with `[REDACTED]` in
+  stop causes, in the reasons of stopped cards and in the harness error messages
+  that the state and journal databases keep (#217).
+- `conduit resume` of a run whose engine throws now records the run as halted.
+  Before, a run whose last driver had been killed kept reading `running` (#217).
 - The engine image runs `tini` as PID 1, which starts the kernel
   ([#233](https://github.com/theaiteam-dev/conduit/issues/233)). Before, `bun`
   was PID 1 and did not collect processes that stations or health checks left

@@ -330,7 +330,7 @@ describe('WI-565 AC1/AC6 — harness dispatch, invocation, output collection', (
       runExecutor({
         db, flow, now: SECONDS(1000), adapter: makeThrowingModel(), io, harnessRegistry: registry,
       } as RunEngineArgs),
-    ).resolves.toBeUndefined();
+    ).resolves.toBeNull();
     expect(getCard(db)?.lane).toBe('done');
   });
 });

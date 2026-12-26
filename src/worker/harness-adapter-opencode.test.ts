@@ -1458,6 +1458,26 @@ describe('opencode adapter: failures', () => {
     expect((o.error?.usage as KnownUsage).tokens).toBe(1000);
   });
 
+  it('masks a credential that the cut of the output tail would split (issue #217)', async () => {
+    process.env.TAIL_TEST_API_KEY = 'sk-live-0123456789abcdef';
+    try {
+      let handlers: Parameters<ContainedSpawn>[1] | undefined;
+      const fake = fakeOpenCode((s) => {
+        handlers!.onStderr(`sk-live-0123456789abcdef${'.'.repeat(290)}`);
+        s.exit(2);
+      });
+      const spawn: ContainedSpawn = (...args) => {
+        handlers = args[1];
+        return fake.spawn(...args);
+      };
+      const err = await adapterWith({ spawn }).invoke(invocation({ gate: allowAll })).then(() => undefined, (e: Error) => e);
+      expect(err?.message).toContain('.'.repeat(290));
+      expect(err?.message).not.toContain('abcdef');
+    } finally {
+      delete process.env.TAIL_TEST_API_KEY;
+    }
+  });
+
   it('reports an event stream that ends before idle as a nonzero exit', async () => {
     const o = await run((s) => {
       s.mark('ended');

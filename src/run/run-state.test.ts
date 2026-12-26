@@ -28,6 +28,7 @@ import {
 } from './run-state';
 import { registerRun } from './run-registry';
 import type { Card } from '../types/kernel';
+import { cardStop } from './stop-cause';
 
 let db: ConduitDB;
 
@@ -95,6 +96,7 @@ function holdCard(card: Card, reason: string): void {
     attempt: card.attempt,
     kind: 'terminal',
     reason,
+    cause: cardStop('kernel_error', {}, reason),
   });
 }
 
@@ -582,7 +584,7 @@ describe('getRunState — parked (issue #7)', () => {
     db.insertRun({ run_id: 'r', flow: '/flows/vertical.yaml', input_fingerprint: 'fp', status: 'halted', outcome: 'parked' });
     db.insertCard(makeCard('r', 'c1'));
     parkCard(makeCard('r', 'c1'), 1300);
-    expect(getRunState(db, 'r', 1300)).toEqual({ status: 'halted', unfinished: 1, flow: '/flows/vertical.yaml' });
+    expect(getRunState(db, 'r', 1300)).toEqual({ status: 'halted', unfinished: 1, flow: '/flows/vertical.yaml', cause: null });
   });
 
   it('reports running, not parked, when a live process holds the lease ahead of the gate (#88)', () => {
@@ -641,7 +643,7 @@ describe('getRunState — halted with unfinished cards (issue #83)', () => {
     const done = makeCard('r', 'c2');
     db.insertCard(done);
     terminalCard(done, 'done');
-    expect(getRunState(db, 'r')).toEqual({ status: 'halted', unfinished: 1, flow: FLOW });
+    expect(getRunState(db, 'r')).toEqual({ status: 'halted', unfinished: 1, flow: FLOW, cause: null });
   });
 
   it('counts every unfinished card, including ones waiting on others', () => {
@@ -649,7 +651,7 @@ describe('getRunState — halted with unfinished cards (issue #83)', () => {
     db.insertCard(makeCard('r', 'c1', { status: 'ready' }));
     db.insertCard(makeCard('r', 'c2', { status: 'waiting' }));
     db.insertCard(makeCard('r', 'c3', { status: 'awaiting_children' }));
-    expect(getRunState(db, 'r')).toEqual({ status: 'halted', unfinished: 3, flow: FLOW });
+    expect(getRunState(db, 'r')).toEqual({ status: 'halted', unfinished: 3, flow: FLOW, cause: null });
   });
 
   it('reports halted when the recorded lease holder is dead', () => {
@@ -693,7 +695,9 @@ describe('getRunState — halted with unfinished cards (issue #83)', () => {
     seedRun('r');
     holdLease('r', 4242);
     db.insertCard(makeCard('r', 'c1', { status: 'working' }));
-    expect(getRunState(db, 'r', 1000, { isPidAlive: () => false })).toEqual({ status: 'halted', unfinished: 1, flow: 'studio' });
+    expect(getRunState(db, 'r', 1000, { isPidAlive: () => false })).toEqual({
+      status: 'halted', unfinished: 1, flow: 'studio', cause: expect.objectContaining({ code: 'driver_died' }),
+    });
   });
 
   it('reports running while the driver of a run recorded running is alive', () => {
@@ -714,7 +718,9 @@ describe('getRunState — halted with unfinished cards (issue #83)', () => {
     holdLease('r', 4242, 5_000);
     db.insertCard(makeCard('r', 'c1', { status: 'working' }));
     const reused = { isPidAlive: () => true, processStartTime: () => 9_999 };
-    expect(getRunState(db, 'r', 1000, reused)).toEqual({ status: 'halted', unfinished: 1, flow: 'studio' });
+    expect(getRunState(db, 'r', 1000, reused)).toEqual({
+      status: 'halted', unfinished: 1, flow: 'studio', cause: expect.objectContaining({ code: 'driver_died' }),
+    });
   });
 
   it('reports running when the holder pid is alive with the start time the lease recorded', () => {
@@ -732,7 +738,9 @@ describe('getRunState — halted with unfinished cards (issue #83)', () => {
     const created = registerRun(db, 'r', 'studio', 'fp-r', undefined, { pid: 4242, acquiredAt: 1, startTime: 5_000 });
     expect(created.kind).toBe('created');
     db.insertCard(makeCard('r', 'c1', { status: 'ready' }));
-    expect(getRunState(db, 'r', 1000, { isPidAlive: () => false })).toEqual({ status: 'halted', unfinished: 1, flow: 'studio' });
+    expect(getRunState(db, 'r', 1000, { isPidAlive: () => false })).toEqual({
+      status: 'halted', unfinished: 1, flow: 'studio', cause: expect.objectContaining({ code: 'driver_died' }),
+    });
   });
 });
 
@@ -811,13 +819,13 @@ describe('formatLaunchFailedRun: what the operator needs after a failed launch',
 
 describe('formatHaltedRun — what the operator needs to continue a halt', () => {
   it('names the unfinished cards and the exact resume command', () => {
-    const line = formatHaltedRun('job-7', '/flows/research.yaml', 2);
+    const line = formatHaltedRun('job-7', { status: 'halted', flow: '/flows/research.yaml', unfinished: 2, cause: null });
     expect(line).toContain('halted with 2 unfinished cards');
     expect(line).toContain('resume with: conduit resume /flows/research.yaml --run job-7');
   });
 
   it('uses the singular for one card and quotes a flow path with spaces', () => {
-    const line = formatHaltedRun('job-7', '/home/me/My Flows/f.yaml', 1);
+    const line = formatHaltedRun('job-7', { status: 'halted', flow: '/home/me/My Flows/f.yaml', unfinished: 1, cause: null });
     expect(line).toContain('halted with 1 unfinished card;');
     expect(line).toContain(`conduit resume '/home/me/My Flows/f.yaml' --run job-7`);
   });

@@ -116,6 +116,9 @@ export type TransformResult<T> =
       validationError?: string;
     };
 
+/** A model call that gave no usable output. */
+export type TransformScrap = Extract<TransformResult<unknown>, { status: 'scrapped' }>;
+
 // ---------------------------------------------------------------------------
 // Coercive parsing (SPEC §7)
 // ---------------------------------------------------------------------------

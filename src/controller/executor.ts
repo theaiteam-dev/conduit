@@ -62,10 +62,13 @@ import { resolveContainment } from '../worker/cgroup-containment';
 import { checkKeepSwitchCapabilities, prepareRunAsCall, readRunAsOutput, RUN_AS_FAILED_CODE, SWITCH_CAPS_KEEP, type RunAsSpec } from '../worker/run-as';
 import { attemptClaim, beginWork, renewLease, reconcile } from '../dispatch/claim';
 import { checkCommandAllowed, runDeterministic, deterministicCardEnv, type DeterministicResult } from '../worker/deterministic';
-import { runTransformStation, coerciveParse, computeFindingsHash } from '../worker/transform';
+import { runTransformStation, coerciveParse, computeFindingsHash, type TransformScrap } from '../worker/transform';
 import type {
   HarnessRegistry, MountedInput, HarnessResult, KnownUsage, UsageBreakdown, RateLimitSnapshot,
 } from '../worker/harness-adapter';
+import {
+  afterAttempts, cardStop, parseStopCause, redactEnvSecrets, runStop, safeErrorText, type CardStopCause, type RunStopCause,
+} from '../run/stop-cause';
 import { usageFromThrow, resolveHarnessAgent, DEFAULT_HARNESS_TIMEOUT_MS } from '../worker/harness-adapter';
 import { HARNESS_GATE_HOLD_CODE, createHarnessToolGate } from '../worker/harness-gate';
 import { stampHarnessEvents } from '../worker/harness-events';
@@ -115,7 +118,7 @@ import {
   weightedModelResponseTokens,
   weightedUsageTokens,
 } from '../control/token-weights';
-import { formatReleaseAt, soonestRateLimitGate } from '../run/run-state';
+import { formatReleaseAt, getRunParkedRelease, soonestRateLimitGate } from '../run/run-state';
 import type { WorkerSlot } from '../control/watchdog';
 import { transition } from '../statemachine/transitions';
 import type { FsmState, TransitionContext } from '../statemachine/transitions';
@@ -124,7 +127,7 @@ import type { ArchitectProposal, FanInPolicy, FanInState } from '../dag/expand';
 import { runRankCheck, decideFromCandidates, parseCandidatesArtifact, type RankDecision } from '../quality/rank';
 import { aggregateByWave, checkWaveBudget, countGateReworks, decideExecutionRetry } from '../quality/rework';
 import { allSettledOrThrow } from './settle-all';
-import type { CardUsage, BudgetCaps } from '../quality/rework';
+import type { BudgetUsage, CardUsage, BudgetCaps } from '../quality/rework';
 import {
   egressSend,
   egressSendFile,
@@ -390,8 +393,12 @@ function slotKey(cardId: string, station: string): string {
  * handler (`handlerNow`, an async IPC callback) and the `trackingAdapter` call
  * wrapper (WI-33: stamps `lastAdapterActivityAt` when a synchronous model call
  * completes, since that call can itself run long past the tick's `currentNow`).
+ *
+ * Returns why the run stopped, or null when every card is at `done`. The CLI
+ * stores it on the runs row (issue #217). The loop has no `break`: each exit
+ * returns its cause, so a new exit without one does not compile.
  */
-export async function runExecutor(args: RunEngineArgs): Promise<void> {
+export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | null> {
   const {
     db,
     flow,
@@ -486,12 +493,14 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
   // cache weights. Keep each caller's balance in its own units.
   const callers = (args.callerBudgets ?? []).map(({ limit, weights }) => {
     const deducted = new Map<string, number>();
-    return { weights, deducted, left: limit - runBudgetTokens(db, runId, weights, deducted) };
+    return { limit, weights, deducted, left: limit - runBudgetTokens(db, runId, weights, deducted) };
   });
-  if (callers.some(c => c.left <= 0)) {
+  const spentCaller = callers.find(c => c.left <= 0);
+  if (spentCaller !== undefined) {
+    const message = 'andon: caller token budget exhausted';
     args.onHalt?.('budget');
-    io.err('andon: caller token budget exhausted');
-    return;
+    io.err(message);
+    return runStop('budget_exceeded', { budget: 'tokens', limit: spentCaller.limit, used: spentCaller.limit - spentCaller.left }, message);
   }
   const getTokensSpent = () => callers.some(c => c.left <= 0) ? Infinity : tokensSpent;
   const runSubflow: SubflowSeam | undefined = callers.length && args.runSubflow ? async invocation => {
@@ -519,7 +528,24 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
   // see the trackingAdapter wrapper below and the liveness-check call site.
   let lastAdapterActivityAt = runStartedAt;
   let halted = false;
-  let andonTripped = false;
+  /**
+   * The cause for a tripped consumption andon. A run that is only waiting for a
+   * provider's reset parked: the budget bounded the wait and nothing failed.
+   */
+  const consumptionStop = (budget: 'tokens' | 'wall_clock', currentNow: number): RunStopCause => {
+    // The tick's time is from before its calls, and a gate can have passed since.
+    const stoppedAt = now();
+    const message = consumptionHaltMessage(budget, soonestRateLimitGate(db, runId, stoppedAt));
+    const parked = getRunParkedRelease(db, runId, stoppedAt);
+    if (parked !== null) return runStop('rate_limited', { release_at: formatReleaseAt(parked.releaseAt), budget }, message);
+    if (budget === 'wall_clock') {
+      return runStop('budget_exceeded', { budget, limit: wallClockSeconds, used: currentNow - runStartedAt }, message);
+    }
+    const caller = callers.find(c => c.left <= 0);
+    return caller === undefined
+      ? runStop('budget_exceeded', { budget, limit: maxTokens, used: tokensSpent }, message)
+      : runStop('budget_exceeded', { budget, limit: caller.limit, used: caller.limit - caller.left }, message);
+  };
   // A station's andon trip only ends the tick; it never prints. The consumption
   // check after the action batch reads the same tokensSpent and currentNow, so
   // it trips too and prints the one andon line, with the drain and rate-limit
@@ -754,7 +780,8 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
 
           if (!fsmResult.ok) {
             escalateToHold(stateDb, db, msg.cardId, msg.station, card,
-              `FSM illegal_transition on INTEGRITY_PASS for pool station '${msg.station}'`, io.err, runId);
+              cardStop('kernel_error', {},
+                `FSM illegal_transition on INTEGRITY_PASS for pool station '${msg.station}'`), io.err, runId);
             return;
           }
 
@@ -777,7 +804,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
           );
 
           advanceCard(stateDb, db, msg.cardId, msg.station, card.lane, card.attempt,
-            nextState.lane, resolvedStatus, 0, undefined, runId);
+            nextState.lane, resolvedStatus, 0, runId);
 
           workerHandles.delete(slotKey(msg.cardId, msg.station));
           lastLaneChangeAt = handlerNow;
@@ -801,6 +828,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
               ...(msg.failure?.timedOut !== undefined && { timedOut: msg.failure.timedOut }),
             },
             maxExecutionAttempts,
+            stationTimeoutSeconds(flow, msg.station),
           );
           workerHandles.delete(slotKey(msg.cardId, msg.station));
           lastLaneChangeAt = handlerNow;
@@ -822,18 +850,27 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
             const rejectResult = transition(fsmState, { type: 'QC_REJECT', returnTo: card.lane }, ctx);
             if (!rejectResult.ok) {
               escalateToHold(stateDb, db, msg.cardId, msg.station, card,
-                `FSM illegal_transition on pool QC_REJECT for station '${msg.station}'`, io.err, runId);
+                cardStop('kernel_error', {},
+                  `FSM illegal_transition on pool QC_REJECT for station '${msg.station}'`), io.err, runId);
             } else {
               const rejectNext = rejectResult.next;
               const reworkDelta = rejectNext.reworkCount - fsmState.reworkCount;
               const isTerminal = terminalLanes.has(rejectNext.lane);
-              advanceCard(stateDb, db, msg.cardId, msg.station, card.lane, card.attempt,
-                rejectNext.lane, isTerminal ? 'complete' : rejectNext.status, reworkDelta,
-                `worker outcome: ${msg.outcome}`, runId);
+              if (rejectNext.lane === 'scrap') {
+                const reason = `worker outcome: ${msg.outcome}`;
+                scrapCardDirect(stateDb, db, msg.cardId, msg.station, card, reason,
+                  cardStop('rework_cap', { gate: msg.station, cap: ctx.reworkCap }, reason), runId, reworkDelta);
+              } else {
+                advanceCard(stateDb, db, msg.cardId, msg.station, card.lane, card.attempt,
+                  rejectNext.lane, isTerminal ? 'complete' : rejectNext.status, reworkDelta, runId);
+              }
             }
           } else {
-            // Direct 'scrap' signal from the worker.
-            scrapCardDirect(stateDb, db, msg.cardId, msg.station, card, `worker outcome: ${msg.outcome}`, runId);
+            // Direct 'scrap' signal from the worker, which sends it only when it
+            // cannot use the kernel's cgroup and so ran nothing (issue #244).
+            scrapCardDirect(stateDb, db, msg.cardId, msg.station, card, `worker outcome: ${msg.outcome}`,
+              cardStop('setup_failed', { what: 'worker' },
+                `the worker of station '${msg.station}' could not use the engine's cgroup, so it did not run the command`), runId);
           }
           workerHandles.delete(slotKey(msg.cardId, msg.station));
           lastLaneChangeAt = handlerNow;
@@ -847,7 +884,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
   }
 
   // ── Main control loop ─────────────────────────────────────────────────────
-  while (!halted) {
+  for (;;) {
     // Call now() ONCE per iteration — injected clocks advance on each call.
     const currentNow = now();
 
@@ -905,6 +942,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
       .prepare("SELECT COUNT(*) AS n FROM cards WHERE run_id = $runId AND status = 'held'")
       .get({ $runId: runId }) as { n: number };
     const hasHoldAwaitingHuman = heldCount > 0;
+    const seenWaiting = hasHoldAwaitingHuman ? awaitingHumanCards(stateDb, runId) : null;
 
     // True iff at least one 'ready' card sits on a station that is already at its
     // WIP cap. Compute per-station active-worker counts and compare to wipCaps for
@@ -957,10 +995,9 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
       { noProgressSeconds },
     );
     if (livenessAlert.tripped) {
-      io.err(
-        `watchdog: liveness stall — ${livenessAlert.detail ?? 'no progress and no active workers'}`,
-      );
-      break;
+      const message = `watchdog: liveness stall — ${livenessAlert.detail}`;
+      io.err(message);
+      return runStop('stalled', { blocking_reason: livenessAlert.blockingReason }, message);
     }
 
     // ── Per-wave (subtree) budget — guard #4's wave scope (SPEC §6/§8) ─────
@@ -972,7 +1009,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
       for (const [parentId, usage] of byWave) {
         const decision = checkWaveBudget(parentId, usage, waveCaps);
         if (decision.action === 'scrap_subtree') {
-          const scrapped = scrapWaveSubtree(db, stateDb, runId, parentId, [...terminalLanes], io);
+          const scrapped = scrapWaveSubtree(db, stateDb, runId, parentId, [...terminalLanes], io, waveBudgetStop(parentId, usage, waveCaps));
           if (scrapped > 0) lastLaneChangeAt = currentNow; // progress: cards moved to scrap
         }
       }
@@ -998,6 +1035,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
       // station = card.lane (the station the card was at when escalated).
       // Journal-first: same phantom-safe ordering as advanceCard.
       const heldCard = db.getCard(runId, esc.cardId);
+      const cause = cardStop('kernel_error', {}, esc.detail);
       if (heldCard) {
         db.appendCardLog({
           runId,
@@ -1016,11 +1054,14 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
           station: heldCard.lane,
           attempt: heldCard.attempt,
           reason: esc.detail,
+          cause,
         });
       }
 
       // Freeze the card in 'held' status (NEEDS_JUDGMENT — lane unchanged).
-      stateDb.prepare("UPDATE cards SET status = 'held' WHERE run_id = $runId AND id = $id").run({ $runId: runId, $id: esc.cardId });
+      stateDb
+        .prepare("UPDATE cards SET status = 'held', stop_cause_json = $cause WHERE run_id = $runId AND id = $id")
+        .run({ $cause: JSON.stringify(cause), $runId: runId, $id: esc.cardId });
     }
 
     // ── Terminal check (nothing left to dispatch or execute) ──────────────
@@ -1062,7 +1103,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
       const { n: nonTerminalCount } = stateDb
         .prepare(`SELECT COUNT(*) AS n FROM cards WHERE run_id = $runId AND lane NOT IN (${terminalPlaceholders})`)
         .get({ $runId: runId, ...terminalParams }) as { n: number };
-      if (nonTerminalCount === 0) break; // All cards at terminal lanes.
+      if (nonTerminalCount === 0) return finishedStop(stateDb, runId); // All cards at terminal lanes.
 
       // Pool mode: the planner is dry, but real workers may still be in flight
       // (their cards sit claimed/working, which the stuck-diagnostic below would
@@ -1117,13 +1158,10 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
           { wallClockSeconds, maxTokens },
         );
         if (gateAndon.tripped) {
-          if (!andonTripped) {
-            andonTripped = true;
-            args.onHalt?.('budget');
-            io.err(consumptionHaltMessage(gateAndon.reason, soonestRateLimitGate(db, runId, currentNow)));
-          }
-          halted = true;
-          break;
+          const stop = consumptionStop(gateAndon.reason, currentNow);
+          args.onHalt?.('budget');
+          io.err(stop.message);
+          return stop;
         }
         const deadline = runStartedAt + wallClockSeconds;
         const wakeAt = Number.isFinite(deadline) ? Math.min(releaseGate.soonest, deadline) : releaseGate.soonest;
@@ -1144,20 +1182,27 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
           `SELECT COUNT(*) AS n FROM cards WHERE run_id = $runId AND lane NOT IN (${terminalPlaceholders}) AND status <> 'held'`,
         )
         .get({ $runId: runId, ...terminalParams }) as { n: number };
-      if (stuckCount > 0) {
-        io.err(
-          `stall: ${stuckCount} card(s) are stuck in non-terminal lanes with no available action — run is halting. ` +
-            `Inspect each card with: conduit journal inspect <cardId>`,
-        );
-      }
+      const stallMessage =
+        `stall: ${stuckCount} card(s) are stuck in non-terminal lanes with no available action — run is halting. ` +
+        `Inspect each card with: conduit journal inspect <cardId>`;
+      if (stuckCount > 0) io.err(stallMessage);
       // A late reply can already have changed the card to ready. Use the
       // hold observed before the final poll, not the card state at exit.
-      if (hasHoldAwaitingHuman && !andonTripped) args.onHalt?.('hitl');
+      if (hasHoldAwaitingHuman) args.onHalt?.('hitl');
       // Exit the loop regardless: either all remaining cards are intentionally held
       // (clean exit) or we just surfaced the stall diagnostic (loud halt). There is
       // no next iteration that could make progress — breaking here avoids a busy-spin
       // for the full noProgressSeconds window before the liveness watchdog would trip.
-      break;
+      // A reply that lands now has made its card ready. The run still stops
+      // because of the wait this tick saw.
+      const waiting = awaitingHumanCards(stateDb, runId)
+        ?? (seenWaiting?.some((id) => db.getCard(runId, id)?.status === 'ready') ? seenWaiting : null);
+      if (waiting !== null) {
+        return runStop('awaiting_human', { card_ids: waiting }, `${waiting.length} card(s) wait for a person's choice`);
+      }
+      return stuckCount > 0
+        ? runStop('stalled', { blocking_reason: hasHoldAwaitingHuman ? 'hold_awaiting_human' : 'no_legal_action' }, stallMessage)
+        : finishedStop(stateDb, runId);
     }
 
     // ── Execute planned actions ───────────────────────────────────────────
@@ -1387,7 +1432,8 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
           if (card && card.status !== 'held') {
             escalateToHold(
               stateDb, db, action.cardId, action.station, card,
-              `cannot send the work of station '${action.station}' to a worker: ${checked.error}`,
+              cardStop('setup_failed', { what: 'worker' },
+                `cannot send the work of station '${action.station}' to a worker: ${checked.error}`),
               io.err, runId,
             );
             lastLaneChangeAt = currentNow;
@@ -1462,9 +1508,10 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
           if (failedCard && failedCard.status !== 'held') {
             escalateToHold(
               stateDb, db, action.cardId, action.station, failedCard,
-              `worker spawn/IPC failed at station '${action.station}': ` +
-                `${spawnErr instanceof Error ? spawnErr.message : String(spawnErr)} — ` +
-                `card held for human reconciliation (likely an environment limit, e.g. process/file-descriptor exhaustion)`,
+              cardStop('worker_spawn_failed', {},
+                `worker spawn/IPC failed at station '${action.station}': ` +
+                  `${spawnErr instanceof Error ? spawnErr.message : String(spawnErr)} — ` +
+                  `card held for human reconciliation (likely an environment limit, e.g. process/file-descriptor exhaustion)`),
               io.err,
               runId,
             );
@@ -1487,7 +1534,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
           for (const [parentId, usage] of byWave) {
             const decision = checkWaveBudget(parentId, usage, waveCaps);
             if (decision.action === 'scrap_subtree') {
-              const scrapped = scrapWaveSubtree(db, stateDb, runId, parentId, [...terminalLanes], io);
+              const scrapped = scrapWaveSubtree(db, stateDb, runId, parentId, [...terminalLanes], io, waveBudgetStop(parentId, usage, waveCaps));
               if (scrapped > 0) lastLaneChangeAt = currentNow;
             }
           }
@@ -1685,13 +1732,13 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
       { runStartedAt, now: currentNow, tokensSpent: getTokensSpent() },
       { wallClockSeconds, maxTokens },
     );
-    if (consumptionAndon.tripped && !andonTripped) {
-      andonTripped = true;
+    if (consumptionAndon.tripped) {
       args.onHalt?.('budget');
       // This check follows the action batch, so it — not the release-gate
       // wait — is what usually fires when a card has JUST re-parked past the
       // budget. Both sites report through the same helper.
-      io.err(consumptionHaltMessage(consumptionAndon.reason, soonestRateLimitGate(db, runId, currentNow)));
+      const stop = consumptionStop(consumptionAndon.reason, currentNow);
+      io.err(stop.message);
 
       const { n: activeCountNow } = stateDb
         .prepare('SELECT COUNT(*) AS n FROM active_workers WHERE run_id = $runId')
@@ -1733,8 +1780,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         await new Promise<void>((resolve) => queueMicrotask(resolve));
       }
 
-      halted = true;
-      break;
+      return stop;
     }
 
     // ── Second pass: reclaim stale slots (after andon check) ─────────────
@@ -1783,6 +1829,47 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Why the run stopped (issue #217)
+// ---------------------------------------------------------------------------
+
+/** The engine finished with nothing left to dispatch. Null when every card is at `done`. */
+function finishedStop(stateDb: Database, runId: string): RunStopCause | null {
+  const { scrapped, held, elsewhere } = stateDb
+    .prepare(
+      `SELECT COALESCE(SUM(lane = 'hold' OR status = 'held'), 0) AS held,
+              COALESCE(SUM(lane != 'hold' AND status != 'held' AND (lane = 'scrap' OR status = 'scrapped')), 0) AS scrapped,
+              COALESCE(SUM(lane NOT IN ('hold', 'scrap', 'done') AND status NOT IN ('held', 'scrapped')), 0) AS elsewhere
+       FROM cards WHERE run_id = $runId`,
+    )
+    .get({ $runId: runId }) as { scrapped: number; held: number; elsewhere: number };
+  if (scrapped + held + elsewhere === 0) return null;
+  // A flow can declare terminal lanes of its own. A card resting in one is
+  // neither scrapped nor held, and the run is not complete either.
+  const other = elsewhere > 0 ? `, ${elsewhere} in another terminal lane` : '';
+  return runStop('cards_stopped', { scrapped, held }, `${scrapped} card(s) scrapped, ${held} held${other}`);
+}
+
+/**
+ * The cards held for a person's choice, when nothing else keeps the run from
+ * finishing: every card not at `done` is one of them, or is a parent waiting
+ * on one that is. Null otherwise.
+ */
+function awaitingHumanCards(stateDb: Database, runId: string): string[] | null {
+  const open = stateDb
+    .prepare(`SELECT id, parent_id, status, stop_cause_json FROM cards WHERE run_id = $runId AND lane != 'done' ORDER BY id`)
+    .all({ $runId: runId }) as Array<{ id: string; parent_id: string | null; status: string; stop_cause_json: string | null }>;
+  const held = open.filter((c) => c.status === 'held' && parseStopCause(c.stop_cause_json)?.code === 'awaiting_human');
+  if (held.length === 0) return null;
+  const accounted = new Set(held.map((c) => c.id));
+  for (let size = 0; size !== accounted.size; ) {
+    size = accounted.size;
+    const parents = new Set(open.filter((c) => accounted.has(c.id)).map((c) => c.parent_id));
+    for (const c of open) if (c.status === 'awaiting_children' && parents.has(c.id)) accounted.add(c.id);
+  }
+  return accounted.size === open.length ? held.map((c) => c.id) : null;
+}
+
+// ---------------------------------------------------------------------------
 // Per-wave (subtree) budget helpers — guard #4's wave scope (SPEC §6/§8)
 // ---------------------------------------------------------------------------
 
@@ -1825,6 +1912,14 @@ function laneExclusionClause(lanes: readonly string[]): {
   return { placeholders: lanes.map((_, i) => `$l${i}`).join(', '), params };
 }
 
+/** The cause behind an over-budget subtree. Mirrors checkWaveBudget: tokens first, then dispatches. */
+function waveBudgetStop(parentId: string, usage: BudgetUsage, caps: BudgetCaps): CardStopCause {
+  const budget = caps.maxTokens !== undefined && usage.tokens > caps.maxTokens ? 'tokens' : 'dispatches';
+  const [limit, used] =
+    budget === 'tokens' ? [caps.maxTokens ?? 0, usage.tokens] : [caps.maxDispatches ?? 0, usage.dispatches];
+  return cardStop('wave_budget', { parent_id: parentId, budget, limit, used }, 'wave_budget');
+}
+
 /**
  * Scrap every non-terminal card in a subtree (all cards sharing parent_id) whose
  * wave budget was exceeded. Journal-first card_log (entered_lane + terminal),
@@ -1839,6 +1934,7 @@ function scrapWaveSubtree(
   parentId: string,
   terminalLanes: string[],
   io: { err(l: string): void },
+  cause: CardStopCause,
 ): number {
   const { placeholders, params } = laneExclusionClause(terminalLanes);
   const children = stateDb
@@ -1858,10 +1954,12 @@ function scrapWaveSubtree(
       reasonClass: 'scrap',
     });
     db.appendCardLog({
-      runId, kind: 'terminal', cardId: c.id, station: c.lane, attempt: c.attempt, reason: 'wave_budget' });
+      runId, kind: 'terminal', cardId: c.id, station: c.lane, attempt: c.attempt, reason: 'wave_budget', cause });
     stateDb
       .transaction(() => {
-        stateDb.prepare("UPDATE cards SET lane = 'scrap', status = 'scrapped' WHERE run_id = $runId AND id = $id").run({ $runId: runId, $id: c.id });
+        stateDb
+          .prepare("UPDATE cards SET lane = 'scrap', status = 'scrapped', stop_cause_json = $cause WHERE run_id = $runId AND id = $id")
+          .run({ $cause: JSON.stringify(cause), $runId: runId, $id: c.id });
         stateDb.prepare('DELETE FROM active_workers WHERE run_id = $runId AND card_id = $id').run({ $runId: runId, $id: c.id });
       })
       .immediate();
@@ -2452,6 +2550,11 @@ function describeIntegrity(result: IntegrityResult): string {
     .join(', ');
 }
 
+/** The paths of an integrity failure, for its typed cause. */
+function integrityPaths(result: IntegrityResult): string[] {
+  return result.ok ? [] : result.failures.flatMap((f) => (f.code === 'schema_invalid' ? [] : [f.path]));
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic-output capture + safety net (the deterministic-output work)
 // ---------------------------------------------------------------------------
@@ -2535,6 +2638,26 @@ function describeDeterministicFailure(
   );
 }
 
+/** A station's configured command timeout in seconds, or null when it has none. */
+function stationTimeoutSeconds(flow: FlowConfig, stationId: string): number | null {
+  return flow.stations[stationId]?.timeout_seconds ?? null;
+}
+
+/**
+ * The typed cause of a failed deterministic command (issue #208). A command the
+ * kernel killed for its timeout and one that exited 137 on its own have the same
+ * exit code, so `timedOut` decides, never the code.
+ */
+function deterministicStopCause(
+  result: { exitCode: number; timedOut?: boolean },
+  timeoutSeconds: number | null,
+  message: string,
+): CardStopCause {
+  return result.timedOut === true
+    ? cardStop('timeout', { bound: 'wall_clock', limit_seconds: timeoutSeconds, exit_code: result.exitCode }, message)
+    : cardStop('nonzero_exit', { exit_code: result.exitCode }, message);
+}
+
 /**
  * Count a deterministic command failure toward the attempt cap (found live:
  * a QC gate that flagged an edit retried at attempt 0 FOREVER — the failure
@@ -2569,6 +2692,7 @@ function countDeterministicFailure(
   card: { lane: string; attempt: number },
   result: { exitCode: number; stderr: string; timedOut?: boolean },
   maxExecutionAttempts: number,
+  timeoutSeconds: number | null,
   /**
    * Fresh liveness stamp (the stampHarnessActivity seam). The command that just
    * settled may have consumed minutes of real wall-clock; without a fresh stamp
@@ -2579,6 +2703,7 @@ function countDeterministicFailure(
 ): boolean {
   stampActivity?.();
   const reason = describeDeterministicFailure(stationId, result);
+  const cause = deterministicStopCause(result, timeoutSeconds, reason);
 
   // Guard #2's boundary is owned by the FSM and mirrored by decideExecutionRetry
   // (quality/rework.ts) — consult the shared predicate rather than re-deriving
@@ -2588,8 +2713,8 @@ function countDeterministicFailure(
     maxExecutionAttempts,
   });
   if (retryDecision.action === 'scrap') {
-    // Cap reached — scrap NAMED (advanceCard writes the card_log trail).
-    advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, 'scrap', 'scrapped', 0, reason, runId);
+    // Cap reached — scrap NAMED (scrapCardDirect writes the card_log trail).
+    scrapCardDirect(stateDb, db, cardId, stationId, card, reason, afterAttempts(cause, card.attempt + 1), runId);
     return true;
   }
 
@@ -2603,7 +2728,7 @@ function countDeterministicFailure(
     station: stationId,
     attempt: card.attempt,
     name: 'deterministic.retry',
-    attributes: { reason, next_attempt: failedAttempt, cap: maxExecutionAttempts },
+    attributes: { reason, next_attempt: failedAttempt, cap: maxExecutionAttempts, cause },
   });
   stateDb
     .transaction(() => {
@@ -2668,7 +2793,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
   if (keepSwitchCaps) {
     const ready = checkKeepSwitchCapabilities();
     if (!ready.ok) {
-      escalateToHold(stateDb, db, cardId, stationId, card, switchCapsHold(ready.reason), err, runId);
+      escalateToHold(stateDb, db, cardId, stationId, card, cardStop('setup_failed', { what: 'capabilities' }, switchCapsHold(ready.reason)), err, runId);
       return false;
     }
   }
@@ -2739,7 +2864,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
 
     if (reconcile.action === 'escalate_hold') {
       // Pending intent of unknown outcome — never blind-retry.
-      escalateToHold(stateDb, db, cardId, stationId, card, `effectful deterministic station '${stationId}' has a pending outbox intent with unknown outcome (key: ${idempotencyKey}); manual reconciliation required`, err, runId);
+      escalateToHold(stateDb, db, cardId, stationId, card, cardStop('effect_unresolved', { idempotency_key: idempotencyKey }, `effectful deterministic station '${stationId}' has a pending outbox intent with unknown outcome (key: ${idempotencyKey}); manual reconciliation required`), err, runId);
       return false;
     }
 
@@ -2757,7 +2882,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
     if ('held' in result) {
       // Nothing was spawned: the intent written above never fired.
       discardIntent(stateDb, idempotencyKey);
-      escalateToHold(stateDb, db, cardId, stationId, card, result.held, err, runId);
+      escalateToHold(stateDb, db, cardId, stationId, card, cardStop('setup_failed', { what: 'capabilities' }, result.held), err, runId);
       return false;
     }
 
@@ -2776,7 +2901,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
       // auto-retrying.
       const missingOutputs = findMissingDeclaredOutputs(projectRoot, stationConfig);
       if (missingOutputs.length > 0) {
-        escalateToHold(stateDb, db, cardId, stationId, card, `deterministic-output-missing: ${missingOutputs.join(', ')}`, err, runId);
+        escalateToHold(stateDb, db, cardId, stationId, card, cardStop('output_missing', { files: missingOutputs }, `deterministic-output-missing: ${missingOutputs.join(', ')}`), err, runId);
         return false;
       }
 
@@ -2785,7 +2910,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
       // violation). The effect already landed, so a human must reconcile.
       const violation = checkDeterministicIntegrity();
       if (violation) {
-        escalateToHold(stateDb, db, cardId, stationId, card, `integrity violation (owned_paths): project root modified during effectful deterministic station '${stationId}' by an undeclared write — either the station escaped its owned_paths, or another process wrote to the project root while it ran: ${describeIntegrity(violation)}`, err, runId);
+        escalateToHold(stateDb, db, cardId, stationId, card, cardStop('integrity_violation', { paths: integrityPaths(violation) }, `integrity violation (owned_paths): project root modified during effectful deterministic station '${stationId}' by an undeclared write — either the station escaped its owned_paths, or another process wrote to the project root while it ran: ${describeIntegrity(violation)}`), err, runId);
         return false;
       }
 
@@ -2808,7 +2933,8 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
       // the failure named for the operator.
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `effectful ${describeDeterministicFailure(stationId, result)} — outbox intent '${idempotencyKey}' left pending (outcome unknown); manual reconciliation required`,
+        cardStop('effect_unresolved', { idempotency_key: idempotencyKey },
+          `effectful ${describeDeterministicFailure(stationId, result)} — outbox intent '${idempotencyKey}' left pending (outcome unknown); manual reconciliation required`),
         err, runId,
       );
       return false;
@@ -2818,7 +2944,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
   // ── Pure (effectful=false) deterministic station — original behaviour ──────
   const result = await runStationCommand();
   if ('held' in result) {
-    escalateToHold(stateDb, db, cardId, stationId, card, result.held, err, runId);
+    escalateToHold(stateDb, db, cardId, stationId, card, cardStop('setup_failed', { what: 'capabilities' }, result.held), err, runId);
     return false;
   }
 
@@ -2833,7 +2959,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
     // same hard-pause-to-hold convention as the owned_paths integrity gate below.
     const missingOutputs = findMissingDeclaredOutputs(projectRoot, stationConfig);
     if (missingOutputs.length > 0) {
-      escalateToHold(stateDb, db, cardId, stationId, card, `deterministic-output-missing: ${missingOutputs.join(', ')}`, err, runId);
+      escalateToHold(stateDb, db, cardId, stationId, card, cardStop('output_missing', { files: missingOutputs }, `deterministic-output-missing: ${missingOutputs.join(', ')}`), err, runId);
       return false;
     }
 
@@ -2841,7 +2967,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
     // containment breach → hard-pause to hold rather than advancing.
     const violation = checkDeterministicIntegrity();
     if (violation) {
-      escalateToHold(stateDb, db, cardId, stationId, card, `integrity violation (owned_paths): project root modified during deterministic station '${stationId}' by an undeclared write — either the station escaped its owned_paths, or another process wrote to the project root while it ran: ${describeIntegrity(violation)}`, err, runId);
+      escalateToHold(stateDb, db, cardId, stationId, card, cardStop('integrity_violation', { paths: integrityPaths(violation) }, `integrity violation (owned_paths): project root modified during deterministic station '${stationId}' by an undeclared write — either the station escaped its owned_paths, or another process wrote to the project root while it ran: ${describeIntegrity(violation)}`), err, runId);
       return false;
     }
 
@@ -2863,7 +2989,8 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
     // count-and-retry unifies sync and pooled semantics; it supersedes the
     // WI-686 direct-scrap that fixed the same silent busy-retry.)
     return countDeterministicFailure(
-      stateDb, db, runId, cardId, stationId, card, result, maxExecutionAttempts, stampActivity,
+      stateDb, db, runId, cardId, stationId, card, result, maxExecutionAttempts,
+      stationTimeoutSeconds(flow, stationId), stampActivity,
     );
   }
 }
@@ -3152,7 +3279,8 @@ async function performStationDelivery(args: {
   if (!channel) {
     escalateToHold(
       stateDb, db, cardId, stationId, card,
-      `station '${stationId}' declares a deliver block but no delivery-capable egress channel could be resolved`,
+      cardStop('setup_failed', { what: 'delivery' },
+        `station '${stationId}' declares a deliver block but no delivery-capable egress channel could be resolved`),
       err, runId,
     );
     return { ok: false };
@@ -3191,7 +3319,8 @@ async function performStationDelivery(args: {
     } catch (resolveErr) {
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `station '${stationId}' deliver.files declares '${declaredFile}', a card-scoped output that could not be resolved: ${(resolveErr as Error).message}`,
+        cardStop('setup_failed', { what: 'delivery' },
+          `station '${stationId}' deliver.files declares '${declaredFile}', a card-scoped output that could not be resolved: ${(resolveErr as Error).message}`),
         err, runId,
       );
       return { ok: false };
@@ -3206,7 +3335,8 @@ async function performStationDelivery(args: {
     if (!contained.ok) {
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `station '${stationId}' deliver.files declares '${file}' which resolves outside the project root (${contained.reason})`,
+        cardStop('setup_failed', { what: 'delivery' },
+          `station '${stationId}' deliver.files declares '${file}' which resolves outside the project root (${contained.reason})`),
         err, runId,
       );
       return { ok: false };
@@ -3230,7 +3360,8 @@ async function performStationDelivery(args: {
       if (!containment.ok) {
         escalateToHold(
           stateDb, db, cardId, stationId, card,
-          `station '${stationId}' deliver.files declares '${file}' outside owned_paths: ${describeIntegrity(containment)}`,
+          cardStop('setup_failed', { what: 'delivery' },
+            `station '${stationId}' deliver.files declares '${file}' outside owned_paths: ${describeIntegrity(containment)}`),
           err, runId,
         );
         return { ok: false };
@@ -3277,7 +3408,8 @@ async function performStationDelivery(args: {
       // station to force a fix; hold for a human (NFR-3).
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `delivery failed for station '${stationId}' file '${file}': ${(deliverErr as Error).message}`,
+        cardStop('delivery_failed', { file },
+          `delivery failed for station '${stationId}' file '${file}': ${(deliverErr as Error).message}`),
         err, runId,
       );
       return { ok: false };
@@ -3299,7 +3431,8 @@ async function performStationDelivery(args: {
       });
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `delivery ambiguous (pending, reconcile decision: ${result.reconcileDecision ?? 'no reconciler'}) for station '${stationId}' file '${file}'`,
+        cardStop('effect_unresolved', { idempotency_key: result.idempotencyKey ?? keyPrefix },
+          `delivery ambiguous (pending, reconcile decision: ${result.reconcileDecision ?? 'no reconciler'}) for station '${stationId}' file '${file}'`),
         err, runId,
       );
       return { ok: false };
@@ -3434,7 +3567,8 @@ async function runGateCheckOrAdvance(args: GateCheckOrAdvanceArgs): Promise<bool
     } catch (gateErr) {
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `gate check failed for station '${stationId}': ${(gateErr as Error).message}`,
+        cardStop('setup_failed', { what: 'gate' },
+          `gate check failed for station '${stationId}': ${(gateErr as Error).message}`),
         err, runId, true,
       );
       return false;
@@ -3495,7 +3629,8 @@ async function runGateCheckOrAdvance(args: GateCheckOrAdvanceArgs): Promise<bool
     if (gateDecision.action === 'hold') {
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `harness tool gate held the critic of station '${stationId}' for a human: ${gateDecision.reason}`,
+        cardStop('tool_gate_hold', { role: 'critic' },
+          `harness tool gate held the critic of station '${stationId}' for a human: ${gateDecision.reason}`),
         err, runId, true,
       );
       return false;
@@ -3577,13 +3712,13 @@ async function runGateCheckOrAdvance(args: GateCheckOrAdvanceArgs): Promise<bool
         const passResult = transition(fsmState, { type: 'INTEGRITY_PASS' }, ctx);
         if (!passResult.ok) {
           // Contradictory state — escalate rather than silently advancing.
-          escalateToHold(stateDb, db, cardId, stationId, card, `FSM illegal_transition on gate INTEGRITY_PASS for station '${stationId}'`, err, runId);
+          escalateToHold(stateDb, db, cardId, stationId, card, cardStop('kernel_error', {}, `FSM illegal_transition on gate INTEGRITY_PASS for station '${stationId}'`), err, runId);
           return false;
         }
         const passNext = passResult.next;
         const isTerminal = terminalLanes.has(passNext.lane);
         const resolvedPassStatus = isTerminal ? 'complete' : passNext.status;
-        advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, passNext.lane, resolvedPassStatus, 0, undefined, runId);
+        advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, passNext.lane, resolvedPassStatus, 0, runId);
         return true;
       }
       case 'rework': {
@@ -3597,21 +3732,21 @@ async function runGateCheckOrAdvance(args: GateCheckOrAdvanceArgs): Promise<bool
         const rejectResult = transition(fsmState, { type: 'QC_REJECT', returnTo: gateDecision.returnTo }, ctx);
         if (!rejectResult.ok) {
           // Contradictory state (e.g. returnTo is not a valid back-edge) — escalate.
-          escalateToHold(stateDb, db, cardId, stationId, card, `FSM illegal_transition on QC_REJECT(returnTo=${gateDecision.returnTo}) for station '${stationId}'`, err, runId);
+          escalateToHold(stateDb, db, cardId, stationId, card, cardStop('kernel_error', {}, `FSM illegal_transition on QC_REJECT(returnTo=${gateDecision.returnTo}) for station '${stationId}'`), err, runId);
           return false;
         }
         const rejectNext = rejectResult.next;
         if (rejectNext.lane === 'scrap') {
           // FSM routed to scrap (at-cap with capPolicy=scrap — though gate-rework
           // normally returns 'scrap' directly in that case, this is a safety net).
-          advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, 'scrap', 'scrapped', 0, 'rework_cap', runId);
+          scrapCardDirect(stateDb, db, cardId, stationId, card, 'rework_cap', gateStopCause('rework_cap', stationId, ctx.reworkCap), runId);
           return true;
         }
         // reworkDelta = FSM's new reworkCount minus what the card currently has.
         const reworkDelta = rejectNext.reworkCount - fsmState.reworkCount;
         const isRejectTerminal = terminalLanes.has(rejectNext.lane);
         const resolvedRejectStatus = isRejectTerminal ? 'complete' : rejectNext.status;
-        advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, rejectNext.lane, resolvedRejectStatus, reworkDelta, undefined, runId);
+        advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, rejectNext.lane, resolvedRejectStatus, reworkDelta, runId);
         return true;
       }
       case 'scrap': {
@@ -3628,7 +3763,8 @@ async function runGateCheckOrAdvance(args: GateCheckOrAdvanceArgs): Promise<bool
         // attempt — increment rework_count alongside attempt so the card's history
         // reflects every dispatch that consumed the cap budget (guards #1 and #3).
         const scrapReworkDelta = gateDecision.reason === 'no_progress' ? 1 : 0;
-        advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, 'scrap', 'scrapped', scrapReworkDelta, gateDecision.reason, runId);
+        scrapCardDirect(stateDb, db, cardId, stationId, card, gateDecision.reason,
+          gateStopCause(gateDecision.reason, stationId, ctx.reworkCap), runId, scrapReworkDelta);
         return true;
       }
       default: {
@@ -3638,7 +3774,7 @@ async function runGateCheckOrAdvance(args: GateCheckOrAdvanceArgs): Promise<bool
         // that an unexpected action value — from a future gate-rework.ts change
         // or an unsafe cast upstream — hard-escalates instead of falling through
         // to the "no gate" block below and silently bypassing the gate entirely.
-        escalateToHold(stateDb, db, cardId, stationId, card, `unexpected gate decision action '${(gateDecision as { action: string }).action}' for station '${stationId}'`, err, runId);
+        escalateToHold(stateDb, db, cardId, stationId, card, cardStop('kernel_error', {}, `unexpected gate decision action '${(gateDecision as { action: string }).action}' for station '${stationId}'`), err, runId);
         return false;
       }
     }
@@ -3679,15 +3815,71 @@ async function runGateCheckOrAdvance(args: GateCheckOrAdvanceArgs): Promise<bool
 
   if (!noGateResult.ok) {
     // Contradictory state — escalate rather than silently advancing.
-    escalateToHold(stateDb, db, cardId, stationId, card, `FSM illegal_transition on INTEGRITY_PASS for no-gate station '${stationId}'`, err, runId);
+    escalateToHold(stateDb, db, cardId, stationId, card, cardStop('kernel_error', {}, `FSM illegal_transition on INTEGRITY_PASS for no-gate station '${stationId}'`), err, runId);
     return false;
   }
 
   const noGateNext = noGateResult.next;
   const isNoGateTerminal = terminalLanes.has(noGateNext.lane);
   const resolvedNoGateStatus = isNoGateTerminal ? 'complete' : noGateNext.status;
-  advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, noGateNext.lane, resolvedNoGateStatus, 0, undefined, runId);
+  advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, noGateNext.lane, resolvedNoGateStatus, 0, runId);
   return true;
+}
+
+/**
+ * The typed cause of a gate's scrap reason. `rework_cap` and `no_progress` are
+ * gate-rework.ts's own guards; every other reason means the critic gave no
+ * usable verdict, named by the part before any `: <detail>`.
+ */
+function gateStopCause(reason: string, gate: string, cap: number): CardStopCause {
+  if (reason === 'rework_cap') return cardStop('rework_cap', { gate, cap }, reason);
+  if (reason === 'no_progress') return cardStop('no_progress', { gate }, reason);
+  return cardStop('critic_failed', { gate, critic_reason: reason.split(':', 1)[0]! }, safeErrorText(reason));
+}
+
+/**
+ * The typed cause of a harness call that threw, with the adapter's own message
+ * (issue #217). A killed call names the bound that killed it.
+ */
+function harnessStopCause(
+  err: unknown,
+  adapter: string,
+  timeoutMs: number,
+  idleTimeoutMs: number | undefined,
+): CardStopCause {
+  const { code, exitCode } = err as { code?: unknown; exitCode?: unknown };
+  const exit_code = typeof exitCode === 'number' ? exitCode : null;
+  const message = safeErrorText(err);
+  switch (code) {
+    case 'harness-timeout':
+      return cardStop('timeout', { bound: 'wall_clock', limit_seconds: timeoutMs / 1000, exit_code }, message);
+    case 'harness-idle-timeout':
+      return cardStop('timeout', {
+        bound: 'idle', limit_seconds: idleTimeoutMs === undefined ? null : idleTimeoutMs / 1000, exit_code,
+      }, message);
+    case 'harness-nonzero-exit':
+      return cardStop('nonzero_exit', { exit_code }, message);
+    default:
+      return cardStop('invoke_failed', { adapter, adapter_code: typeof code === 'string' ? code : null }, message);
+  }
+}
+
+/** The typed cause of a scrapped model call, a transform station's or a rank critic's. */
+function transformStopCause(
+  scrap: TransformScrap,
+  model: string | null,
+  file: string | null,
+  message: string,
+): CardStopCause {
+  const cause =
+    scrap.reason === 'vision-unsupported'
+      ? cardStop('model_unsupported', { model }, message)
+      : cardStop('output_invalid', {
+          problem:
+            scrap.reason === 'output-truncated' ? 'truncated' : scrap.validationError !== undefined ? 'schema' : 'unparseable',
+          file,
+        }, message);
+  return afterAttempts(cause, scrap.attempts);
 }
 
 // ---------------------------------------------------------------------------
@@ -3888,7 +4080,8 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
   } catch (readErr) {
     escalateToHold(
       stateDb, db, cardId, stationId, card,
-      `transform station '${stationId}' could not read its prompt template: ${(readErr as Error).message}`,
+      cardStop('setup_failed', { what: 'prompt' },
+        `transform station '${stationId}' could not read its prompt template: ${(readErr as Error).message}`),
       err, runId,
     );
     return false;
@@ -3920,7 +4113,7 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
 
     if (reconcile.action === 'escalate_hold') {
       // Pending intent of unknown outcome — never blind-retry the model call.
-      escalateToHold(stateDb, db, cardId, stationId, card, `effectful transform station '${stationId}' has a pending outbox intent with unknown outcome (key: ${idempotencyKey}); manual reconciliation required`, err, runId);
+      escalateToHold(stateDb, db, cardId, stationId, card, cardStop('effect_unresolved', { idempotency_key: idempotencyKey }, `effectful transform station '${stationId}' has a pending outbox intent with unknown outcome (key: ${idempotencyKey}); manual reconciliation required`), err, runId);
       return false;
     }
 
@@ -3937,7 +4130,7 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
       });
       if (!committedCheckpoint) {
         // Invariant violation: committed intent but no checkpoint. Fail-closed.
-        escalateToHold(stateDb, db, cardId, stationId, card, `effectful transform station '${stationId}' has a committed outbox intent but no checkpoint (key: ${idempotencyKey}); data inconsistency`, err, runId);
+        escalateToHold(stateDb, db, cardId, stationId, card, cardStop('kernel_error', {}, `effectful transform station '${stationId}' has a committed outbox intent but no checkpoint (key: ${idempotencyKey}); data inconsistency`), err, runId);
         return false;
       }
       // Signal to the stationOutput resolution below to use this checkpoint.
@@ -4045,11 +4238,12 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
       if (pendingIntentKey !== null) {
         discardIntent(stateDb, pendingIntentKey);
       }
-      advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, 'scrap', 'scrapped', 0,
-        // Issue #228: name the field and rule that failed. buildOutputSchema's
-        // errors hold declared names, types and counts, never model output.
-        transformResult.validationError !== undefined ? `${transformResult.reason}: ${transformResult.validationError}` : transformResult.reason,
-        runId);
+      // Issue #228: name the field and rule that failed. buildOutputSchema's
+      // errors hold declared names, types and counts, never model output.
+      const scrapReason =
+        transformResult.validationError !== undefined ? `${transformResult.reason}: ${transformResult.validationError}` : transformResult.reason;
+      scrapCardDirect(stateDb, db, cardId, stationId, card, scrapReason,
+        transformStopCause(transformResult, stationConfig.model ?? null, stationConfig.outputs?.[0] ?? null, scrapReason), runId);
       return true;
     }
 
@@ -4115,7 +4309,7 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
     );
     if (violation && !violation.ok) {
       invalidateCheckpoint(stateDb, { run: runId, flow: String(flow.version), card: cardId, station: stationId, attempt: card.attempt });
-      escalateToHold(stateDb, db, cardId, stationId, card, `integrity violation (owned_paths): project root modified during transform station '${stationId}' by an undeclared write — either the station escaped its owned_paths, or another process wrote to the project root while it ran: ${describeIntegrity(violation)}`, err, runId);
+      escalateToHold(stateDb, db, cardId, stationId, card, cardStop('integrity_violation', { paths: integrityPaths(violation) }, `integrity violation (owned_paths): project root modified during transform station '${stationId}' by an undeclared write — either the station escaped its owned_paths, or another process wrote to the project root while it ran: ${describeIntegrity(violation)}`), err, runId);
       return false;
     }
   }
@@ -4259,7 +4453,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
   if (!resolved.ok) {
     escalateToHold(
       stateDb, db, cardId, stationId, card,
-      `harness adapter unresolved for station '${stationId}': ${resolved.error}`,
+      cardStop('setup_failed', { what: 'adapter' },
+        `harness adapter unresolved for station '${stationId}': ${resolved.error}`),
       err, runId, true,
     );
     return false;
@@ -4293,7 +4488,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
   } catch (readErr) {
     escalateToHold(
       stateDb, db, cardId, stationId, card,
-      `harness station '${stationId}' could not read its prompt template: ${(readErr as Error).message}`,
+      cardStop('setup_failed', { what: 'prompt' },
+        `harness station '${stationId}' could not read its prompt template: ${(readErr as Error).message}`),
       err, runId, true,
     );
     return false;
@@ -4305,7 +4501,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     if (!definition.ok) {
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `harness agent unresolved for station '${stationId}': ${definition.error}`,
+        cardStop('setup_failed', { what: 'agent' },
+          `harness agent unresolved for station '${stationId}': ${definition.error}`),
         err, runId, true,
       );
       return false;
@@ -4398,7 +4595,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // Pending intent of unknown outcome — never blind-retry the harness invoke.
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `effectful harness station '${stationId}' has a pending outbox intent with unknown outcome (key: ${idempotencyKey}); manual reconciliation required`,
+        cardStop('effect_unresolved', { idempotency_key: idempotencyKey },
+          `effectful harness station '${stationId}' has a pending outbox intent with unknown outcome (key: ${idempotencyKey}); manual reconciliation required`),
         err, runId, true,
       );
       return false;
@@ -4415,7 +4613,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
         // Invariant violation: committed intent but no checkpoint. Fail-closed.
         escalateToHold(
           stateDb, db, cardId, stationId, card,
-          `effectful harness station '${stationId}' has a committed outbox intent but no checkpoint (key: ${idempotencyKey}); data inconsistency`,
+          cardStop('kernel_error', {},
+            `effectful harness station '${stationId}' has a committed outbox intent but no checkpoint (key: ${idempotencyKey}); data inconsistency`),
           err, runId, true,
         );
         return false;
@@ -4490,7 +4689,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       }
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `harness station '${stationId}' could not render/mount its inputs: ${(resolveErr as Error).message}`,
+        cardStop('setup_failed', { what: 'inputs' },
+          `harness station '${stationId}' could not render/mount its inputs: ${(resolveErr as Error).message}`),
         err, runId, true,
       );
       return false;
@@ -4525,7 +4725,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       }
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `harness station '${stationId}' could not resolve its declared outputs: ${(resolveErr as Error).message}`,
+        cardStop('setup_failed', { what: 'outputs' },
+          `harness station '${stationId}' could not resolve its declared outputs: ${(resolveErr as Error).message}`),
         err, runId, true,
       );
       return false;
@@ -4565,7 +4766,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
         }
         escalateToHold(
           stateDb, db, cardId, stationId, card,
-          `harness station '${stationId}' cannot run its child as '${effectiveRunAs}': ${prepared.reason}`,
+          cardStop('setup_failed', { what: 'login' },
+            `harness station '${stationId}' cannot run its child as '${effectiveRunAs}': ${prepared.reason}`),
           err, runId, true,
         );
         return false;
@@ -4601,7 +4803,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
         }
         escalateToHold(
           stateDb, db, cardId, stationId, card,
-          `harness station '${stationId}' could not take its session: ${prepared.reason}`,
+          cardStop('setup_failed', { what: 'session' },
+            `harness station '${stationId}' could not take its session: ${prepared.reason}`),
           err, runId, true,
         );
         return false;
@@ -4619,6 +4822,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     const outputFile = declaredOutputs[0];
     let callsMade = 0;
     let scrapReason = 'harness-invocation-failed';
+    let scrapCause = cardStop('invoke_failed', { adapter: harnessAdapter.name, adapter_code: null }, scrapReason);
     // Issue #71: the journal sink for this station's harness events. Each
     // invoke() below wraps it with stampHarnessEvents, which mints a fresh
     // invocation id, so a retry and a rate-limit re-invoke (same attempt, no
@@ -4667,7 +4871,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           }
           escalateToHold(
             stateDb, db, cardId, stationId, card,
-            `harness station '${stationId}' could not remove a stale declared output before invoking: ${removeErr}`,
+            cardStop('setup_failed', { what: 'outputs' },
+              `harness station '${stationId}' could not remove a stale declared output before invoking: ${removeErr}`),
             err, runId, true,
           );
           return false;
@@ -4842,10 +5047,11 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           if (pendingIntentKey !== null) {
             escalateToHold(
               stateDb, db, cardId, stationId, card,
-              `effectful harness station '${stationId}' hit a provider rate limit with a pending outbox ` +
-                `intent of unknown outcome (key: ${pendingIntentKey}); the invocation may have produced ` +
-                `irreversible side effects before the cap, so it cannot be safely retried or parked — ` +
-                `manual reconciliation required`,
+              cardStop('effect_unresolved', { idempotency_key: pendingIntentKey },
+                `effectful harness station '${stationId}' hit a provider rate limit with a pending outbox ` +
+                  `intent of unknown outcome (key: ${pendingIntentKey}); the invocation may have produced ` +
+                  `irreversible side effects before the cap, so it cannot be safely retried or parked — ` +
+                  `manual reconciliation required`),
               err, runId, true,
             );
             return false;
@@ -4853,7 +5059,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           parkCardUntil(
             stateDb, db, cardId, stationId, card, releaseAt, runId,
             buildTransitionContext(stationId, flow, happyPathNext, terminalLanes, maxExecutionAttempts),
-            (invokeErr as Error).message, err,
+            redactEnvSecrets((invokeErr as Error).message), err,
           );
           return false;
         }
@@ -4880,7 +5086,10 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
               ? 'harness-idle-timeout'
               : code === 'harness-nonzero-exit'
                 ? 'harness-nonzero-exit'
-                : `harness-invocation-failed: ${(invokeErr as Error).message}`;
+                : `harness-invocation-failed: ${redactEnvSecrets((invokeErr as Error).message)}`;
+        const gateHold = cardStop('tool_gate_hold', { role: 'maker' },
+          `harness tool gate held station '${stationId}' for a human: ${redactEnvSecrets((invokeErr as Error).message)}`);
+        scrapCause = gateHeld ? gateHold : harnessStopCause(invokeErr, harnessAdapter.name, timeoutMs, idleTimeoutMs);
         // issue #26 AC5: a thrown invocation was still BILLED for whatever it
         // did before it died (a timeout or nonzero exit does not refund
         // tokens already consumed). usageFromThrow is the ONE reader for
@@ -4904,14 +5113,14 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.harness`, ...provenance, invocationId,
           adapter: harnessAdapter.name, durationMs: Date.now() - invokeStartedAt,
           usageUnknown: !thrownUsageKnown, usage: thrownJournalUsage,
-          attributes: { outcome: scrapReason, ready_waiting: readyWaiting, ...overlapAttrs },
+          attributes: { outcome: scrapReason, cause: scrapCause, ready_waiting: readyWaiting, ...overlapAttrs },
         });
         if (gateHeld) {
           // The pending outbox intent of an effectful station is left as it is: the call was ended
           // mid-run, so its side effects are unknown, and a human resolves it (as on a rate-limit hold).
           escalateToHold(
             stateDb, db, cardId, stationId, card,
-            `harness tool gate held station '${stationId}' for a human: ${(invokeErr as Error).message}`,
+            gateHold,
             err, runId, true,
           );
           return false;
@@ -5022,7 +5231,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
         });
         escalateToHold(
           stateDb, db, cardId, stationId, card,
-          `integrity violation (owned_paths): project root modified during harness station '${stationId}' by an undeclared write — either the station escaped its owned_paths, or another process wrote to the project root while it ran: ${describeIntegrity(integrityViolation)}`,
+          cardStop('integrity_violation', { paths: integrityPaths(integrityViolation) },
+            `integrity violation (owned_paths): project root modified during harness station '${stationId}' by an undeclared write — either the station escaped its owned_paths, or another process wrote to the project root while it ran: ${describeIntegrity(integrityViolation)}`),
           err, runId, true,
         );
         return false;
@@ -5099,16 +5309,17 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           adapter: harnessAdapter.name, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
           attributes: { outcome, ready_waiting: readyWaiting, ...overlapAttrs },
         });
-        escalateToHold(stateDb, db, cardId, stationId, card, outcome, err, runId, true);
+        escalateToHold(stateDb, db, cardId, stationId, card, cardStop('service_binding_exposed', { check: outcome === 'service-binding-leaked' ? 'found' : 'failed' }, outcome), err, runId, true);
         return false;
       }
       if (missingOutputs.length > 0) {
         callsMade++;
         scrapReason = `harness-output-missing: ${missingOutputs.join(', ')}`;
+        scrapCause = cardStop('output_missing', { files: missingOutputs }, scrapReason);
         db.appendJournalSpan({
           runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.harness`, ...provenance, invocationId,
           adapter: harnessAdapter.name, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
-          attributes: { outcome: scrapReason, ready_waiting: readyWaiting, ...overlapAttrs },
+          attributes: { outcome: scrapReason, cause: scrapCause, ready_waiting: readyWaiting, ...overlapAttrs },
         });
         continue;
       }
@@ -5116,10 +5327,11 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       if (payload === null) {
         callsMade++;
         scrapReason = `harness-output-unparseable: station '${stationId}' output '${outputFile?.name ?? '(none declared)'}' is not valid JSON`;
+        scrapCause = cardStop('output_invalid', { problem: 'unparseable', file: outputFile?.name ?? null }, scrapReason);
         db.appendJournalSpan({
           runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.harness`, ...provenance, invocationId,
           adapter: harnessAdapter.name, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
-          attributes: { outcome: scrapReason, ready_waiting: readyWaiting, ...overlapAttrs },
+          attributes: { outcome: scrapReason, cause: scrapCause, ready_waiting: readyWaiting, ...overlapAttrs },
         });
         continue;
       }
@@ -5127,10 +5339,11 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       if (!validated.ok) {
         callsMade++;
         scrapReason = `harness-output-invalid: station '${stationId}': ${validated.error}`;
+        scrapCause = cardStop('output_invalid', { problem: 'schema', file: outputFile?.name ?? null }, scrapReason);
         db.appendJournalSpan({
           runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.harness`, ...provenance, invocationId,
           adapter: harnessAdapter.name, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
-          attributes: { outcome: scrapReason, ready_waiting: readyWaiting, ...overlapAttrs },
+          attributes: { outcome: scrapReason, cause: scrapCause, ready_waiting: readyWaiting, ...overlapAttrs },
         });
         continue;
       }
@@ -5200,7 +5413,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       if (pendingIntentKey !== null) {
         discardIntent(stateDb, pendingIntentKey);
       }
-      advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, 'scrap', 'scrapped', 0, scrapReason, runId);
+      scrapCardDirect(stateDb, db, cardId, stationId, card, scrapReason, afterAttempts(scrapCause, callsMade), runId);
       return true;
     }
   }
@@ -5345,7 +5558,12 @@ function subflowJournalBreakdown(result: SubflowSpend): UsageBreakdown | undefin
 
 export type SubflowOutcome =
   | ({ outcome: 'done' } & SubflowSpend)
-  | ({ outcome: 'scrap' | 'halted' | 'held' | 'error'; reason: string } & SubflowSpend);
+  | ({
+      outcome: 'scrap' | 'halted' | 'held' | 'error';
+      reason: string;
+      /** The child run's own recorded cause. Absent when it recorded none. */
+      cause?: RunStopCause | null;
+    } & SubflowSpend);
 
 export type SubflowSeam = (invocation: SubflowInvocation) => Promise<SubflowOutcome>;
 
@@ -5416,9 +5634,10 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
     // production always wires the seam; a gap in either is operator-visible.
     escalateToHold(
       stateDb, db, cardId, stationId, card,
-      childFlowPath === undefined
-        ? `subflow station '${stationId}' has no child flow path (loader invariant violated)`
-        : `subflow station '${stationId}' cannot run: no subflow runner is configured in this environment`,
+      cardStop('setup_failed', { what: 'subflow' },
+        childFlowPath === undefined
+          ? `subflow station '${stationId}' has no child flow path (loader invariant violated)`
+          : `subflow station '${stationId}' cannot run: no subflow runner is configured in this environment`),
       err, runId, true,
     );
     return false;
@@ -5454,6 +5673,8 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
     const seedInput = stationConfig.inputs[0];
     let callsMade = 0;
     let scrapReason = 'subflow-failed';
+    let cause = cardStop('subflow_failed',
+      { child_run_id: deriveSubflowRunId(runId, stationId, card.attempt), child_cause: null }, scrapReason);
 
     while (callsMade < maxExecutionAttempts) {
       const attemptIndex = card.attempt + callsMade;
@@ -5518,15 +5739,16 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
       if (result.outcome !== 'done') {
         callsMade++;
         scrapReason = `subflow-${result.outcome}: ${result.reason}`;
+        cause = cardStop('subflow_failed', { child_run_id: childRunId, child_cause: result.cause ?? null }, scrapReason);
         db.appendJournalSpan({
           runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.subflow`, bindingStamp,
           adapter: `subflow:${childFlowPath}`, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
-          attributes: { child_run_id: childRunId, outcome: scrapReason },
+          attributes: { child_run_id: childRunId, outcome: scrapReason, cause },
         });
         if (result.outcome === 'held') {
           // A new attempt would use a fresh child id and lose the original
           // child's pending intents and flow version guard.
-          escalateToHold(stateDb, db, cardId, stationId, card, scrapReason, err, runId, true,
+          escalateToHold(stateDb, db, cardId, stationId, card, cause, err, runId, true,
             { childRunId, attempt: attemptIndex });
           return false;
         }
@@ -5540,10 +5762,11 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
       if (missingOutputs.length > 0) {
         callsMade++;
         scrapReason = `subflow-output-missing: ${missingOutputs.join(', ')}`;
+        cause = cardStop('output_missing', { files: missingOutputs }, scrapReason);
         db.appendJournalSpan({
           runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.subflow`, bindingStamp,
           adapter: `subflow:${childFlowPath}`, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
-          attributes: { child_run_id: childRunId, outcome: scrapReason },
+          attributes: { child_run_id: childRunId, outcome: scrapReason, cause },
         });
         continue;
       }
@@ -5573,7 +5796,7 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
 
     if (stationOutput === null) {
       // Cap exhausted — scrap with the child's named failure (never silent).
-      advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, 'scrap', 'scrapped', 0, scrapReason, runId);
+      scrapCardDirect(stateDb, db, cardId, stationId, card, scrapReason, afterAttempts(cause, callsMade), runId);
       return true;
     }
   }
@@ -5718,9 +5941,10 @@ function escalateToHold(
   cardId: string,
   stationId: string,
   card: { lane: string; attempt: number },
-  detail: string,
+  /** Why (issue #217). Its message is the card_log reason. */
+  cause: CardStopCause,
   err: (msg: string) => void,
-  runId: string = DEFAULT_RUN_ID,
+  runId: string,
   /**
    * When true, also moves the card's LANE to the terminal 'hold' lane (the
    * applyHoldTimeout 'escalate' / postHitlHold convention — slack.ts ~337),
@@ -5751,7 +5975,8 @@ function escalateToHold(
     cardId,
     station: stationId,
     attempt: card.attempt,
-    reason: detail,
+    reason: cause.message,
+    cause,
   });
   // Review #2: release the active_workers slot in the SAME transaction that
   // freezes the card — a held card is no longer working, so it must not keep
@@ -5765,11 +5990,9 @@ function escalateToHold(
         stateDb.query(`INSERT OR REPLACE INTO subflow_holds (run_id, card_id, station, child_run_id, attempt)
                        VALUES (?, ?, ?, ?, ?)`).run(runId, cardId, stationId, subflow.childRunId, subflow.attempt);
       }
-      if (moveToHoldLane) {
-        stateDb.prepare("UPDATE cards SET lane = 'hold', status = 'held' WHERE run_id = $runId AND id = $id").run({ $runId: runId, $id: cardId });
-      } else {
-        stateDb.prepare("UPDATE cards SET status = 'held' WHERE run_id = $runId AND id = $id").run({ $runId: runId, $id: cardId });
-      }
+      stateDb
+        .prepare("UPDATE cards SET lane = $lane, status = 'held', stop_cause_json = $cause WHERE run_id = $runId AND id = $id")
+        .run({ $lane: destLane, $cause: JSON.stringify(cause), $runId: runId, $id: cardId });
       stateDb
         .prepare('DELETE FROM active_workers WHERE run_id = $runId AND card_id = $id AND station = $station')
         .run({ $runId: runId, $id: cardId, $station: stationId });
@@ -5777,7 +6000,7 @@ function escalateToHold(
     .immediate();
   // Surface the escalation on stderr — parity with the plan.escalations path
   // which calls io.err directly in the main loop (SPEC: escalate AND surface to a human).
-  err(`escalation: card ${cardId} held — ${detail}`);
+  err(`escalation: card ${cardId} held — ${cause.message}`);
 }
 
 /**
@@ -5847,9 +6070,10 @@ function parkCardUntil(
   if (parks >= MAX_CONSECUTIVE_RATE_LIMIT_PARKS) {
     escalateToHold(
       stateDb, db, cardId, stationId, card,
-      `card '${cardId}' has hit a provider rate limit ${parks} times in a row at '${stationId}' ` +
-        `without making progress — the cap is not clearing, or the failure is being misreported ` +
-        `as one. Held rather than parked again. Last detail: ${detail}`,
+      cardStop('rate_limit_not_clearing', { parks },
+        `card '${cardId}' has hit a provider rate limit ${parks} times in a row at '${stationId}' ` +
+          `without making progress — the cap is not clearing, or the failure is being misreported ` +
+          `as one. Held rather than parked again. Last detail: ${detail}`),
       err, runId,
       // Onto the 'hold' TERMINAL lane, not merely a held status at the station
       // (the harness path's convention). A card left held at its own lane is
@@ -5873,7 +6097,8 @@ function parkCardUntil(
   );
   if (!fsmResult.ok) {
     escalateToHold(stateDb, db, cardId, stationId, card,
-      `FSM illegal_transition on RATE_LIMITED for harness station '${stationId}'`, err, runId);
+      cardStop('kernel_error', {},
+        `FSM illegal_transition on RATE_LIMITED for harness station '${stationId}'`), err, runId);
     return;
   }
 
@@ -5916,7 +6141,7 @@ function parkCardUntil(
  * (issue #7). The generic line read as a failure, and nothing named the time
  * after which `conduit resume` would succeed.
  */
-function consumptionHaltMessage(reason: ConsumptionAndon['reason'], rateLimitReleaseAt: number | null): string {
+function consumptionHaltMessage(reason: 'tokens' | 'wall_clock', rateLimitReleaseAt: number | null): string {
   if (rateLimitReleaseAt === null) return `andon: run halted — ${reason} budget exceeded`;
   return (
     `andon: run halted — ${reason} budget exceeded while parked behind a provider rate limit; ` +
@@ -6067,7 +6292,8 @@ function applySkipWhen(args: ApplySkipWhenArgs): boolean {
       const detail = parseErr instanceof Error ? parseErr.message : String(parseErr);
       const held = withVerifiedReadyCard(stateDb, runId, id, { lane: stationId, attempt }, () => {
         escalateToHold(stateDb, db, id, stationId, { lane: stationId, attempt },
-          `skip_when at station '${stationId}': owned_paths could not be parsed: ${detail}`, err, runId);
+          cardStop('setup_failed', { what: 'skip_when' },
+            `skip_when at station '${stationId}': owned_paths could not be parsed: ${detail}`), err, runId);
       });
       if (held) changed = true;
       continue;
@@ -6102,7 +6328,8 @@ function applySkipWhen(args: ApplySkipWhenArgs): boolean {
     if (decision.action === 'hold') {
       const held = withVerifiedReadyCard(stateDb, runId, id, { lane: stationId, attempt }, () => {
         escalateToHold(stateDb, db, id, stationId, { lane: stationId, attempt },
-          `skip_when ${predicate} could not be evaluated: ${decision.reason}`, err, runId);
+          cardStop('setup_failed', { what: 'skip_when' },
+            `skip_when ${predicate} could not be evaluated: ${decision.reason}`), err, runId);
       });
       if (held) changed = true;
       continue;
@@ -6116,7 +6343,7 @@ function applySkipWhen(args: ApplySkipWhenArgs): boolean {
     );
     if (!result.ok) {
       const held = withVerifiedReadyCard(stateDb, runId, id, { lane: stationId, attempt }, () => {
-        escalateToHold(stateDb, db, id, stationId, { lane: stationId, attempt }, `FSM illegal_transition on SKIP for station '${stationId}'`, err, runId);
+        escalateToHold(stateDb, db, id, stationId, { lane: stationId, attempt }, cardStop('kernel_error', {}, `FSM illegal_transition on SKIP for station '${stationId}'`), err, runId);
       });
       if (held) changed = true;
       continue;
@@ -6161,15 +6388,19 @@ function applySkipWhen(args: ApplySkipWhenArgs): boolean {
         attempt,
         reason: `skip_when ${predicate} matched (read ${JSON.stringify(decision.value)})`,
       });
+      const routed = routedStop(stationId, nextLane, nextStatus);
+      if (routed !== null) {
+        db.appendCardLog({ runId, kind: 'terminal', cardId: id, station: stationId, attempt, reason: routed.message, cause: routed });
+      }
       // attempt and rework_count are deliberately not written: SKIP moves
       // neither counter. The status/lane guards on this UPDATE are redundant
       // with withVerifiedReadyCard's own re-check (both run inside the same
       // BEGIN IMMEDIATE) but kept as defense in depth.
       stateDb
         .prepare(
-          "UPDATE cards SET lane = $lane, status = $status WHERE run_id = $runId AND id = $id AND status = 'ready' AND lane = $stationId",
+          "UPDATE cards SET lane = $lane, status = $status, stop_cause_json = $cause WHERE run_id = $runId AND id = $id AND status = 'ready' AND lane = $stationId",
         )
-        .run({ $lane: nextLane, $status: nextStatus, $runId: runId, $id: id, $stationId: stationId });
+        .run({ $cause: routed === null ? null : JSON.stringify(routed), $lane: nextLane, $status: nextStatus, $runId: runId, $id: id, $stationId: stationId });
     });
     if (committed) changed = true;
   }
@@ -6181,8 +6412,18 @@ function applySkipWhen(args: ApplySkipWhenArgs): boolean {
 // ---------------------------------------------------------------------------
 
 /**
- * Advance a card to a new (lane, status), release its active_workers slot, and
- * optionally increment rework_count — all in a single atomic transaction.
+ * The cause of a stop the flow itself declares: a station whose `next` is a
+ * terminal lane other than `done`. Null for every other move.
+ */
+function routedStop(stationId: string, nextLane: string, nextStatus: string): CardStopCause | null {
+  if (nextStatus !== 'complete' || nextLane === 'done') return null;
+  return cardStop('flow_routed', { lane: nextLane }, `station '${stationId}' routes to '${nextLane}'`);
+}
+
+/**
+ * Move a card to a new (lane, status), release its active_workers slot, set or
+ * clear its stop cause, and optionally increment rework_count, all in one
+ * atomic transaction. Call it through `advanceCard` or `scrapCardDirect`.
  *
  * Card-log ordering (WI-381 / FR-7 / FR-8):
  *   The journal DB is a separate SQLite file from the state DB; true cross-file
@@ -6193,19 +6434,23 @@ function applySkipWhen(args: ApplySkipWhenArgs): boolean {
  *   executor replays the same advance on resume, so no duplicate can persist and
  *   no committed card-state is ever orphaned.
  */
-function advanceCard(
+function moveCard(
   stateDb: Database,
   db: ConduitDB,
-  cardId: string,
-  stationId: string,
-  sourceLane: string,
-  attempt: number,
-  nextLane: string,
-  nextStatus: string,
-  reworkDelta: number,
-  terminalReason?: string,
-  runId: string = DEFAULT_RUN_ID,
+  move: {
+    runId: string;
+    cardId: string;
+    stationId: string;
+    sourceLane: string;
+    attempt: number;
+    nextLane: string;
+    nextStatus: string;
+    reworkDelta: number;
+    /** Why the card stops here, or null when it goes on or completes. */
+    stop: { reason: string; cause: CardStopCause } | null;
+  },
 ): void {
+  const { runId, cardId, stationId, sourceLane, attempt, nextLane, nextStatus, reworkDelta, stop } = move;
   // ── Journal-first: append BEFORE the state-db commit ─────────────────────
   // reasonClass derivation: rework when reworkDelta > 0, scrap when routing to
   // the scrap terminal lane, forward for every other advance (including 'done').
@@ -6220,17 +6465,11 @@ function advanceCard(
     reasonClass: reworkDelta > 0 ? 'rework' : nextLane === 'scrap' ? 'scrap' : 'forward',
   });
 
-  // FR-4: terminal entries for scrap only (hold terminal is written in the
-  // escalation loop; reaching 'done' MUST NOT produce a terminal entry).
-  if (nextLane === 'scrap' && terminalReason !== undefined) {
-    db.appendCardLog({
-      runId,
-      kind: 'terminal',
-      cardId,
-      station: stationId,
-      attempt,
-      reason: terminalReason,
-    });
+  // FR-4: terminal entries for a stop only: scrap, or a station whose own `next`
+  // is a terminal lane other than 'done' (flow_routed). Hold entries are written
+  // where the card is held. Reaching 'done' MUST NOT produce one.
+  if (stop !== null) {
+    db.appendCardLog({ runId, kind: 'terminal', cardId, station: stationId, attempt, ...stop });
   }
 
   // ── State-db commit ───────────────────────────────────────────────────────
@@ -6239,21 +6478,20 @@ function advanceCard(
       // Only a committed station result breaks a crash streak. Reclaiming a
       // worker, retrying an attempt or parking a card is not progress.
       if (nextLane !== 'scrap') resetResumeAttempts(stateDb, runId);
-      if (reworkDelta > 0) {
-        // Bump attempt alongside rework_count so the next execution at this
-        // station writes card_log entries and a checkpoint at a distinct
-        // (station, attempt) key — preventing UNIQUE-key collisions with the
-        // reject/rework entries written at the current attempt (FR-7 / WI-386).
-        stateDb
-          .prepare(
-            `UPDATE cards SET lane = $lane, status = $status, rework_count = rework_count + $delta, attempt = attempt + 1 WHERE run_id = $runId AND id = $id`,
-          )
-          .run({ $lane: nextLane, $status: nextStatus, $delta: reworkDelta, $runId: runId, $id: cardId });
-      } else {
-        stateDb
-          .prepare('UPDATE cards SET lane = $lane, status = $status WHERE run_id = $runId AND id = $id')
-          .run({ $lane: nextLane, $status: nextStatus, $runId: runId, $id: cardId });
-      }
+      // A rework bumps attempt alongside rework_count so the next execution at this
+      // station writes card_log entries and a checkpoint at a distinct
+      // (station, attempt) key — preventing UNIQUE-key collisions with the
+      // reject/rework entries written at the current attempt (FR-7 / WI-386).
+      stateDb
+        .prepare(
+          `UPDATE cards SET lane = $lane, status = $status, stop_cause_json = $cause,
+             rework_count = rework_count + $delta, attempt = attempt + $attempts
+           WHERE run_id = $runId AND id = $id`,
+        )
+        .run({
+          $lane: nextLane, $status: nextStatus, $cause: stop === null ? null : JSON.stringify(stop.cause),
+          $delta: reworkDelta, $attempts: reworkDelta > 0 ? 1 : 0, $runId: runId, $id: cardId,
+        });
       stateDb
         .prepare('DELETE FROM active_workers WHERE run_id = $runId AND card_id = $id AND station = $station')
         .run({ $runId: runId, $id: cardId, $station: stationId });
@@ -6262,14 +6500,33 @@ function advanceCard(
 }
 
 /**
- * Direct-scrap FSM routing shared by the pooled MARK_DONE 'scrap' worker
- * outcome and the synchronous deterministic-failure path (WI-686). A
- * deterministic command is a pure function of its inputs
- * (worker/worker-entry.ts:92-98) — re-running it after a failure reproduces
- * the identical result, so a rework/retry back-edge is futile. The
- * fail-closed terminal outcome is therefore an immediate scrap (a single
- * execution), never a retry-to-cap or — the WI-686 bug — a silent,
- * non-terminating re-dispatch loop.
+ * Advance a card along the flow: forward, back for a rework, or to a terminal
+ * lane its station's `next` names. A literal 'scrap' does not compile here:
+ * scrapping a card needs a cause, so it goes through `scrapCardDirect`.
+ */
+function advanceCard<L extends string>(
+  stateDb: Database,
+  db: ConduitDB,
+  cardId: string,
+  stationId: string,
+  sourceLane: string,
+  attempt: number,
+  nextLane: L extends 'scrap' ? never : L,
+  nextStatus: string,
+  reworkDelta: number,
+  runId: string,
+): void {
+  const cause = routedStop(stationId, nextLane, nextStatus);
+  moveCard(stateDb, db, {
+    runId, cardId, stationId, sourceLane, attempt, nextLane, nextStatus, reworkDelta,
+    stop: cause === null ? null : { reason: cause.message, cause },
+  });
+}
+
+/**
+ * Scrap a card. `reason` is the card_log text consumers match on; `cause` is
+ * the typed account of the same decision (issue #217) and is required, so a new
+ * scrap path cannot compile without one.
  */
 function scrapCardDirect(
   stateDb: Database,
@@ -6278,9 +6535,14 @@ function scrapCardDirect(
   stationId: string,
   card: Pick<Card, 'lane' | 'attempt'>,
   reason: string,
-  runId: string = DEFAULT_RUN_ID,
+  cause: CardStopCause,
+  runId: string,
+  reworkDelta: number = 0,
 ): void {
-  advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, 'scrap', 'scrapped', 0, reason, runId);
+  moveCard(stateDb, db, {
+    runId, cardId, stationId, sourceLane: card.lane, attempt: card.attempt,
+    nextLane: 'scrap', nextStatus: 'scrapped', reworkDelta, stop: { reason: redactEnvSecrets(reason), cause },
+  });
 }
 
 /** Release the active_workers slot without changing the card's state. */
@@ -6389,7 +6651,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
       if (!contained.ok) {
         escalateToHold(
           stateDb, db, cardId, stationId, card,
-          `rank station '${stationId}' selection_out '${rankCheck.selectionOut}' resolves outside the project root (${contained.reason})`,
+          cardStop('setup_failed', { what: 'rank' },
+            `rank station '${stationId}' selection_out '${rankCheck.selectionOut}' resolves outside the project root (${contained.reason})`),
           err, runId, true,
         );
         return false;
@@ -6414,7 +6677,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
         if (canonicalParent !== canonicalRoot && !canonicalParent.startsWith(canonicalRoot + sep)) {
           escalateToHold(
             stateDb, db, cardId, stationId, card,
-            `rank station '${stationId}' selection_out '${rankCheck.selectionOut}' parent resolves outside the project root`,
+            cardStop('setup_failed', { what: 'rank' },
+              `rank station '${stationId}' selection_out '${rankCheck.selectionOut}' parent resolves outside the project root`),
             err, runId, true,
           );
           return false;
@@ -6424,7 +6688,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
         const detailMsg = writeError instanceof Error ? writeError.message : 'unknown error';
         escalateToHold(
           stateDb, db, cardId, stationId, card,
-          `rank station '${stationId}' could not write selection_out '${rankCheck.selectionOut}': ${detailMsg}`,
+          cardStop('setup_failed', { what: 'rank' },
+            `rank station '${stationId}' could not write selection_out '${rankCheck.selectionOut}': ${detailMsg}`),
           err, runId, true,
         );
         return false;
@@ -6454,7 +6719,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
           }
           escalateToHold(
             stateDb, db, cardId, stationId, card,
-            `rank station '${stationId}' selection_out '${rankCheck.selectionOut}' resolves outside owned_paths: ${describeIntegrity(containment)}`,
+            cardStop('setup_failed', { what: 'rank' },
+              `rank station '${stationId}' selection_out '${rankCheck.selectionOut}' resolves outside owned_paths: ${describeIntegrity(containment)}`),
             err, runId, true,
           );
           return false;
@@ -6468,7 +6734,7 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
       return false;
     }
     const isTerminal = terminalLanes.has(nextLane);
-    advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, nextLane, isTerminal ? 'complete' : 'ready', 0, undefined, runId);
+    advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, nextLane, isTerminal ? 'complete' : 'ready', 0, runId);
     return true;
   }
 
@@ -6484,7 +6750,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
     if (!contained.ok) {
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `rank station '${stationId}' candidates_from '${rankCheck.candidatesFrom}' resolves outside the project root (${contained.reason})`,
+        cardStop('setup_failed', { what: 'rank' },
+          `rank station '${stationId}' candidates_from '${rankCheck.candidatesFrom}' resolves outside the project root (${contained.reason})`),
         err, runId,
       );
       return false;
@@ -6495,7 +6762,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
     } catch {
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `rank station '${stationId}' could not read candidates_from '${rankCheck.candidatesFrom}'`,
+        cardStop('setup_failed', { what: 'rank' },
+          `rank station '${stationId}' could not read candidates_from '${rankCheck.candidatesFrom}'`),
         err, runId,
       );
       return false;
@@ -6505,8 +6773,9 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
       // Fail-closed: never present a garbled board to a human (the original HITL reply-and-resume work).
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        `rank station '${stationId}' candidates_from '${rankCheck.candidatesFrom}' is not ` +
-          `a JSON array of strings or {id, label} objects`,
+        cardStop('setup_failed', { what: 'rank' },
+          `rank station '${stationId}' candidates_from '${rankCheck.candidatesFrom}' is not ` +
+            `a JSON array of strings or {id, label} objects`),
         err, runId,
       );
       return false;
@@ -6527,7 +6796,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
         cardId,
         stationId,
         card,
-        `rank station '${stationId}' could not read criticPromptFile '${rankCheck.criticPromptFile}'`,
+        cardStop('setup_failed', { what: 'prompt' },
+          `rank station '${stationId}' could not read criticPromptFile '${rankCheck.criticPromptFile}'`),
         err,
         runId,
       );
@@ -6569,7 +6839,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
           cardId,
           stationId,
           card,
-          `rank station '${stationId}' has hitlEnabled but flow declares no egress channel`,
+          cardStop('setup_failed', { what: 'rank' },
+            `rank station '${stationId}' has hitlEnabled but flow declares no egress channel`),
           err,
           runId,
         );
@@ -6639,7 +6910,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
           const detail = renderError instanceof Error ? renderError.message : 'unknown error';
           escalateToHold(
             stateDb, db, cardId, stationId, card,
-            `rank station '${stationId}' could not render ask_template: ${detail}`,
+            cardStop('setup_failed', { what: 'rank' },
+              `rank station '${stationId}' could not render ask_template: ${detail}`),
             err, runId,
           );
           return false;
@@ -6660,7 +6932,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
         if (!contained.ok) {
           escalateToHold(
             stateDb, db, cardId, stationId, card,
-            `rank station '${stationId}' ask_attach '${attachFile}' resolves outside the project root (${contained.reason})`,
+            cardStop('setup_failed', { what: 'rank' },
+              `rank station '${stationId}' ask_attach '${attachFile}' resolves outside the project root (${contained.reason})`),
             err, runId,
           );
           return false;
@@ -6686,7 +6959,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
           const detail = attachError instanceof Error ? attachError.message : 'unknown error';
           escalateToHold(
             stateDb, db, cardId, stationId, card,
-            `rank station '${stationId}' ask_attach '${attachFile}' failed: ${detail}`,
+            cardStop('delivery_failed', { file: attachFile },
+              `rank station '${stationId}' ask_attach '${attachFile}' failed: ${detail}`),
             err, runId,
           );
           return false;
@@ -6694,7 +6968,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
         if (attachResult.escalatedToHold) {
           escalateToHold(
             stateDb, db, cardId, stationId, card,
-            `rank station '${stationId}' ask_attach '${attachFile}' has an ambiguous pending upload — reconcile before re-running`,
+            cardStop('effect_unresolved', { idempotency_key: attachResult.idempotencyKey ?? `${correlationId}::attach::${attachFile}` },
+              `rank station '${stationId}' ask_attach '${attachFile}' has an ambiguous pending upload — reconcile before re-running`),
             err, runId,
           );
           return false;
@@ -6739,6 +7014,7 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
         });
       }
 
+      const cause = cardStop('awaiting_human', { correlation_id: correlationId }, `waiting for a person's choice (${correlationId})`);
       // Surface the correlation id on the card_log so `conduit reply` (WI-394)
       // can key on it. Written as a terminal entry — INSERT OR IGNORE semantics
       // via appendCardLog (idempotent on replay).
@@ -6749,6 +7025,7 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
         station: stationId,
         attempt: card.attempt,
         reason: correlationId,
+        cause,
       });
 
       // Park the card as held — lane unchanged (rank station holds in-place,
@@ -6756,8 +7033,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
       stateDb
         .transaction(() => {
           stateDb
-            .prepare("UPDATE cards SET status = 'held' WHERE run_id = $runId AND id = $id")
-            .run({ $runId: runId, $id: cardId });
+            .prepare("UPDATE cards SET status = 'held', stop_cause_json = $cause WHERE run_id = $runId AND id = $id")
+            .run({ $cause: JSON.stringify(cause), $runId: runId, $id: cardId });
           stateDb
             .prepare('DELETE FROM active_workers WHERE run_id = $runId AND card_id = $id AND station = $station')
             .run({ $runId: runId, $id: cardId, $station: stationId });
@@ -6784,7 +7061,6 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
         nextLane,
         isTerminal ? 'complete' : 'ready',
         0,
-        undefined,
         runId,
       );
       return true;
@@ -6794,7 +7070,12 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
     case 'scrapped': {
       const reason =
         decision.action === 'scrap' ? 'no_selection' : 'model-incompatible';
-      advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, 'scrap', 'scrapped', 0, reason, runId);
+      // The reason keeps the maker convention's one label; the cause says which failure it was.
+      const cause =
+        decision.action === 'scrap'
+          ? cardStop('no_selection', {}, reason)
+          : transformStopCause(decision.failure, rankCheck.criticModel, null, reason);
+      scrapCardDirect(stateDb, db, cardId, stationId, card, reason, cause, runId);
       return true;
     }
   }
@@ -6921,9 +7202,11 @@ function handleFanOutComplete(args: FanOutCompleteArgs): boolean {
       cardId,
       stationId,
       card,
-      `fan-out station '${stationId}' produced a non-conforming ArchitectProposal — ` +
-        `expected { children: ProposedChild[] }`,
+      cardStop('fan_out_rejected', { validation_code: 'non_conforming_proposal' },
+        `fan-out station '${stationId}' produced a non-conforming ArchitectProposal — ` +
+          `expected { children: ProposedChild[] }`),
       err,
+      runId,
     );
     return false;
   }
@@ -6967,7 +7250,8 @@ function handleFanOutComplete(args: FanOutCompleteArgs): boolean {
       cardId,
       stationId,
       card,
-      `fan-out station '${stationId}' proposal rejected: ${e.code}${where}`,
+      cardStop('fan_out_rejected', { validation_code: e.code },
+        `fan-out station '${stationId}' proposal rejected: ${e.code}${where}`),
       err,
       runId,
     );
@@ -7022,7 +7306,8 @@ function handleFanOutComplete(args: FanOutCompleteArgs): boolean {
       cardId,
       stationId,
       card,
-      `FSM illegal_transition on FAN_OUT for fan-out station '${stationId}'`,
+      cardStop('kernel_error', {},
+        `FSM illegal_transition on FAN_OUT for fan-out station '${stationId}'`),
       err,
       runId,
     );
@@ -7148,6 +7433,7 @@ function pollAwaitingChildren(
     } else {
       // decision.action === 'hold_parent': quorum unmet, or a child scrapped or held.
       // Set status='held' — NOT left in awaiting_children which would deadlock.
+      const cause = cardStop('fan_in_failed', { rule: decision.reason }, `fan-in ${decision.reason}`);
       db.appendCardLog({
         runId,
         kind: 'entered_lane',
@@ -7164,11 +7450,12 @@ function pollAwaitingChildren(
         cardId: parentId,
         station: fanOutLane,
         attempt: card.attempt,
-        reason: `fan-in ${decision.reason}`,
+        reason: cause.message,
+        cause,
       });
       stateDb
-        .prepare("UPDATE cards SET status = 'held' WHERE run_id = $runId AND id = $id")
-        .run({ $runId: runId, $id: parentId });
+        .prepare("UPDATE cards SET status = 'held', stop_cause_json = $cause WHERE run_id = $runId AND id = $id")
+        .run({ $cause: JSON.stringify(cause), $runId: runId, $id: parentId });
       anyAdvanced = true; // update lastLaneChangeAt — progress was made
     }
   }
@@ -7218,7 +7505,7 @@ function handleHeldExitFanOut(db: ConduitDB, cardId: string, _stationId: string,
   // the card at the rank station where it reads the selection and advances.
   const changes = db
     .getStateDb()
-    .prepare("UPDATE cards SET status = 'ready' WHERE run_id = $runId AND id = $id AND status = 'held'")
+    .prepare("UPDATE cards SET status = 'ready', stop_cause_json = NULL WHERE run_id = $runId AND id = $id AND status = 'held'")
     .run({ $runId: runId, $id: cardId }).changes;
 
   return changes > 0;
@@ -7378,7 +7665,7 @@ function pollHeldTimeouts(
         name: 'hitl.timeout',
         attributes: { applied: policy, correlation_id: correlationId },
       });
-      advanceCard(stateDb, db, row.id, row.lane, row.lane, row.attempt, nextLane, isTerminal ? 'complete' : 'ready', 0, undefined, runId);
+      advanceCard(stateDb, db, row.id, row.lane, row.lane, row.attempt, nextLane, isTerminal ? 'complete' : 'ready', 0, runId);
       anyResolved = true;
       continue;
     }

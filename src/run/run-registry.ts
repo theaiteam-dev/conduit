@@ -100,7 +100,7 @@ export function registerRun(
           stateDb
             .prepare(
               `UPDATE runs SET flow = $flow, project_root = $project_root, input_fingerprint = $fingerprint,
-                 status = 'running', outcome = NULL,
+                 status = 'running', outcome = NULL, stop_cause_json = NULL,
                  holder_pid = $pid, lease_acquired_at = $acquired_at, holder_start_time = $start_time, holder_clock = $clock, holder_cgroup = NULL
                WHERE run_id = $run_id`,
             )

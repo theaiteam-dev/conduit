@@ -38,7 +38,7 @@ import { createRunSlots } from '../ingress/run-slots';
 import { runFlowVersion } from '../run/interruption';
 import { getPinnedFlowVersion, main, type CliDeps, type CliIO, type RunEngineArgs } from './main';
 import { peekRunLeaseHolder } from '../run/run-lock';
-import { getRunState } from '../run/run-state';
+import { getRunState, getRunStopCause } from '../run/run-state';
 
 function makeIO(): CliIO & { lines: string[]; errors: string[] } {
   const lines: string[] = [];
@@ -773,6 +773,7 @@ describe('conduit resume: a run that has taken passes spends from one budget', (
     expect(db.getCard(RUN, `entry-${RUN}-p2`)!.lane).toBe('only');
     expect(io.errors.join('\n')).toContain('spent the run token budget');
     expect(db.getRun(RUN)!.holder_pid ?? null).toBeNull();
+    expect(getRunStopCause(db, RUN)).toMatchObject({ code: 'budget_exceeded', detail: { budget: 'tokens', limit: 1_000 } });
   });
 });
 
@@ -1239,7 +1240,7 @@ describe('conduit run: retrying a launch that failed before seeding', () => {
     const engine = completingEngine();
     expect(await runPass1(flowPath, makeDeps({ runEngine: engine.runEngine }))).toBe(0);
     expect(engine.calls).toHaveLength(0);
-    expect(io.lines.at(-1)).toContain('halted with 1 unfinished card');
+    expect(io.lines.at(-1)).toContain('halted (engine_error) with 1 unfinished card');
   });
 
   it('retries a launch killed before it could record anything: the row reads running with a dead holder', async () => {
