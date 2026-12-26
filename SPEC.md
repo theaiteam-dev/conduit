@@ -1665,11 +1665,14 @@ the card is held with `service-binding-scan-failed`. The journal
 omits the value. See the [provider contract](docs/harness-adapter-registration.md#provider-contract).
 
 **Environment of a station's command.** A `kind: deterministic` command receives the engine's
-environment, and a harness child only its adapter's allowlist. The engine adds nothing to its
-environment from files: it starts every Bun process of its own (workers, child engines,
-helpers) with `--no-env-file`, so Bun does not read a `.env` in the folder. The first process
-needs the same flag from whoever starts it; the images set it. See
-[Env files](docs/installation.md#env-files-and-what-a-station-receives).
+environment, and a harness child only its adapter's allowlist. The engine takes nothing from
+the folder it starts in, where stations may write: it starts every Bun process of its own
+(workers, child engines, helpers) with `--no-env-file`, `--env-file=/dev/null` and
+`--config=/dev/null`, so that neither a `.env` there sets a variable nor a `bunfig.toml` there
+runs a script. Every `.tsx` file of the engine names its JSX runtime, because a `tsconfig.json`
+there could replace it. The first process needs `--no-env-file --config=/dev/null` from whoever
+starts it; the images set them. See
+[Files Bun reads at start](docs/installation.md#files-bun-reads-at-start-and-what-a-station-receives).
 
 **switch_caps (issue #191).** A kernel granted `CAP_SETUID` and `CAP_SETGID` for `run_as` takes
 both out of its ambient set at start, so no child inherits them. A `kind: deterministic` station

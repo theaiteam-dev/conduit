@@ -72,7 +72,7 @@ deliver() { # deliver <event> <secret>: print the status and the answer
     -H "X-Hub-Signature-256: sha256=$signature" --data-binary "$body" "http://$webhook/example"
 }
 complete() { # complete <run id>
-  compose exec -T -u conduit listener bun --no-env-file src/cli/main.ts run status --run "$1" --json |
+  compose exec -T -u conduit listener bun --no-env-file --config=/dev/null src/cli/main.ts run status --run "$1" --json |
     grep -q '"outcome":"complete"'
 }
 event_finishes() { # event_finishes <event>

@@ -64,7 +64,7 @@ import {
   buildFlowPrereqsProbe,
   buildModelEndpointProbe,
   buildProcessContainmentProbe,
-  buildEnvFilesProbe,
+  buildStartFolderProbe,
   buildWriteConfinementProbe,
   buildRunAsProbe,
   flowRunAsUsers,
@@ -519,13 +519,20 @@ describe('buildProcessContainmentProbe — containment mechanism (issue #77)', (
   });
 });
 
-describe('buildEnvFilesProbe: whether this Bun applies --no-env-file', () => {
-  it('passes, and warns when the files are read or nothing could be checked', async () => {
-    expect((await buildEnvFilesProbe(async () => 'ignored').check()).detail).not.toContain('warning');
-    const read = await buildEnvFilesProbe(async () => 'read').check();
-    expect(read).toMatchObject({ ok: true, detail: expect.stringMatching(/^warning: Bun .* still reads \.env files/) });
-    const unknown = await buildEnvFilesProbe(async () => ({ error: 'EROFS' })).check();
-    expect(unknown).toMatchObject({ ok: true, detail: expect.stringMatching(/^warning: could not check .*EROFS$/) });
+describe('buildStartFolderProbe: which files Bun reads from the folder it starts in', () => {
+  const detail = async (check: Parameters<typeof buildStartFolderProbe>[0]) => {
+    const result = await buildStartFolderProbe(check).check();
+    expect(result.ok).toBe(true);
+    return result.detail;
+  };
+
+  it('passes, and warns when a file is read or nothing could be checked', async () => {
+    expect(await detail(async () => ({ read: [] }))).not.toContain('warning');
+    // An older Bun: the start command is exposed, the engine's own processes are not.
+    expect(await detail(async (flags) => ({ read: flags.includes('--env-file=/dev/null') ? [] : ['.env'] })))
+      .toMatch(/^warning: Bun .* reads \.env from .* Add --env-file=\/dev\/null to that command/);
+    expect(await detail(async () => ({ read: ['.env', 'bunfig.toml'] }))).toMatch(/^warning: Bun .* reads \.env and bunfig\.toml .*own processes too/);
+    expect(await detail(async () => ({ error: 'EROFS' }))).toMatch(/^warning: could not check .*EROFS$/);
   });
 
   it('is part of doctor, and not of the checks before a run', async () => {

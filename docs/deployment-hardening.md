@@ -221,8 +221,8 @@ volume itself; Conduit does not encrypt it. Mount only that one folder into the 
 and copy it away from outside: a compromised engine can overwrite what it can write.
 
 ```sh
-podman exec --user conduit <ctr> bun --no-env-file src/cli/main.ts backup /backup/conduit
-podman exec --user conduit <ctr> bun --no-env-file src/cli/main.ts backup verify /backup/conduit
+podman exec --user conduit <ctr> bun --no-env-file --config=/dev/null src/cli/main.ts backup /backup/conduit
+podman exec --user conduit <ctr> bun --no-env-file --config=/dev/null src/cli/main.ts backup verify /backup/conduit
 ```
 
 Alert on every exit code but 0. Code 3 means that some agent sessions are not in the backup.

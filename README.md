@@ -103,11 +103,11 @@ export CONDUIT_PROJECT_ROOT="$PWD/examples/tiktok-parallel-ideas"
 export CONDUIT_API_KEY=unused
 export CONDUIT_BASE_URL=unused
 
-bun --no-env-file src/cli/main.ts run \
+bun --no-env-file --config=/dev/null src/cli/main.ts run \
   examples/tiktok-parallel-ideas/flow-kernel-demo.yaml \
   --input-inline '{}' --concurrency 5 --run-id quickstart
 
-bun --no-env-file src/cli/main.ts run status --run quickstart
+bun --no-env-file --config=/dev/null src/cli/main.ts run status --run quickstart
 ```
 
 The final command should print:

@@ -41,23 +41,28 @@ historical context, not public releases or public repository history.
 - The engine no longer lets Bun load `.env` files by itself. Bun reads `.env`,
   `.env.local` and similar files from the folder it starts in, and deterministic
   stations receive the engine's environment, so values from a file that belongs
-  to another program could reach the commands of a flow. The images now start the
-  engine with `bun --no-env-file`, and the engine starts all its own processes
-  that way: workers, runs and resumes of the listener, subflow children and
-  helpers.
+  to another program could reach the commands of a flow.
+- The engine no longer lets Bun load a `bunfig.toml` from the folder it starts
+  in. Such a file can make Bun run code, and a station may be able to write
+  there. `conduit watch` no longer takes settings from a `tsconfig.json` there
+  either.
+
+  The images now start the engine with `bun --no-env-file --config=/dev/null`,
+  and the engine starts all its own processes that way: workers, runs and
+  resumes of the listener, subflow children and helpers.
 
   What to do:
   - If you start the engine with your own command, script or service file, add
-    `--no-env-file` before `src/cli/main.ts`, or set
-    `BUN_OPTIONS=--no-env-file` in its environment.
+    `--no-env-file --config=/dev/null` before `src/cli/main.ts`, or set
+    `BUN_OPTIONS="--no-env-file --config=/dev/null"` in its environment.
   - If you relied on a `.env` file being found, name it: `--env-file=<file>`. This
     includes a file mounted at `/app/.env` in a container; use `docker run
     --env-file` there.
-  - Run `conduit doctor`. Its new `env-files` line warns when your Bun version
-    accepts the flag but ignores it.
+  - Run `conduit doctor`. Its new `start-folder` line warns when your Bun version
+    accepts a flag but ignores it.
 
-  See [Env files, and what a station
-  receives](./docs/installation.md#env-files-and-what-a-station-receives).
+  See [Files Bun reads at start, and what a station
+  receives](./docs/installation.md#files-bun-reads-at-start-and-what-a-station-receives).
 
 ### Added
 

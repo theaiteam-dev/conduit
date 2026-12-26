@@ -23,7 +23,7 @@ import { Database } from 'bun:sqlite';
 import type { Card, FlowConfig } from '../types/kernel';
 import { withBusyRetry } from '../persistence/busy-retry';
 import type { ConduitDB } from '../persistence/db';
-import { bunCommand, checkEnvFilesIgnored, NO_ENV_FILE, type EnvFileCheck } from '../worker/bun-process';
+import { bunCommand, checkStartFolder, CHILD_FLAGS, START_FLAGS, type StartFolderCheck } from '../worker/bun-process';
 import type { WorkerMessage } from '../worker/ipc-protocol';
 import { parseWorkerMessage, serializeWorkerMessage } from '../worker/ipc-protocol';
 import { startWorkerMain } from '../worker/worker-entry';
@@ -584,23 +584,28 @@ export function buildProcessContainmentProbe(
 }
 
 /**
- * Env-file probe: whether this Bun leaves `.env` files alone when the engine
- * tells it to. Never FAILs: a run still works, but a value in a nearby file
- * then reaches the commands of a flow.
+ * Start-folder probe: whether this Bun leaves the files of the folder it starts
+ * in alone, with the flags of the documented start command and with those of the
+ * engine's own processes. Never FAILs: a run still works, but a nearby `.env`
+ * then reaches the commands of a flow, or a nearby `bunfig.toml` runs code.
  */
-export function buildEnvFilesProbe(check: () => Promise<EnvFileCheck> = checkEnvFilesIgnored): PrereqProbe {
+export function buildStartFolderProbe(check: (flags: readonly string[]) => Promise<StartFolderCheck> = checkStartFolder): PrereqProbe {
   return {
-    name: 'env-files',
+    name: 'start-folder',
     async check() {
-      const found = await check();
-      if (found === 'ignored') return { ok: true, detail: `Bun ${Bun.version} applies ${NO_ENV_FILE}` };
-      if (found === 'read') {
-        return {
-          ok: true,
-          detail: `warning: Bun ${Bun.version} accepts ${NO_ENV_FILE} and still reads .env files, so their values reach every deterministic station. Use the Bun version the engine image has, or start Conduit in a folder without .env files`,
-        };
+      const [start, child] = [await check(START_FLAGS), await check(CHILD_FLAGS)];
+      const error = 'error' in start ? start.error : 'error' in child ? child.error : undefined;
+      if (error !== undefined) {
+        return { ok: true, detail: `warning: could not check which files Bun ${Bun.version} reads from the folder it starts in: ${error}` };
       }
-      return { ok: true, detail: `warning: could not check whether Bun ${Bun.version} applies ${NO_ENV_FILE}: ${found.error}` };
+      const readBy = (found: StartFolderCheck): string => ('read' in found ? found.read.join(' and ') : '');
+      if (readBy(child) !== '') {
+        return { ok: true, detail: `warning: Bun ${Bun.version} still reads ${readBy(child)} from the folder it starts in, in the engine's own processes too. Use the Bun version the engine image has` };
+      }
+      if (readBy(start) !== '') {
+        return { ok: true, detail: `warning: Bun ${Bun.version} still reads ${readBy(start)} from the folder it starts in when it is started with ${START_FLAGS.join(' ')}. Add --env-file=/dev/null to that command, or use the Bun version the engine image has` };
+      }
+      return { ok: true, detail: `Bun ${Bun.version} reads no .env or bunfig.toml from the folder it starts in when it is told not to` };
     },
   };
 }
@@ -4086,7 +4091,7 @@ export function buildProductionDeps(): CliDeps {
     bindHarnessRegistry: (projectRoot: string) => bindHarnessDefinitions(harnessDefinitionRegistry, projectRoot),
     runEngine: runExecutor,
     prereqs,
-    doctorProbes: [buildEnvFilesProbe()],
+    doctorProbes: [buildStartFolderProbe()],
     // Flow-aware probes: run only when a flow arg is provided (conduit doctor <flow.yaml>
     // or during run/listen). Reads CONDUIT_BASE_URL at probe time, not at construction,
     // so env changes between doctor invocations are reflected correctly.

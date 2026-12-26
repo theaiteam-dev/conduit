@@ -183,7 +183,7 @@ describe('engine Dockerfile — static content (unconditional)', () => {
 
   it('starts the kernel through tini, which reaps orphans even when it is not PID 1 (issue #233)', () => {
     const entrypoints = readDockerfile().split('\n').filter((l) => /^\s*ENTRYPOINT\b/i.test(l));
-    expect(entrypoints).toEqual(['ENTRYPOINT ["/usr/local/bin/tini", "-s", "--", "bun", "--no-env-file", "src/cli/main.ts"]']);
+    expect(entrypoints).toEqual(['ENTRYPOINT ["/usr/local/bin/tini", "-s", "--", "bun", "--no-env-file", "--config=/dev/null", "src/cli/main.ts"]']);
   });
 
   it('pins a tini checksum for every architecture the workflows publish (issue #233)', () => {

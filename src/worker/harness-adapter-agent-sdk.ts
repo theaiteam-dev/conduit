@@ -78,7 +78,7 @@
 
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import type { HookCallback, Options, SDKMessage, SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
-import { NO_ENV_FILE } from './bun-process';
+import { CHILD_FLAGS } from './bun-process';
 import type {
   HarnessAdapter, HarnessInvocation, HarnessResult, BinaryProbe, RateLimitSnapshot, RateLimitWindow,
 } from './harness-adapter';
@@ -652,7 +652,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           env,
           pathToClaudeCodeExecutable: executable,
           // The SDK starts a script with Bun, in the project folder. It puts these before a native binary's arguments too.
-          ...(/\.(?:[jt]sx?|mjs)$/.test(executable) ? { executableArgs: [NO_ENV_FILE] } : {}),
+          ...(/\.(?:[jt]sx?|mjs)$/.test(executable) ? { executableArgs: [...CHILD_FLAGS] } : {}),
           settingSources: [],
           permissionMode: 'default',
           abortController,

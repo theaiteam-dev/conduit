@@ -289,7 +289,7 @@ describe('agent-sdk adapter: options handed to the SDK', () => {
       writeFileSync(command, '', { mode: 0o755 });
       const { query, seen } = ok();
       await makeAdapter(query, { command }).invoke(invocation({ gate: allowAll }));
-      expect(seen[0]).toMatchObject({ pathToClaudeCodeExecutable: command, executableArgs: ['--no-env-file'] });
+      expect(seen[0]).toMatchObject({ pathToClaudeCodeExecutable: command, executableArgs: ['--no-env-file', '--config=/dev/null', '--env-file=/dev/null'] });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
