@@ -78,7 +78,7 @@ stations:
       prompt_version: "1"
       output_schema:
         fields:
-          - { name: children, type: object, required: true }
+          - { name: children, type: array, items: object, required: true }
     inputs: [selected.json]
     outputs: [plan.json]
     fan_out: 10

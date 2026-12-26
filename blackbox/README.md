@@ -15,6 +15,10 @@ user or CI consumer actually sees, not internal implementation details.
   run, resume, explain, doctor and build. A marker file detects dispatch.
 - `unsafe-command-arg.test.ts` checks that an unsafe argument on the second
   station blocks the same commands before the first station runs (#229).
+- `output-schema-lists.test.ts` checks that an answer with too few list items
+  fails its station with the field named, on a transform and a harness station,
+  that a corrected answer passes, and that `conduit explain` reports a bad
+  `output_schema` (#228).
 - `golden-journey.test.ts` — the FR-1 golden Studio journey (WI-679): signed
   Slack event → real `conduit run` → HITL rank ask → Socket Mode reply →
   real `conduit resume` → terminal `done`, asserted entirely through public

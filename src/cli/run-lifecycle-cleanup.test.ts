@@ -495,7 +495,7 @@ stations:
       model: test-model
       prompt_file: prompts/plan.md
       prompt_version: "1"
-      output_schema: { fields: [{ name: children, type: object, required: true }] }
+      output_schema: { fields: [{ name: children, type: array, items: object, required: true }] }
     inputs: [brief.json]
     outputs: [children.json]
     fan_out: 2

@@ -231,3 +231,78 @@ describe('buildOutputSchema — optional field enforcement (AC5)', () => {
     expect(error).toContain('note');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #228: strict object and number, and the list and length rules.
+// ---------------------------------------------------------------------------
+
+describe('buildOutputSchema — object, number and array types (issue #228)', () => {
+  const check = (field: Omit<StationOutputField, 'name' | 'required'>, value: unknown): string | undefined => {
+    const result = buildOutputSchema([{ name: 'f', required: true, ...field }]).validate({ f: value });
+    return result.ok ? undefined : result.error;
+  };
+
+  it('object accepts an object and refuses a list, with the fix, and null', () => {
+    expect(check({ type: 'object' }, {})).toBeUndefined();
+    expect(check({ type: 'object' }, [1])).toBe('Field "f" has wrong type: expected object but got array. Declare a list as type: array');
+    expect(check({ type: 'object' }, null)).toBe('Field "f" has wrong type: expected object but got null');
+  });
+
+  it('number refuses NaN and infinities', () => {
+    for (const value of [NaN, Infinity, -Infinity, JSON.parse('1e999')]) {
+      expect(check({ type: 'number' }, value)).toContain('expected number but got a number that is not finite');
+    }
+  });
+
+  it('array accepts any list, including an empty one, and nothing else', () => {
+    for (const value of [[], [1, 'a', null, {}]]) expect(check({ type: 'array' }, value)).toBeUndefined();
+    for (const value of [{}, null, 'a', { length: 0 }]) expect(check({ type: 'array' }, value)).toContain('expected array but got');
+  });
+
+  it.each([
+    ['string', ['a'], 1, 'number'],
+    ['number', [1], '1', 'string'],
+    ['boolean', [false], 0, 'number'],
+    ['object', [{}], [], 'array'],
+    ['object', [{}], null, 'null'],
+  ])('items: %s names the first bad item', (items, good, bad, got) => {
+    expect(check({ type: 'array', items }, good)).toBeUndefined();
+    expect(check({ type: 'array', items }, [...good, bad])).toStartWith(`Field "f" item [1] has wrong type: expected ${items} but got ${got}`);
+  });
+
+  it('min_items and max_items are inclusive', () => {
+    const rule = { type: 'array', min_items: 2, max_items: 3 };
+    expect(check(rule, [])).toBe('Field "f" has 0 items, needs at least 2');
+    expect(check(rule, [1])).toBe('Field "f" has 1 item, needs at least 2');
+    expect(check(rule, [1, 2])).toBeUndefined();
+    expect(check(rule, [1, 2, 3])).toBeUndefined();
+    expect(check(rule, [1, 2, 3, 4])).toBe('Field "f" has 4 items, allows at most 3');
+    expect(check({ type: 'array', max_items: 0 }, [])).toBeUndefined();
+    expect(check({ type: 'array', max_items: 0 }, [1])).toBe('Field "f" has 1 item, allows at most 0');
+  });
+
+  it('unique compares strings and numbers by value', () => {
+    expect(check({ type: 'array', items: 'string', unique: true }, ['a', 'b', 'a'])).toBe('Field "f" item [2] repeats item [0], and items must be unique');
+    expect(check({ type: 'array', items: 'number', unique: true }, [1, 1.0])).toContain('item [1] repeats item [0]');
+    expect(check({ type: 'array', items: 'string', unique: true }, ['a', 'A', 'a '])).toBeUndefined();
+    expect(check({ type: 'array', items: 'string', unique: false }, ['a', 'a'])).toBeUndefined();
+  });
+
+  it('min_length and item_min_length do not count surrounding whitespace', () => {
+    expect(check({ type: 'string', min_length: 1 }, ' \n\t ')).toBe('Field "f" has 0 characters not counting surrounding whitespace, needs at least 1');
+    expect(check({ type: 'string', min_length: 3 }, ' ab ')).toBe('Field "f" has 2 characters not counting surrounding whitespace, needs at least 3');
+    expect(check({ type: 'string', min_length: 3 }, 'a b')).toBeUndefined();
+    expect(check({ type: 'string', min_length: 2 }, '😀')).toContain('has 1 character ');
+    expect(check({ type: 'array', items: 'string', item_min_length: 1 }, ['a', ' '])).toStartWith('Field "f" item [1] has 0 characters');
+  });
+
+  it('applies the rules to an optional field only when it is present', () => {
+    const schema = buildOutputSchema([{ name: 'f', type: 'array', required: false, min_items: 1 }]);
+    expect(schema.validate({}).ok).toBe(true);
+    expect(schema.validate({ f: [] }).ok).toBe(false);
+  });
+
+  it('reports an absent field named like an Object method as missing', () => {
+    expect(expectErr(buildOutputSchema([{ name: 'toString', type: 'string', required: true }]).validate({}))).toContain('missing');
+  });
+});

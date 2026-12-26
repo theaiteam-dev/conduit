@@ -158,7 +158,7 @@ stations:
       model: ${PLANNER_MODEL}
       prompt_file: prompts/plan.md
       prompt_version: "1"
-      output_schema: { fields: [{ name: children, type: object, required: true }] }
+      output_schema: { fields: [{ name: children, type: array, items: object, required: true }] }
     inputs: []
     outputs: [children.json]
     fan_out: ${opts.fanOut}
