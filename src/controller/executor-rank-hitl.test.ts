@@ -13,10 +13,9 @@
  *     advances the card; 'scrap' scraps it; 'escalate' (a hold-timeout value, not
  *     a RankDecision variant) maps to stay-held / needs-judgment;
  *   - NEVER auto-selects a candidate (RankDecision has no 'selected' variant).
- * On `conduit resume` after a human selection is recorded (slack.ts::
- * getRecordedHitlSelection returns non-null), the held-exit seam
- * (executor.ts::handleHeldExitFanOut, the WI-396 stub) un-holds the card and
- * advances it past the rank station to deliver the CHOSEN candidate to terminal.
+ * On `conduit resume` after a person answers the card's question (slack.ts::
+ * applyHitlReply), the executor advances the card past the rank
+ * station to deliver the CHOSEN candidate to terminal.
  *
  * ---------------------------------------------------------------------------
  * Contract this file pins (authoritative schema from Hannibal, WI-398)
@@ -39,10 +38,9 @@
  *                                         egressSend(real) directly, both call
  *                                         transport.post, so a crash-recovery
  *                                         re-post is always visible (AC2).
- *   - slack.ts::getRecordedHitlSelection — mocked to drive the resume path.
- *   - quality/rank.ts::runRankCheck, slack.ts::postHitlHold/egressSend, and the
+ *   - quality/rank.ts::runRankCheck, slack.ts::postHitlHold/egressSend/applyHitlReply, and the
  *     checkpoint.ts outbox — all REAL (the real idempotency discipline is under
- *     test; only the network transport + selection read are stubbed).
+ *     test; only the network transport is stubbed).
  *
  * FIXTURE NOTE: the FlowConfig is hand-built (not loadFlow'd). The loader's
  * YAML→rankCheck parsing is a complementary concern for load.ts; a rank station
@@ -75,10 +73,11 @@ import { runExecutor } from './executor';
 
 // ── slack.ts module seam: mock the HITL boundary, keep everything else real ──
 import * as slackNs from '../channels/slack';
+import { applyHitlReply } from '../channels/slack';
 
 // Snapshot the REAL exports into a plain object NOW, before mock.module runs.
 // `slackNs` is a LIVE namespace — once mock.module patches the module below,
-// `slackNs.getRecordedHitlSelection` would point at the mock, so we cannot rely
+// `slackNs.createSlackTransport` would point at the mock, so we cannot rely
 // on `slackNs` for the restore. This frozen snapshot holds the originals.
 const realSlack: Record<string, unknown> = { ...slackNs };
 
@@ -101,21 +100,17 @@ const createSlackTransportMock = mock((_config: { botToken: string }) => ({
   uploadFile: uploadSpy,
 }));
 
-let recordedSelection: string | null = null;
-const getRecordedHitlSelectionMock = mock((_db: unknown, _cardId: string) => recordedSelection);
-
 mock.module('../channels/slack', () => ({
   ...realSlack,
   // postHitlHold + egressSend stay REAL (real outbox idempotency is under test);
-  // only the transport (the Slack network) and the selection read are stubbed.
+  // only the transport (the Slack network) is stubbed.
   createSlackTransport: createSlackTransportMock,
-  getRecordedHitlSelection: getRecordedHitlSelectionMock,
 }));
 
 // Restore the REAL channels/slack exports after this file's tests finish.
 // Without this, the module-scope mock.module above leaks into other suites
 // (egress.test.ts, reply.test.ts) when `bun test` runs the full suite, where
-// they would see the mocked getRecordedHitlSelection and fail. Restoring to the
+// they would see the mocked createSlackTransport and fail. Restoring to the
 // pre-mock snapshot (not the live `slackNs`) is what actually undoes the mock.
 afterAll(() => {
   mock.module('../channels/slack', () => realSlack);
@@ -234,11 +229,9 @@ beforeEach(() => {
   process.chdir(projectDir);
   db = null;
   adapterCalls = [];
-  recordedSelection = null;
   postSpy.mockClear();
   uploadSpy.mockClear();
   createSlackTransportMock.mockClear();
-  getRecordedHitlSelectionMock.mockClear();
 });
 
 afterEach(() => {
@@ -296,6 +289,11 @@ async function runAt(flow: FlowConfig, t: number): Promise<void> {
     adapter: rankAdapter(),
     io,
   } as RunEngineArgs);
+}
+
+/** A person answers the card's question, as `conduit reply` does. */
+function reply(selection: string): void {
+  expect(applyHitlReply(db!, STABLE_HITL_KEY, selection).resumed).toBe(true);
 }
 
 /** True iff the card's card_log shows it departing FROM `lane` (it ran that station). */
@@ -422,7 +420,6 @@ describe('runExecutor rank+HITL — never auto-selects a candidate (WI-398 AC3, 
     seedCardAtRank(db);
     const flow = buildRankFlow(projectDir, { hitlEnabled: true, noSelectionPolicy: 'scrap' });
 
-    recordedSelection = null; // no human has replied
     await run(flow);
     await run(flow); // a resume with still-no-selection must not auto-advance it
 
@@ -437,8 +434,7 @@ describe('runExecutor rank+HITL — never auto-selects a candidate (WI-398 AC3, 
 });
 
 // ===========================================================================
-// AC4 + AC6 — a recorded human selection (via conduit reply / getRecordedHitl-
-//        Selection) lets resume advance the held card past the rank station to
+// AC4 + AC6 — a recorded human selection (via conduit reply) lets resume advance the held card past the rank station to
 //        deliver the chosen candidate to terminal.
 // ===========================================================================
 
@@ -449,18 +445,15 @@ describe('runExecutor rank+HITL — resume after a recorded selection advances t
     const flow = buildRankFlow(projectDir, { hitlEnabled: true, noSelectionPolicy: 'scrap' });
 
     // First run posts the hold and parks the card held (no selection yet).
-    recordedSelection = null;
     await run(flow);
     expect(db.getCard(DEFAULT_RUN_ID, CARD_ID)?.status).toBe('held'); // precondition: it held
 
     // A human records a selection (via conduit reply / WI-394).
-    recordedSelection = 'c2';
+    reply('c2');
 
     // Resume: the held-exit path consults the recorded selection and advances.
     await run(flow);
 
-    // The recorded selection was consulted (kernel used the human's pick)…
-    expect(getRecordedHitlSelectionMock).toHaveBeenCalled();
     // …and the card advanced past the rank station to a terminal lane.
     const card = db.getCard(DEFAULT_RUN_ID, CARD_ID);
     expect(card?.status).not.toBe('held');
@@ -524,7 +517,6 @@ describe('runExecutor rank+HITL — hold-timeout enforcement (WI-398 AC5 / FR-14
     await run(flow); // t=1000: posts the short-list, parks the card held
     expect(db.getCard(DEFAULT_RUN_ID, CARD_ID)?.status).toBe('held');
 
-    recordedSelection = null; // human never replied
     await runAt(flow, 1031); // 31s elapsed >= 30s window → timeout fires
 
     const card = db.getCard(DEFAULT_RUN_ID, CARD_ID);
@@ -540,7 +532,6 @@ describe('runExecutor rank+HITL — hold-timeout enforcement (WI-398 AC5 / FR-14
     const flow = buildRankFlow(projectDir, { hitlEnabled: true, noSelectionPolicy: 'scrap', onTimeout: 'scrap' });
 
     await run(flow); // t=1000: held
-    recordedSelection = null;
     await runAt(flow, 1010); // only 10s elapsed < 30s window
 
     const card = db.getCard(DEFAULT_RUN_ID, CARD_ID);
@@ -554,7 +545,7 @@ describe('runExecutor rank+HITL — hold-timeout enforcement (WI-398 AC5 / FR-14
     const flow = buildRankFlow(projectDir, { hitlEnabled: true, noSelectionPolicy: 'scrap', onTimeout: 'scrap' });
 
     await run(flow); // t=1000: held
-    recordedSelection = 'c1'; // the human replied (via `conduit reply`)
+    reply('c1'); // the human replied (via `conduit reply`)
     await runAt(flow, 1031); // past the deadline, but a selection exists
 
     const card = db.getCard(DEFAULT_RUN_ID, CARD_ID);
@@ -573,7 +564,6 @@ describe('runExecutor rank+HITL — hold-timeout enforcement (WI-398 AC5 / FR-14
     });
 
     await run(flow); // t=1000: held
-    recordedSelection = null;
     await runAt(flow, 1031); // timeout → proceed past the rank station
 
     const card = db.getCard(DEFAULT_RUN_ID, CARD_ID);
@@ -594,7 +584,6 @@ describe('runExecutor rank+HITL — hold-timeout enforcement (WI-398 AC5 / FR-14
     });
 
     await run(flow); // t=1000: held
-    recordedSelection = null;
     await runAt(flow, 1031); // timeout → escalate
 
     const card = db.getCard(DEFAULT_RUN_ID, CARD_ID);
@@ -785,10 +774,7 @@ describe('runExecutor rank+HITL — flow-computed candidates (the original HITL 
 
     // The human replied (thread reply / button / conduit reply — all converge
     // on the recorded selection this seam models).
-    recordedSelection = 'Bubblegum Beach';
-    db.getStateDb()
-      .prepare("UPDATE cards SET status = 'ready' WHERE id = $id")
-      .run({ $id: CARD_ID });
+    reply('Bubblegum Beach');
     await runAt(flow, 1010);
 
     const selectionPath = join(projectDir, 'work', 'selection.json');
@@ -872,7 +858,7 @@ describe('runExecutor rank+HITL — flow-computed candidates (the original HITL 
     expect(db.getCard(DEFAULT_RUN_ID, CARD_ID)?.status).toBe('held');
 
     // The human replied — the resume path would write selection_out.
-    recordedSelection = 'Bubblegum Beach';
+    reply('Bubblegum Beach');
     db.getStateDb().prepare("UPDATE cards SET status = 'ready' WHERE id = $id").run({ $id: CARD_ID });
     await runAt(flow, 1010);
 
@@ -903,7 +889,7 @@ describe('runExecutor rank+HITL — flow-computed candidates (the original HITL 
     await run(flow); // posts the ask, holds the card
     expect(db.getCard(DEFAULT_RUN_ID, CARD_ID)?.status).toBe('held');
 
-    recordedSelection = 'Bubblegum Beach';
+    reply('Bubblegum Beach');
     db.getStateDb().prepare("UPDATE cards SET status = 'ready' WHERE id = $id").run({ $id: CARD_ID });
     await runAt(flow, 1010);
 
