@@ -8,7 +8,7 @@ sig = "590ee08aafd66b64"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/controller/executor.ts#runExecutor"
-sig = "27f30fb82c68a163"
+sig = "a0e4bc233ce94d06"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -208,7 +208,7 @@ sig = "42305bed0d797a53"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/worker/cgroup-containment.ts#prepareContainedCommand"
-sig = "5b4f275529e7412c"
+sig = "156c58bd26c4f6a2"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -248,7 +248,7 @@ sig = "789d8a3c7b448ad9"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/worker/worker-entry.ts#makeRunStation"
-sig = "781f013145d5e989"
+sig = "29ab0c6d3a6de5d6"
 
 [[bindings]]
 doc = "docs/agent-sdk-structured-output.md"

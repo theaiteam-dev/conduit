@@ -84,10 +84,13 @@ describe('runWorkerProcess — runs a deterministic station and reports MARK_DON
   it('refuses to dispatch outside the driver cgroup', async () => {
     const h = makeIO();
     runWorkerProcess({ projectRoot: dir, cgroupParent: '/unavailable' }, h.io);
-    h.deliver(start('c1', 'ok'));
+    h.deliver(start('c1', 'ok', 1));
     for (let n = 0; n < 100 && !h.sent.length; n++) await Bun.sleep(10);
-    expect(h.sent[0]).toMatchObject({ type: 'MARK_DONE', outcome: 'scrap' });
-    expect(h.errs.join(' ')).toContain('cannot use the driver cgroup');
+    expect(h.sent[0]).toMatchObject({
+      type: 'MARK_DONE', outcome: 'hold', attempt: 1,
+      hold: { what: 'containment', reason: expect.stringContaining("cannot use the engine's cgroup /unavailable: ") },
+    });
+    expect(h.errs.join(' ')).toContain("cannot use the engine's cgroup /unavailable: ");
   });
 
   it('reports success for a station whose command exits 0, echoing the attempt', async () => {
@@ -116,7 +119,7 @@ describe('runWorkerProcess — runs a deterministic station and reports MARK_DON
 
     const done = h.sent[0]!;
     if (done.type !== 'MARK_DONE') throw new Error('wrong variant');
-    // NOT a terminal 'scrap' verdict: the worker reports the failure and the
+    // NOT a verdict on the card: the worker reports the failure and the
     // kernel decides retry-vs-scrap against per_card.max_execution_attempts,
     // matching the synchronous path's count-and-retry semantics.
     expect(done.outcome).toBe('failed');
@@ -129,7 +132,7 @@ describe('runWorkerProcess — runs a deterministic station and reports MARK_DON
     runWorkerProcess({ projectRoot: dir }, h.io);
     h.deliver(start('c1', 'ok', 0, { command: 'touch', args: [marker], allowlist: ['true'] }));
     for (let n = 0; n < 100 && !h.sent.length; n++) await Bun.sleep(10);
-    expect(h.sent[0]).toMatchObject({ type: 'MARK_DONE', outcome: 'scrap' });
+    expect(h.sent[0]).toMatchObject({ type: 'MARK_DONE', outcome: 'hold', hold: { what: 'worker', reason: expect.stringContaining('command refused') } });
     expect(existsSync(marker)).toBe(false);
   });
 

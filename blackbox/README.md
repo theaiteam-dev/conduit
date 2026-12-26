@@ -339,6 +339,13 @@ user or CI consumer actually sees, not internal implementation details.
   POSTs the same delivery twice: the first answers `202` `accepted` with a
   `run_id`, the second `200 {"outcome":"duplicate","run_id":…}` with the same
   id, and `conduit run status --run <id>` finds that run.
+- `pool-cgroup-lost.test.ts`: a station makes the kernel's cgroup read-only
+  during the run (issue #244). The next station's command does not run, and its
+  card is held there with the reason and no attempt spent, in a pooled worker
+  and in the kernel. An effectful station leaves no pending intent. It needs
+  cgroup v2 and a user other than root, and is skipped without them. With
+  `CONDUIT_REQUIRE_CGROUP_CONTAINMENT=1`, as in CI, it fails instead when it
+  cannot create a cgroup.
 - `scaffold.test.ts` — pins the plumbing in this file (test-script scoping,
   the required `blackbox` CI job's name and unfiltered trigger).
 

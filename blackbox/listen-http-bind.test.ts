@@ -21,7 +21,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
-import { reserveEphemeralPort } from "./harness/journey-harness";
+import { reservePort } from "./harness/journey-harness";
 
 const CONDUIT_ENTRY = join(import.meta.dir, "..", "src", "cli", "main.ts");
 const JOURNEY_TIMEOUT_MS = 60_000;
@@ -268,7 +268,7 @@ describe.skipIf(process.platform !== "linux")("conduit listen HTTP bind (#44)", 
   test(
     "a Socket-Mode-only flow opens no listening port",
     async () => {
-      const port = reserveEphemeralPort();
+      const port = reservePort();
       const l = await startListen(SOCKET_INGRESS, ["--port", String(port)]);
 
       expect(l.stdout()).toContain("conduit listen: no HTTP listener");
@@ -282,7 +282,7 @@ describe.skipIf(process.platform !== "linux")("conduit listen HTTP bind (#44)", 
   test(
     "a webhook flow with no --bind listens on loopback only",
     async () => {
-      const port = reserveEphemeralPort();
+      const port = reservePort();
       const l = await startListen(WEBHOOK_INGRESS, ["--port", String(port)]);
 
       expect(l.stdout()).toContain(`conduit listen: serving ingress on http://127.0.0.1:${port}`);
@@ -307,7 +307,7 @@ describe.skipIf(process.platform !== "linux")("conduit listen HTTP bind (#44)", 
   test(
     "a webhook flow with --bind 0.0.0.0 listens on every interface",
     async () => {
-      const port = reserveEphemeralPort();
+      const port = reservePort();
       const l = await startListen(WEBHOOK_INGRESS, ["--port", String(port), "--bind", "0.0.0.0"]);
 
       expect(l.stdout()).toContain(`conduit listen: serving ingress on http://0.0.0.0:${port} (--bind 0.0.0.0)`);

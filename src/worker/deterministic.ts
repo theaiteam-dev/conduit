@@ -20,7 +20,7 @@
  */
 
 import { killContained, trackProcessGroup, untrackProcessGroup } from './process-group';
-import { prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
+import { cgroupJoinError, prepareContainedCommand, removeCgroup, resolveContainment, type Containment } from './cgroup-containment';
 import { withSwitchCapabilities, type AmbientCapabilityOps } from './run-as';
 
 // ---------------------------------------------------------------------------
@@ -249,6 +249,9 @@ function spawnCommand(argv: string[], cwd: string | undefined, env: Record<strin
  * cgroup where the host allows it. Both are SIGKILLed when the timeout fires
  * and again once the command has exited, so a descendant it backgrounded
  * neither keeps running nor holds the output pipes open past the return.
+ *
+ * Throws CgroupUnavailableError when the command could not get its own cgroup.
+ * It has not run then.
  */
 export async function runDeterministic(
   cmd: DeterministicCommand,
@@ -341,6 +344,9 @@ export async function runDeterministic(
   } finally {
     if (cgroup !== undefined) await removeCgroup(cgroup);
   }
+
+  const joinError = cgroupJoinError(contained, exitCode, stderr);
+  if (joinError !== undefined) throw joinError;
 
   // Distinguish OUR timeout-kill from a normal exit or an unrelated SIGKILL
   // (OOM-killer, a child that self-kills). Both must hold: our timer fired, and

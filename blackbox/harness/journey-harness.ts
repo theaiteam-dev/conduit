@@ -257,12 +257,22 @@ async function waitForCondition(
   }
 }
 
-/** Binds an ephemeral port by opening then immediately closing a throwaway server. */
-export function reserveEphemeralPort(): number {
-  const probe = Bun.serve({ port: 0, fetch: () => new Response("ok") });
-  const port = Number(probe.url.port);
-  probe.stop(true);
-  return port;
+/**
+ * A free port for a server the test starts later. It lies below Linux's default
+ * ephemeral range (32768 and up), so no `port: 0` server or outgoing connection
+ * of a test file running in parallel can take it in between, or while a listener
+ * restarts. The harness would then talk to that other server.
+ */
+export function reservePort(): number {
+  for (let tries = 0; ; tries++) {
+    const port = 20_000 + Math.floor(Math.random() * 12_000);
+    try {
+      Bun.serve({ port, fetch: () => new Response("ok") }).stop(true);
+      return port;
+    } catch (err) {
+      if (tries >= 20) throw err;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1070,7 +1080,7 @@ export async function startJourneyHarness(opts?: {
   });
   const signingSecret = randomUUID();
   const appToken = `xapp-test-${randomUUID()}`;
-  const listenerPort = reserveEphemeralPort();
+  const listenerPort = reservePort();
   const listenerBaseUrl = `http://127.0.0.1:${listenerPort}`;
 
   const env: Record<string, string> = {

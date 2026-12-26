@@ -140,6 +140,15 @@ historical context, not public releases or public repository history.
 
 ### Fixed
 
+- A deterministic station whose command cannot run in the engine's cgroup now
+  holds its card with the reason and spends no attempt
+  ([#244](https://github.com/theaiteam-dev/conduit/issues/244)). This happens
+  when the host takes the cgroup away during a run. Before, a pooled worker
+  scrapped the card, and at `--concurrency 1` the run ended with a fatal error
+  and left the card `working`. The cause is `setup_failed` with
+  `what: containment`. A pooled worker that cannot start the command for another
+  reason, such as a missing program on a host without cgroups, also holds the card now, with
+  `what: worker` and the real error.
 - Changing `flow.yaml` during a run with `--concurrency` above 1 no longer
   affects its workers ([#240](https://github.com/theaiteam-dev/conduit/issues/240)).
   Each pooled worker used to load the file again. If it did not load at that

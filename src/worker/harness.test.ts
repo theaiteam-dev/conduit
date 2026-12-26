@@ -13,7 +13,7 @@
  *     station body; the MARK_DONE the harness emits carries an OUTCOME only
  *     (success | rework | scrap) — never artifact bytes.
  *   - A station body that throws is reported as a MARK_DONE failure outcome
- *     ('scrap'), not a silent hang and not an unhandled crash.
+ *     ('hold'), not a silent hang and not an unhandled crash.
  *
  * The kernel-side post-work transition/checkpoint/journal and the actual
  * renewLease DB write are NOT this item — the harness only SIGNALS the heartbeat
@@ -29,7 +29,7 @@
  *   // The result of running ONE station body. The harness translates this into
  *   // the MARK_DONE outcome. References (paths) live on disk; never bytes here.
  *   export interface StationRunResult {
- *     outcome: 'success' | 'rework' | 'scrap';
+ *     outcome: 'success' | 'rework' | 'failed' | 'hold';
  *     attempt: number;
  *   }
  *
@@ -55,7 +55,7 @@
  *
  *   // Handle one START_WORK end to end: schedule heartbeats, run the body,
  *   // stop heartbeats, emit exactly one MARK_DONE. NEVER throws — a thrown body
- *   // is caught and reported as a 'scrap' MARK_DONE.
+ *   // is caught and reported as a 'hold' MARK_DONE.
  *   export function handleStartWork(start: StartWorkMessage, deps: HarnessDeps): Promise<void>;
  *
  * NOTE for B.A. (impl): you MAY factor a thin station-runner seam over
@@ -169,7 +169,7 @@ describe('handleStartWork — runs the body and emits one MARK_DONE (AC1)', () =
   it.each([
     ['success' as const],
     ['rework' as const],
-    ['scrap' as const],
+    ['hold' as const],
   ])('propagates the runner outcome=%s onto MARK_DONE', async (outcome) => {
     const { sent, send } = makeSendSpy();
     const timers = makeFakeTimers();
@@ -329,21 +329,22 @@ describe('handleStartWork — no DB writer constructed (NFR-3, AC3)', () => {
 // ---------------------------------------------------------------------------
 
 describe('handleStartWork — thrown body reported as failure (AC4)', () => {
-  it('reports a scrap MARK_DONE when the station body throws', async () => {
+  it('reports a hold with the error, for the attempt it was sent, when the station body throws', async () => {
     const { sent, send } = makeSendSpy();
     const timers = makeFakeTimers();
     const runStation = async () => {
       throw new Error('model adapter exploded');
     };
 
-    // Must NOT reject — the harness catches and reports.
-    await handleStartWork(START, { runStation, send, timers: timers.timers });
+    // Must NOT reject — the harness catches and reports. The kernel drops a
+    // message for another attempt, so the attempt has to be the one it sent.
+    await handleStartWork({ ...START, attempt: 2 }, { runStation, send, timers: timers.timers });
 
     const markDones = sent.filter((m) => m.type === 'MARK_DONE');
     expect(markDones).toHaveLength(1);
     const done = markDones[0];
     if (done.type !== 'MARK_DONE') throw new Error('wrong variant');
-    expect(done.outcome).toBe('scrap');
+    expect(done).toMatchObject({ outcome: 'hold', attempt: 2, hold: { what: 'worker', reason: 'model adapter exploded' } });
     expect(done.cardId).toBe('card-7');
     expect(done.station).toBe('draft');
   });

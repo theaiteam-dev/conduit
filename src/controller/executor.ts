@@ -59,7 +59,7 @@ import {
   resolveWriteConfinement,
   type WriteConfinement,
 } from '../worker/landlock-confinement';
-import { resolveContainment } from '../worker/cgroup-containment';
+import { CgroupUnavailableError, resolveContainment } from '../worker/cgroup-containment';
 import { checkKeepSwitchCapabilities, prepareRunAsCall, readRunAsOutput, RUN_AS_FAILED_CODE, SWITCH_CAPS_KEEP, type RunAsSpec } from '../worker/run-as';
 import { attemptClaim, beginWork, renewLease, reconcile } from '../dispatch/claim';
 import { checkCommandAllowed, runDeterministic, deterministicCardEnv, type DeterministicResult } from '../worker/deterministic';
@@ -834,10 +834,9 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
           workerHandles.delete(slotKey(msg.cardId, msg.station));
           lastLaneChangeAt = handlerNow;
         } else {
-          // failure outcome ('rework' / 'scrap'): route through the FSM with
-          // cap_policy so rework back-edges and per-card caps are honoured,
-          // mirroring the synchronous path.
           if (msg.outcome === 'rework') {
+            // Route through the FSM with cap_policy so rework back-edges and
+            // per-card caps are honoured, mirroring the synchronous path.
             const ctx = buildTransitionContext(
               msg.station, flow, happyPathNext, terminalLanes, maxExecutionAttempts,
             );
@@ -867,11 +866,13 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
               }
             }
           } else {
-            // Direct 'scrap' signal from the worker, which sends it only when it
-            // cannot use the kernel's cgroup and so ran nothing (issue #244).
-            scrapCardDirect(stateDb, db, msg.cardId, msg.station, card, `worker outcome: ${msg.outcome}`,
-              cardStop('setup_failed', { what: 'worker' },
-                `the worker of station '${msg.station}' could not use the engine's cgroup, so it did not run the command`), runId);
+            // 'hold' (issue #244): the worker could not run the station, for example
+            // because it cannot use the kernel's cgroup. That is a problem of the
+            // host, not of the card, so no attempt is spent and a person decides.
+            // The codec refuses a 'hold' message that has no detail.
+            const { what, reason } = msg.hold!;
+            escalateToHold(stateDb, db, msg.cardId, msg.station, card,
+              cardStop('setup_failed', { what }, `the worker of station '${msg.station}' could not run the command: ${reason}`), io.err, runId);
           }
           workerHandles.delete(slotKey(msg.cardId, msg.station));
           lastLaneChangeAt = handlerNow;
@@ -2813,7 +2814,8 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
       return false;
     }
   }
-  const runStationCommand = async (): Promise<DeterministicResult | { held: string }> => {
+  // `held`: the command was never spawned, or never got past the cgroup wrapper.
+  const runStationCommand = async (): Promise<DeterministicResult | { held: CardStopCause }> => {
     try {
       return await runDeterministic(
         { command: stationConfig.command!, args: stationConfig.args ?? [] },
@@ -2824,7 +2826,11 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
       );
     } catch (runErr) {
       if (keepSwitchCaps && (runErr as { code?: string }).code === RUN_AS_FAILED_CODE) {
-        return { held: switchCapsHold((runErr as Error).message.replace(/^switch_caps: /, '')) };
+        return { held: cardStop('setup_failed', { what: 'capabilities' }, switchCapsHold((runErr as Error).message.replace(/^switch_caps: /, ''))) };
+      }
+      // Issue #244: the host's problem, not the card's. A pooled worker reports the same.
+      if (runErr instanceof CgroupUnavailableError) {
+        return { held: cardStop('setup_failed', { what: 'containment' }, `station '${stationId}' could not run the command: ${runErr.message}`) };
       }
       throw runErr;
     }
@@ -2896,9 +2902,9 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
 
     const result = await runStationCommand();
     if ('held' in result) {
-      // Nothing was spawned: the intent written above never fired.
+      // The command did not run: the intent written above never fired.
       discardIntent(stateDb, idempotencyKey);
-      escalateToHold(stateDb, db, cardId, stationId, card, cardStop('setup_failed', { what: 'capabilities' }, result.held), err, runId);
+      escalateToHold(stateDb, db, cardId, stationId, card, result.held, err, runId);
       return false;
     }
 
@@ -2960,7 +2966,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
   // ── Pure (effectful=false) deterministic station — original behaviour ──────
   const result = await runStationCommand();
   if ('held' in result) {
-    escalateToHold(stateDb, db, cardId, stationId, card, cardStop('setup_failed', { what: 'capabilities' }, result.held), err, runId);
+    escalateToHold(stateDb, db, cardId, stationId, card, result.held, err, runId);
     return false;
   }
 
