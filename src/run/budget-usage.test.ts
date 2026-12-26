@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
-import { formatBudgetTokens } from './budget-usage';
-import { buildRunUsage } from './run-json';
+import { formatBudgetTokens, formatCostLine } from './budget-usage';
+import { buildRunUsage, formatRunUsage } from './run-json';
 import { saveRunSettings } from './run-settings';
 
 let dir: string;
@@ -129,6 +129,18 @@ describe('formatBudgetTokens', () => {
   });
 });
 
+it("shows the cost against the run's own cap, which can be a saved setting (issue #236)", () => {
+  registerRun('settings: { usd: { type: number, default: 7 } }\nbudgets: { run: { max_cost_usd: "${settings.usd}" } }');
+  expect(formatCostLine(db, 'r')).toBeNull();
+  span({ inputTokens: 100, outputTokens: 0 });
+  saveRunSettings(db.getStateDb(), 'r', 1, [{ name: 'usd', value: 2.5, source: 'set' }]);
+  expect(formatCostLine(db, 'r')).toBe('cost: $0.00 of run max_cost_usd $2.50');
+  expect(buildRunUsage(db, 'r').budget).toEqual({ used: 100, max: null, raw: 100, max_cost_usd: 2.5 });
+  expect(formatRunUsage(buildRunUsage(db, 'r'))[0]).toEndWith('100 budget tokens, run max_cost_usd 2.5');
+  rmSync(join(dir, 'flow.yaml'));
+  expect(formatCostLine(db, 'r')).toBe('cost: $0.00');
+});
+
 it("uses the run's saved setting values, not the flow's defaults (issue #220)", () => {
   registerRun('settings: { max: { type: integer, default: 7 }, read: { type: number, default: 1 } }\n' +
     'budgets: { run: { max_tokens: "${settings.max}" }, token_weights: { cache_read: "${settings.read}" } }');
@@ -137,8 +149,8 @@ it("uses the run's saved setting values, not the flow's defaults (issue #220)", 
     { name: 'max', value: 5000, source: 'set' }, { name: 'read', value: 0.25, source: 'env' },
   ]);
   expect(formatBudgetTokens(db, 'r')).toBe('budget tokens: 350 of run max_tokens 5000 (raw 1100; cache weights per adapter, flow sets cache read x0.25)');
-  expect(buildRunUsage(db, 'r').budget).toEqual({ used: 350, max: 5000, raw: 1100 });
+  expect(buildRunUsage(db, 'r').budget).toEqual({ used: 350, max: 5000, raw: 1100, max_cost_usd: null });
   // The newest pass decides.
   saveRunSettings(db.getStateDb(), 'r', 2, [{ name: 'max', value: 6000, source: 'set' }]);
-  expect(buildRunUsage(db, 'r').budget).toEqual({ used: 1100, max: 6000, raw: 1100 });
+  expect(buildRunUsage(db, 'r').budget).toEqual({ used: 1100, max: 6000, raw: 1100, max_cost_usd: null });
 });

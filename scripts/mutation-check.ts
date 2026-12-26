@@ -28,7 +28,8 @@
  * --------------
  * Not a general mutation-testing run (no operator zoo, no mutation score, no
  * whole-file coverage). The manifest is hand-written and deliberately small:
- * five lines that move money into a budget, plus the one line that decides
+ * five lines that move money into a budget, the four that do so for the cost
+ * cap (issue #236), plus the one line that decides
  * the figure a Claude harness fold receives (issue #108), the term that
  * counts a transform call's cache reads (issue #156), and the two lines that
  * weight a harness call's cache reads and keep its unaccounted remainder,
@@ -156,6 +157,42 @@ const MUTANTS: Mutant[] = [
     why:
       "a child subflow's entire rolled-up spend is invisible to the parent " +
       'run, so a parent budget bounds only the work it does directly (FR-18).',
+  },
+  {
+    id: 'transform-cost-fold',
+    file: 'src/controller/executor.ts',
+    find: 'foldCost(result.costUsd);',
+    replace: '/* MUTATION-CHECK: transform cost fold deleted */',
+    guards: ['src/controller/executor-cost-cap.test.ts'],
+    why: 'budgets.run.max_cost_usd never counts a transform station or a transform critic.',
+  },
+  {
+    // Every harness fold above goes through this line, so it is the one place
+    // a harness call's dollars can be lost while its tokens still count.
+    id: 'harness-cost-fold',
+    file: 'src/controller/executor.ts',
+    find: 'if (!subflow) foldCost(usage.cost);',
+    replace: '/* MUTATION-CHECK: harness cost fold deleted */',
+    guards: ['src/controller/executor-cost-cap.test.ts', 'src/controller/executor-harness-overlap.test.ts'],
+    why: 'budgets.run.max_cost_usd never counts a harness maker, critic, billed failure or billed park.',
+  },
+  {
+    id: 'subflow-cost-fold',
+    file: 'src/controller/executor.ts',
+    find: 'budget.foldCost(Math.max(0, (result.costUsd ?? 0) - (result.deductedCostUsd ?? 0)), result.callsWithoutCost ?? 0);',
+    replace: '/* MUTATION-CHECK: subflow cost fold deleted */',
+    guards: ['src/controller/executor-cost-cap.test.ts'],
+    why: "a child subflow's cost never reaches its parent's max_cost_usd.",
+  },
+  {
+    // The same line as subflow-cost-fold: that mutant drops the child's cost,
+    // this one counts the part a resume already deducted a second time.
+    id: 'subflow-cost-deduction',
+    file: 'src/controller/executor.ts',
+    find: '(result.costUsd ?? 0) - (result.deductedCostUsd ?? 0)',
+    replace: '(result.costUsd ?? 0) /* MUTATION-CHECK: deduction deleted */',
+    guards: ['src/controller/executor-cost-cap.test.ts'],
+    why: 'a resumed parent counts what its interrupted child spent before the resume twice.',
   },
   {
     // Not a fold site: the line that decides the figure every Claude harness

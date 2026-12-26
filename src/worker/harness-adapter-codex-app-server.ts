@@ -538,6 +538,8 @@ export function createCodexAppServerHarnessAdapter(config: CodexAppServerHarness
     canRunAs: true,
     ...(config.runAs !== undefined ? { runAs: config.runAs } : {}),
     model: config.model,
+    // Issue #236: Codex reports no cost, so only a free model has one.
+    reportsCost: (stationModel) => callCost(null, stationModel ?? config.model, config.freeModels) !== null,
 
     async probeBinary(): Promise<BinaryProbe> {
       return probe();

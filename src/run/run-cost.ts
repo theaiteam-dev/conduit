@@ -86,9 +86,15 @@ export function costNotIn(row: SpanBudgetRow, childRows: readonly SpanBudgetRow[
   return gap > 1e-9 ? gap : null;
 }
 
-/** A run's cost, with every subflow child's calls counted once, at any depth. */
-export function runCost(db: ConduitDB, runId: string): CostTotal {
-  return leafRows(db, runId).reduce((total, row) => addCost(total, spanCost(costSpanOf(row))), NO_COST as CostTotal);
+/**
+ * A run's cost, with every subflow child's calls counted once, at any depth.
+ * `reportedByChild` receives each direct child's part of it, in dollars.
+ */
+export function runCost(db: ConduitDB, runId: string, reportedByChild?: Map<string, number>): CostTotal {
+  const sum = (rows: SpanBudgetRow[]) => rows.reduce((total, row) => addCost(total, spanCost(costSpanOf(row))), NO_COST as CostTotal);
+  return sum(leafRows(db, runId, new Set([runId]), (child, rows) => {
+    reportedByChild?.set(child, sum(rows).usd ?? 0);
+  }));
 }
 
 /** `$1.24`, or four decimals below a dollar, where most single calls are. */
@@ -99,16 +105,18 @@ export function dollars(usd: number): string {
 
 /**
  * `$1.24`, `$1.24 + 3 calls with no reported cost`, or `unknown (3 calls with
- * no reported cost)`. Null when there was no model call.
+ * no reported cost)`. Null when there was no model call. With a cap,
+ * `$1.24 of run max_cost_usd $20.00 + 3 calls with no reported cost`.
  */
-export function formatCost({ usd, callsWithoutCost: n }: CostTotal): string | null {
+export function formatCost({ usd, callsWithoutCost: n }: CostTotal, capUsd?: number): string | null {
+  const cap = capUsd === undefined ? '' : ` of run max_cost_usd ${dollars(capUsd)}`;
   const missing = `${n} call${n === 1 ? '' : 's'} with no reported cost`;
-  if (usd === null) return n === 0 ? null : `unknown (${missing})`;
-  return n === 0 ? dollars(usd) : `${dollars(usd)} + ${missing}`;
+  if (usd === null) return n === 0 ? null : `unknown${cap} (${missing})`;
+  return `${dollars(usd)}${cap}${n === 0 ? '' : ` + ${missing}`}`;
 }
 
 /** The `run status` and halted-run line, or null when the run made no model call. */
-export function formatRunCost(db: ConduitDB, runId: string): string | null {
-  const text = formatCost(runCost(db, runId));
+export function formatRunCost(db: ConduitDB, runId: string, capUsd?: number): string | null {
+  const text = formatCost(runCost(db, runId), capUsd);
   return text === null ? null : `cost: ${text}`;
 }

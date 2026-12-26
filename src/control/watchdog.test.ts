@@ -16,12 +16,12 @@
  *
  * Contract this file pins for src/control/watchdog.ts:
  *
- *   interface RunBudget { wallClockSeconds: number; maxTokens: number }
- *   interface ConsumptionState { runStartedAt: number; now: number; tokensSpent: number }
+ *   interface RunBudget { wallClockSeconds: number; maxTokens: number; maxCostUsd?: number }
+ *   interface ConsumptionState { runStartedAt: number; now: number; tokensSpent: number; costUsd?: number }
  *   interface ConsumptionAndon {
  *     tripped: boolean; blockNewClaims: boolean;
- *     reason?: 'wall_clock' | 'tokens';
- *     overshoot?: { wallClockSeconds?: number; tokens?: number };
+ *     reason?: 'wall_clock' | 'tokens' | 'cost';
+ *     overshoot?: { wallClockSeconds?: number; tokens?: number; costUsd?: number };
  *   }
  *   function checkConsumptionAndon(state, budget): ConsumptionAndon
  *
@@ -41,6 +41,7 @@
 import { describe, it, expect } from 'bun:test';
 import {
   checkConsumptionAndon,
+  costLeft,
   planDrain,
   checkLiveness,
   type ConsumptionState,
@@ -140,6 +141,31 @@ describe('consumption andon (AC1)', () => {
       budget({ maxTokens: 1_000_000 }),
     );
     expect(a.tripped).toBe(false);
+  });
+});
+
+describe('consumption andon: reported cost (issue #236)', () => {
+  const at = (costUsd: number, maxCostUsd?: number) => checkConsumptionAndon(consumption({ costUsd }), budget({ maxCostUsd }));
+
+  it('trips at the cap and above it, and not below', () => {
+    expect(at(4.99, 5).tripped).toBe(false);
+    expect(at(5, 5)).toEqual({ tripped: true, blockNewClaims: true, reason: 'cost', overshoot: { costUsd: 0 } });
+    expect(at(6, 5)).toMatchObject({ reason: 'cost', overshoot: { costUsd: 1 } });
+  });
+
+  it('never trips without a cap', () => {
+    expect(at(1e9).tripped).toBe(false);
+  });
+
+  it('counts a sum that rounding left just under the cap as reaching it', () => {
+    const tenCalls = Array.from({ length: 10 }).reduce<number>((sum) => sum + 0.1, 0);
+    expect(tenCalls).toBeLessThan(1);
+    expect(at(tenCalls, 1).tripped).toBe(true);
+    expect([costLeft(1, tenCalls), costLeft(1, 1.5), costLeft(1, 0.25), costLeft(Infinity, 3)]).toEqual([0, 0, 0.75, Infinity]);
+  });
+
+  it('reports tokens first when both are spent', () => {
+    expect(checkConsumptionAndon(consumption({ tokensSpent: 10, costUsd: 5 }), budget({ maxTokens: 10, maxCostUsd: 5 })).reason).toBe('tokens');
   });
 });
 

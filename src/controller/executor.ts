@@ -111,7 +111,7 @@ import {
 import type { FlowGraph } from '../checkpoint/checkpoint';
 import { checkIntegrity, isContainedIn } from '../worker/integrity';
 import type { IntegrityResult } from '../worker/integrity';
-import { checkConsumptionAndon, checkLiveness, planDrain, type ConsumptionAndon } from '../control/watchdog';
+import { checkConsumptionAndon, checkLiveness, costLeft, planDrain, type ConsumptionAndon, type RunBudgetKind } from '../control/watchdog';
 import { TRANSFORM_ADAPTER_NAME } from '../worker/adapter-cache-weights';
 import {
   isUsableBreakdown,
@@ -128,6 +128,7 @@ import { transition } from '../statemachine/transitions';
 import type { FsmState, TransitionContext } from '../statemachine/transitions';
 import { commitFanOut, evaluateFanIn } from '../dag/expand';
 import type { ArchitectProposal, FanInPolicy, FanInState } from '../dag/expand';
+import { dollars } from '../run/run-cost';
 import { runRankCheck, decideFromCandidates, parseCandidatesArtifact, type RankDecision } from '../quality/rank';
 import { aggregateByWave, checkWaveBudget, countGateReworks, decideExecutionRetry } from '../quality/rework';
 import { allSettledOrThrow } from './settle-all';
@@ -476,6 +477,10 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
     flow.budgets?.run?.max_tokens ?? Infinity,
     args.budgetMaxTokens ?? Infinity,
   );
+  const maxCostUsd = Math.min(
+    flow.budgets?.run?.max_cost_usd ?? Infinity,
+    args.budgetMaxCostUsd ?? Infinity,
+  );
   const noProgressSeconds = (flow.budgets?.liveness?.no_progress_minutes ?? 3) * 60;
   const maxExecutionAttempts = flow.budgets?.per_card?.max_execution_attempts ?? 4;
 
@@ -496,6 +501,16 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
 
   // ── Mutable run state ─────────────────────────────────────────────────────
   let tokensSpent = 0;
+  // Issue #236: the reported dollars of every call the token budget counts.
+  let costSpent = 0;
+  let costGapWarned = false;
+  const foldCost = (usd: number | null, callsWithoutCost = usd === null ? 1 : 0): void => {
+    costSpent += usd ?? 0;
+    if (callsWithoutCost === 0 || costGapWarned || !Number.isFinite(maxCostUsd)) return;
+    costGapWarned = true;
+    io.err('warning: a model call reported no cost, so budgets.run.max_cost_usd may be missing some spend. ' +
+      '`conduit run status` shows how many calls had no figure');
+  };
   // A numeric minimum alone cannot represent budgets with different
   // cache weights. Keep each caller's balance in its own units.
   const callers = (args.callerBudgets ?? []).map(({ limit, weights }) => {
@@ -528,6 +543,18 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
     return report;
   } : args.runSubflow;
   const runStartedAt = now();
+  const budget: BudgetGate = {
+    check: at => checkConsumptionAndon(
+      { runStartedAt, now: at, tokensSpent: getTokensSpent(), costUsd: costSpent },
+      { wallClockSeconds, maxTokens, maxCostUsd },
+    ),
+    remaining: at => ({
+      tokens: maxTokens - getTokensSpent(),
+      wallClockSeconds: wallClockSeconds - (at - runStartedAt),
+      costUsd: costLeft(maxCostUsd, costSpent),
+    }),
+    foldCost,
+  };
   let lastLaneChangeAt = runStartedAt;
   // WI-33: last time a synchronous adapter call (transform/gate/rank) COMPLETED,
   // sampled fresh (not the stale per-tick `currentNow`) so a long in-process model
@@ -539,22 +566,26 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
    * The cause for a tripped consumption andon. A run that is only waiting for a
    * provider's reset parked: the budget bounded the wait and nothing failed.
    */
-  const consumptionStop = (budget: 'tokens' | 'wall_clock', currentNow: number): RunStopCause => {
+  const consumptionStop = (reason: RunBudgetKind, currentNow: number): RunStopCause => {
     // The tick's time is from before its calls, and a gate can have passed since.
     const stoppedAt = now();
-    const message = consumptionHaltMessage(budget, hasHostLockWait() ? null : soonestRateLimitGate(db, runId, stoppedAt));
+    const message = consumptionHaltMessage(
+      reason === 'cost' ? `cost budget exceeded (${dollars(costSpent)} spent, limit ${dollars(maxCostUsd)})` : `${reason} budget exceeded`,
+      hasHostLockWait() ? null : soonestRateLimitGate(db, runId, stoppedAt),
+    );
     const parked = getRunParkedRelease(db, runId, stoppedAt);
-    if (parked !== null) return runStop('rate_limited', { release_at: formatReleaseAt(parked.releaseAt), budget }, message);
-    if (budget === 'wall_clock') {
-      return runStop('budget_exceeded', { budget, limit: wallClockSeconds, used: currentNow - runStartedAt }, message);
+    if (parked !== null) return runStop('rate_limited', { release_at: formatReleaseAt(parked.releaseAt), budget: reason }, message);
+    if (reason === 'wall_clock') {
+      return runStop('budget_exceeded', { budget: reason, limit: wallClockSeconds, used: currentNow - runStartedAt }, message);
     }
+    if (reason === 'cost') return runStop('budget_exceeded', { budget: reason, limit: maxCostUsd, used: costSpent }, message);
     const caller = callers.find(c => c.left <= 0);
     return caller === undefined
-      ? runStop('budget_exceeded', { budget, limit: maxTokens, used: tokensSpent }, message)
-      : runStop('budget_exceeded', { budget, limit: caller.limit, used: caller.limit - caller.left }, message);
+      ? runStop('budget_exceeded', { budget: reason, limit: maxTokens, used: tokensSpent }, message)
+      : runStop('budget_exceeded', { budget: reason, limit: caller.limit, used: caller.limit - caller.left }, message);
   };
   // A station's andon trip only ends the tick; it never prints. The consumption
-  // check after the action batch reads the same tokensSpent and currentNow, so
+  // check after the action batch reads the same accumulators and currentNow, so
   // it trips too and prints the one andon line, with the drain and rate-limit
   // wording (issue #83). That invariant is why onAndonTrip takes no reason; see
   // ExecuteStationArgs.onAndonTrip.
@@ -592,7 +623,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
     const at = now();
     // The loop's own check follows the dispatch and halts the run; a locked
     // command must not start on the tick that wakes at the deadline.
-    if (checkConsumptionAndon({ runStartedAt, now: at, tokensSpent: getTokensSpent() }, { wallClockSeconds, maxTokens }).tripped) return null;
+    if (budget.check(at).tripped) return null;
     const since = lockWaits.get(key)?.since;
     const waited = since === undefined ? 0 : at - since;
     const hold = (cause: CardStopCause): null => {
@@ -737,6 +768,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
         resolveTokenWeights(tokenWeightOverride, TRANSFORM_ADAPTER_NAME),
       );
       tokensSpent += spent;
+      foldCost(result.costUsd);
       for (const caller of callers) {
         caller.left -= weightedModelResponseTokens(result, resolveTokenWeights(caller.weights, TRANSFORM_ADAPTER_NAME));
       }
@@ -770,6 +802,8 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
       resolveTokenWeights(tokenWeightOverride, adapterName),
     );
     tokensSpent += tokens;
+    // A subflow's cost is one figure, folded where its report arrives.
+    if (!subflow) foldCost(usage.cost);
     const attributed = attributedCardId();
     if (attributed !== null) {
       cardTokens.set(attributed, (cardTokens.get(attributed) ?? 0) + tokens);
@@ -1231,10 +1265,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
         // needed here — this branch is only reached with zero in-flight workers:
         // the poolMode block above returns while any worker is live, and
         // in-process transforms complete within their tick.)
-        const gateAndon = checkConsumptionAndon(
-          { runStartedAt, now: currentNow, tokensSpent: getTokensSpent() },
-          { wallClockSeconds, maxTokens },
-        );
+        const gateAndon = budget.check(currentNow);
         if (gateAndon.tripped) {
           const stop = consumptionStop(gateAndon.reason, currentNow);
           args.onHalt?.('budget');
@@ -1338,10 +1369,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
       projectRoot,
       currentNow,
       now,
-      runStartedAt,
-      wallClockSeconds,
-      maxTokens,
-      getTokensSpent,
+      budget,
       onAndonTrip: haltOnStationAndon,
       err: io.err,
       harnessRegistry: args.harnessRegistry,
@@ -1697,10 +1725,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
           projectRoot,
           currentNow,
           now,
-          runStartedAt,
-          wallClockSeconds,
-          maxTokens,
-          getTokensSpent,
+          budget,
           onAndonTrip: haltOnStationAndon,
           err: io.err,
           harnessRegistry: args.harnessRegistry,
@@ -1759,10 +1784,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
               projectRoot,
               currentNow,
               now,
-              runStartedAt,
-              wallClockSeconds,
-              maxTokens,
-              getTokensSpent,
+              budget,
               onAndonTrip: haltOnStationAndon,
               err: io.err,
               harnessRegistry: args.harnessRegistry,
@@ -1838,10 +1860,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
     //   1. Workers spawned THIS tick are visible in active_workers for planDrain.
     //   2. Past-lease reclaims have NOT yet cleared their slots, so planDrain
     //      can hard_kill them (distinguishing planDrain from the reclaim path).
-    const consumptionAndon = checkConsumptionAndon(
-      { runStartedAt, now: currentNow, tokensSpent: getTokensSpent() },
-      { wallClockSeconds, maxTokens },
-    );
+    const consumptionAndon = budget.check(currentNow);
     if (consumptionAndon.tripped) {
       args.onHalt?.('budget');
       // This check follows the action batch, so it — not the release-gate
@@ -2084,6 +2103,20 @@ function scrapWaveSubtree(
 // Station execution
 // ---------------------------------------------------------------------------
 
+/** The run's budgets as a station sees them: one check, one remainder, over the shared accumulators. */
+interface BudgetGate {
+  /** The consumption andon at `now`: wall clock, tokens, then cost. */
+  check(now: number): ConsumptionAndon;
+  /** What a subflow child may still spend. A bound that is not set is Infinity. */
+  remaining(now: number): { tokens: number; wallClockSeconds: number; costUsd: number };
+  /**
+   * Count a cost against `max_cost_usd` (issue #236). trackingAdapter and
+   * foldHarnessUsage call it for the usage they fold. A station calls it for a
+   * subflow's report, and with null for a call whose usage is unknown.
+   */
+  foldCost(usd: number | null, callsWithoutCost?: number): void;
+}
+
 interface ExecuteStationArgs {
   db: ConduitDB;
   /** Issue #230: the station's host lock, released when its command has ended. */
@@ -2107,14 +2140,12 @@ interface ExecuteStationArgs {
    * samples read this instead.
    */
   now: () => number;
-  runStartedAt: number;
-  wallClockSeconds: number;
-  maxTokens: number;
-  getTokensSpent: () => number;
+  /** See BudgetGate. */
+  budget: BudgetGate;
   /**
    * Takes no reason (issue #83): every station-level trip below is
-   * checkConsumptionAndon evaluated over the tick's currentNow and the shared
-   * tokensSpent, so the tick-level check that follows the action batch always
+   * budget.check evaluated over the tick's currentNow and the shared
+   * accumulators, so the tick-level check that follows the action batch always
    * re-trips on the same condition and prints the one andon line. A station
    * that ever halts on a dimension the tick check does not re-read must print
    * its own line before calling this.
@@ -2202,10 +2233,7 @@ async function executeStation(args: ExecuteStationArgs): Promise<boolean> {
     projectRoot,
     currentNow,
     now,
-    runStartedAt,
-    wallClockSeconds,
-    maxTokens,
-    getTokensSpent,
+    budget,
     onAndonTrip,
     flow,
     err,
@@ -2262,10 +2290,7 @@ async function executeStation(args: ExecuteStationArgs): Promise<boolean> {
       trackingAdapter,
       currentNow,
       now,
-      runStartedAt,
-      wallClockSeconds,
-      maxTokens,
-      getTokensSpent,
+      budget,
       onAndonTrip,
       // Review #1: a deterministic maker may declare an AGENTIC critic
       // (check.critic.harness) — the registry must reach runGateCheckOrAdvance.
@@ -2298,10 +2323,7 @@ async function executeStation(args: ExecuteStationArgs): Promise<boolean> {
       flow,
       currentNow,
       now,
-      runStartedAt,
-      wallClockSeconds,
-      maxTokens,
-      getTokensSpent,
+      budget,
       onAndonTrip,
       // Review #1: a transform maker may declare an AGENTIC critic
       // (check.critic.harness) — the registry must reach runGateCheckOrAdvance.
@@ -2331,10 +2353,7 @@ async function executeStation(args: ExecuteStationArgs): Promise<boolean> {
       flow,
       currentNow,
       now,
-      runStartedAt,
-      wallClockSeconds,
-      maxTokens,
-      getTokensSpent,
+      budget,
       onAndonTrip,
       harnessRegistry,
       foldHarnessUsage,
@@ -2362,10 +2381,7 @@ async function executeStation(args: ExecuteStationArgs): Promise<boolean> {
       flow,
       currentNow,
       now,
-      runStartedAt,
-      wallClockSeconds,
-      maxTokens,
-      getTokensSpent,
+      budget,
       onAndonTrip,
       harnessRegistry,
       // Child spend folds into the SAME run/wave accumulators as harness
@@ -2410,17 +2426,15 @@ interface DeterministicArgs {
    * an LLM transform), so the deterministic completion path needs the SAME
    * model surface + andon accounting the transform path already threads
    * through — trackingAdapter is the only surface that may call a model
-   * (NFR-3); currentNow/runStartedAt/wallClockSeconds/maxTokens/getTokensSpent
+   * (NFR-3); currentNow/budget
    * feed the post-gate-call consumption andon check.
    */
   trackingAdapter: ModelAdapter;
   currentNow: number;
   /** See ExecuteStationArgs.now. */
   now: () => number;
-  runStartedAt: number;
-  wallClockSeconds: number;
-  maxTokens: number;
-  getTokensSpent: () => number;
+  /** See BudgetGate. */
+  budget: BudgetGate;
   /** See ExecuteStationArgs.onAndonTrip. */
   onAndonTrip: () => void;
   /**
@@ -2881,8 +2895,7 @@ function startWorkCommand(station: StationConfig, allowlist: string[], flow: Flo
 async function executeDeterministicStation(args: DeterministicArgs): Promise<boolean> {
   const {
     db, stateDb, runId, stationConfig, stationId, cardId, commandAllowlist, happyPathNext, terminalLanes,
-    projectRoot, flow, maxExecutionAttempts, trackingAdapter, currentNow, now, runStartedAt, wallClockSeconds,
-    maxTokens, getTokensSpent, onAndonTrip, harnessRegistry, stampActivity, foldHarnessUsage, err, hostLock,
+    projectRoot, flow, maxExecutionAttempts, trackingAdapter, currentNow, now, budget, onAndonTrip, harnessRegistry, stampActivity, foldHarnessUsage, err, hostLock,
   } = args;
 
   // Punch-list #8 — per-station wall-clock timeout for the spawned command.
@@ -2988,7 +3001,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
         db, stateDb, runId, stationConfig, stationId, cardId, card,
         stationOutput: readDeterministicStationOutput(stationConfig, projectRoot),
         trackingAdapter, projectRoot, flow, happyPathNext, terminalLanes, maxExecutionAttempts,
-        currentNow, now, runStartedAt, wallClockSeconds, maxTokens, getTokensSpent, onAndonTrip, harnessRegistry, foldHarnessUsage, err,
+        currentNow, now, budget, onAndonTrip, harnessRegistry, foldHarnessUsage, err,
       });
     }
 
@@ -3048,7 +3061,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
         db, stateDb, runId, stationConfig, stationId, cardId, card,
         stationOutput: readDeterministicStationOutput(stationConfig, projectRoot),
         trackingAdapter, projectRoot, flow, happyPathNext, terminalLanes, maxExecutionAttempts,
-        currentNow, now, runStartedAt, wallClockSeconds, maxTokens, getTokensSpent, onAndonTrip, harnessRegistry, foldHarnessUsage, err,
+        currentNow, now, budget, onAndonTrip, harnessRegistry, foldHarnessUsage, err,
       });
     } else {
       // Command failed with the intent still PENDING. A nonzero exit does NOT
@@ -3111,7 +3124,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
       db, stateDb, runId, stationConfig, stationId, cardId, card,
       stationOutput: readDeterministicStationOutput(stationConfig, projectRoot),
       trackingAdapter, projectRoot, flow, happyPathNext, terminalLanes, maxExecutionAttempts,
-      currentNow, now, runStartedAt, wallClockSeconds, maxTokens, getTokensSpent, onAndonTrip, harnessRegistry, foldHarnessUsage, err,
+      currentNow, now, budget, onAndonTrip, harnessRegistry, foldHarnessUsage, err,
     });
   } else {
     // Command failed → count it toward the attempt cap: retry below the cap,
@@ -3172,10 +3185,8 @@ interface GateCheckOrAdvanceArgs {
   currentNow: number;
   /** See ExecuteStationArgs.now. Read just before the critic call. */
   now: () => number;
-  runStartedAt: number;
-  wallClockSeconds: number;
-  maxTokens: number;
-  getTokensSpent: () => number;
+  /** See BudgetGate. */
+  budget: BudgetGate;
   /** See ExecuteStationArgs.onAndonTrip. */
   onAndonTrip: () => void;
   /**
@@ -3631,8 +3642,7 @@ async function performStationDelivery(args: {
 async function runGateCheckOrAdvance(args: GateCheckOrAdvanceArgs): Promise<boolean> {
   const {
     db, stateDb, runId, stationConfig, stationId, cardId, card, stationOutput, trackingAdapter, projectRoot,
-    flow, happyPathNext, terminalLanes, maxExecutionAttempts, currentNow, now, runStartedAt, wallClockSeconds,
-    maxTokens, getTokensSpent, onAndonTrip, harnessRegistry, foldHarnessUsage, err,
+    flow, happyPathNext, terminalLanes, maxExecutionAttempts, currentNow, now, budget, onAndonTrip, harnessRegistry, foldHarnessUsage, err,
   } = args;
 
   // ── Run gate check (if configured) ───────────────────────────────────────
@@ -3723,6 +3733,8 @@ async function runGateCheckOrAdvance(args: GateCheckOrAdvanceArgs): Promise<bool
         // the CRITIC's adapter weights (issue #125), which can differ from
         // the maker's.
         foldHarnessUsage(usage, adapterName);
+      } else {
+        budget.foldCost(null);
       }
       // SPAN NAME: '<station>.harness-critic', deliberately NOT '<station>.harness'.
       // countConsecutiveRateLimitParks (~line 4469) walks journal spans
@@ -3767,10 +3779,7 @@ async function runGateCheckOrAdvance(args: GateCheckOrAdvanceArgs): Promise<bool
     }
 
     // Andon check after gate model call.
-    const andon2 = checkConsumptionAndon(
-      { runStartedAt, now: currentNow, tokensSpent: getTokensSpent() },
-      { wallClockSeconds, maxTokens },
-    );
+    const andon2 = budget.check(currentNow);
     if (andon2.tripped) {
       onAndonTrip();
       // Card is in 'working', not 'done' — release slot.
@@ -4066,10 +4075,8 @@ interface TransformArgs {
   currentNow: number;
   /** See ExecuteStationArgs.now. */
   now: () => number;
-  runStartedAt: number;
-  wallClockSeconds: number;
-  maxTokens: number;
-  getTokensSpent: () => number;
+  /** See BudgetGate. */
+  budget: BudgetGate;
   /** See ExecuteStationArgs.onAndonTrip. */
   onAndonTrip: () => void;
   /**
@@ -4106,10 +4113,7 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
     flow,
     currentNow,
     now,
-    runStartedAt,
-    wallClockSeconds,
-    maxTokens,
-    getTokensSpent,
+    budget,
     onAndonTrip,
     harnessRegistry,
     foldHarnessUsage,
@@ -4348,10 +4352,7 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
     // ── Andon check after model call ──────────────────────────────────────────
     // Check BEFORE advancing the card so that a tripped andon leaves the card
     // in its current lane (working), not at 'done'.
-    const andon = checkConsumptionAndon(
-      { runStartedAt, now: currentNow, tokensSpent: getTokensSpent() },
-      { wallClockSeconds, maxTokens },
-    );
+    const andon = budget.check(currentNow);
     if (andon.tripped) {
       onAndonTrip();
       // Release the slot so the card doesn't remain stuck in 'working'.
@@ -4453,7 +4454,7 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
     db, stateDb, runId, stationConfig, stationId, cardId, card,
     stationOutput,
     trackingAdapter, projectRoot, flow, happyPathNext, terminalLanes, maxExecutionAttempts,
-    currentNow, now, runStartedAt, wallClockSeconds, maxTokens, getTokensSpent, onAndonTrip, harnessRegistry, foldHarnessUsage, err,
+    currentNow, now, budget, onAndonTrip, harnessRegistry, foldHarnessUsage, err,
   });
 }
 
@@ -4478,10 +4479,8 @@ interface HarnessArgs {
   currentNow: number;
   /** See ExecuteStationArgs.now. Read just before each maker invoke(). */
   now: () => number;
-  runStartedAt: number;
-  wallClockSeconds: number;
-  maxTokens: number;
-  getTokensSpent: () => number;
+  /** See BudgetGate. */
+  budget: BudgetGate;
   /** See ExecuteStationArgs.onAndonTrip. */
   onAndonTrip: () => void;
   harnessRegistry?: HarnessRegistry;
@@ -4559,8 +4558,7 @@ async function executeHarnessStation(args: HarnessArgs): Promise<boolean> {
 async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
   const {
     db, stateDb, runId, stationConfig, stationId, cardId, trackingAdapter, happyPathNext, terminalLanes,
-    maxExecutionAttempts, projectRoot, flow, currentNow, now, runStartedAt, wallClockSeconds, maxTokens,
-    getTokensSpent, onAndonTrip, harnessRegistry, foldHarnessUsage, stampHarnessActivity, sleep, err,
+    maxExecutionAttempts, projectRoot, flow, currentNow, now, budget, onAndonTrip, harnessRegistry, foldHarnessUsage, stampHarnessActivity, sleep, err,
     overlap, overlapFallback, exitHooks,
   } = args;
 
@@ -5130,6 +5128,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
             parkedUsageKnown = true;
             foldHarnessUsage(parkedUsage, harnessAdapter.name);
             parkedJournalUsage = harnessJournalUsage(parkedUsage, effectiveModel);
+          } else {
+            budget.foldCost(null);
           }
           db.appendJournalSpan({
             runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.harness`, ...provenance, invocationId,
@@ -5238,6 +5238,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           thrownUsageKnown = true;
           foldHarnessUsage(thrownUsage, harnessAdapter.name);
           thrownJournalUsage = harnessJournalUsage(thrownUsage, effectiveModel);
+        } else {
+          budget.foldCost(null);
         }
         db.appendJournalSpan({
           runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.harness`, ...provenance, invocationId,
@@ -5294,6 +5296,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
         foldHarnessUsage(reported, harnessAdapter.name);
         journalUsage = harnessJournalUsage(reported, effectiveModel);
         rateLimitAttrs = rateLimitAttributes(reported.rateLimit);
+      } else {
+        budget.foldCost(null);
       }
 
       // ── WI-568 / Findings 6+7: MANDATORY owned-paths integrity gate ──────────
@@ -5557,10 +5561,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
   // the gateless path so the gated path's own check (which already runs) is left
   // exactly as-is.
   if (!stationConfig.gateCheck) {
-    const andon = checkConsumptionAndon(
-      { runStartedAt, now: currentNow, tokensSpent: getTokensSpent() },
-      { wallClockSeconds, maxTokens },
-    );
+    const andon = budget.check(currentNow);
     if (andon.tripped) {
       onAndonTrip();
       releaseSlot(stateDb, cardId, stationId, runId);
@@ -5577,7 +5578,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     db, stateDb, runId, stationConfig, stationId, cardId, card,
     stationOutput,
     trackingAdapter, projectRoot, flow, happyPathNext, terminalLanes, maxExecutionAttempts,
-    currentNow, now, runStartedAt, wallClockSeconds, maxTokens, getTokensSpent, onAndonTrip,
+    currentNow, now, budget, onAndonTrip,
     harnessRegistry, foldHarnessUsage, err,
   });
 }
@@ -5601,12 +5602,16 @@ export interface SubflowInvocation {
   projectRoot: string;
   /** Parent's REMAINING run budget — the child's ceiling (min with its own). */
   budgetMaxTokens?: number;
+  /** What is left of the parent's `max_cost_usd`, in dollars (issue #236). */
+  budgetMaxCostUsd?: number;
   budgetWallClockSeconds?: number;
   /** Count a previously interrupted child's spend under the parent's weights. */
   parentTokenWeights?: FlowTokenWeights;
   callerBudgets?: CallerBudget[];
   /** Weighted child spend already taken from the parent allowance. */
   deductedTokens?: number;
+  /** Child cost already taken from the parent allowance. */
+  deductedCostUsd?: number;
   /** A person resumed the parent, so an interrupted child gets a new wall-clock allowance (issue #226). */
   manualResume?: boolean;
   /** Lineage for the journal (parent run id + calling station). */
@@ -5624,6 +5629,8 @@ export interface SubflowInvocation {
 export interface SubflowSpend {
   /** Weighted child spend already taken from the parent allowance. */
   deductedTokens?: number;
+  /** Child cost already taken from the parent allowance. */
+  deductedCostUsd?: number;
   tokens?: number;
   /** The costs the child's calls reported, added up. Null when none did. */
   costUsd?: number | null;
@@ -5717,10 +5724,8 @@ interface SubflowArgs {
   currentNow: number;
   /** See ExecuteStationArgs.now. */
   now: () => number;
-  runStartedAt: number;
-  wallClockSeconds: number;
-  maxTokens: number;
-  getTokensSpent: () => number;
+  /** See BudgetGate. */
+  budget: BudgetGate;
   /** See ExecuteStationArgs.onAndonTrip. */
   onAndonTrip: () => void;
   harnessRegistry?: HarnessRegistry;
@@ -5751,8 +5756,7 @@ interface SubflowArgs {
 async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
   const {
     db, stateDb, runId, stationConfig, stationId, cardId, trackingAdapter, happyPathNext,
-    terminalLanes, maxExecutionAttempts, projectRoot, flow, currentNow, now, runStartedAt,
-    wallClockSeconds, maxTokens, getTokensSpent, onAndonTrip, harnessRegistry,
+    terminalLanes, maxExecutionAttempts, projectRoot, flow, currentNow, now, budget, onAndonTrip, harnessRegistry,
     foldHarnessUsage, stampHarnessActivity, runSubflow, err,
   } = args;
 
@@ -5817,8 +5821,7 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
 
       // Parent's remaining budget = the child's ceiling. Infinity → undefined
       // (no caller-imposed ceiling; the child's own declaration governs).
-      const remainingTokens = maxTokens - getTokensSpent();
-      const remainingWallClock = wallClockSeconds - (currentNow - runStartedAt);
+      const remaining = budget.remaining(currentNow);
 
       let result: SubflowOutcome;
       try {
@@ -5827,8 +5830,9 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
           runId: childRunId,
           ...(seedInput !== undefined && { seedPath: join(projectRoot, seedInput) }),
           projectRoot,
-          ...(Number.isFinite(remainingTokens) && { budgetMaxTokens: Math.max(0, Math.floor(remainingTokens)) }),
-          ...(Number.isFinite(remainingWallClock) && { budgetWallClockSeconds: Math.max(0, Math.floor(remainingWallClock)) }),
+          ...(Number.isFinite(remaining.tokens) && { budgetMaxTokens: Math.max(0, Math.floor(remaining.tokens)) }),
+          ...(Number.isFinite(remaining.costUsd) && { budgetMaxCostUsd: remaining.costUsd }),
+          ...(Number.isFinite(remaining.wallClockSeconds) && { budgetWallClockSeconds: Math.max(0, Math.floor(remaining.wallClockSeconds)) }),
           ...(flow.budgets?.token_weights && { parentTokenWeights: flow.budgets.token_weights }),
           parentRunId: runId,
           parentStation: stationId,
@@ -5851,6 +5855,8 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
       if (result.tokens !== undefined) {
         for (const part of subflowFoldParts(result, flow.budgets?.token_weights)) foldHarnessUsage(part.usage, part.adapter, true);
       }
+      // The child reports its whole cost so far. What a resume already deducted counted before.
+      budget.foldCost(Math.max(0, (result.costUsd ?? 0) - (result.deductedCostUsd ?? 0)), result.callsWithoutCost ?? 0);
       // With the child's per-adapter shares (issue #125), each usable and
       // each with a cache split, the span records their summed split for
       // reporting, plus any part of the total they do not cover as uncached
@@ -5940,10 +5946,7 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
   // Gateless consumption-andon check (mirrors the harness maker, Finding 9):
   // the child's folded spend must be able to trip the andon BEFORE advancing.
   if (!stationConfig.gateCheck) {
-    const andon = checkConsumptionAndon(
-      { runStartedAt, now: currentNow, tokensSpent: getTokensSpent() },
-      { wallClockSeconds, maxTokens },
-    );
+    const andon = budget.check(currentNow);
     if (andon.tripped) {
       onAndonTrip();
       releaseSlot(stateDb, cardId, stationId, runId);
@@ -5955,7 +5958,7 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
     db, stateDb, runId, stationConfig, stationId, cardId, card,
     stationOutput,
     trackingAdapter, projectRoot, flow, happyPathNext, terminalLanes, maxExecutionAttempts,
-    currentNow, now, runStartedAt, wallClockSeconds, maxTokens, getTokensSpent, onAndonTrip,
+    currentNow, now, budget, onAndonTrip,
     harnessRegistry, foldHarnessUsage, err,
   });
 }
@@ -6277,10 +6280,10 @@ function parkCardUntil(
  * (issue #7). The generic line read as a failure, and nothing named the time
  * after which `conduit resume` would succeed.
  */
-function consumptionHaltMessage(reason: 'tokens' | 'wall_clock', rateLimitReleaseAt: number | null): string {
-  if (rateLimitReleaseAt === null) return `andon: run halted — ${reason} budget exceeded`;
+function consumptionHaltMessage(exceeded: string, rateLimitReleaseAt: number | null): string {
+  if (rateLimitReleaseAt === null) return `andon: run halted — ${exceeded}`;
   return (
-    `andon: run halted — ${reason} budget exceeded while parked behind a provider rate limit; ` +
+    `andon: run halted — ${exceeded} while parked behind a provider rate limit; ` +
     `soonest release_at=${rateLimitReleaseAt} (${formatReleaseAt(rateLimitReleaseAt)}) — ` +
     `cards are untouched and the run is resumable after that time`
   );

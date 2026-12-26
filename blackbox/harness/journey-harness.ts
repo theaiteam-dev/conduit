@@ -499,6 +499,7 @@ export const CONCURRENT_FANOUT_CHILDREN: ReadonlyArray<{ id: string; dir: string
  *                        the prompt from its per-child seed.json) so each written
  *                        findings.json is distinguishable — proof of no-clobber.
  *   • otherwise        → the golden journey's rank-critic verdict (unchanged).
+ *                        A model named `usd-<x>` reports a cost of x dollars.
  *
  * When `overlap` is set, each call is held briefly open and peak in-flight is
  * tracked. With `meetMs` as well, a review call is held until a second call is
@@ -525,11 +526,11 @@ function startFakeModelGateway(
   let inFlight = 0;
   let peak = 0;
 
-  const respond = (content: string): Response =>
+  const respond = (content: string, costUsd?: string): Response =>
     Response.json({
       choices: [{ message: { content } }],
       usage: { prompt_tokens: 1, completion_tokens: 1 },
-    });
+    }, costUsd === undefined ? undefined : { headers: { "x-litellm-response-cost": costUsd } });
 
   const server = Bun.serve({
     port: 0,
@@ -540,10 +541,12 @@ function startFakeModelGateway(
       }
 
       let prompt = "";
+      let cost: string | undefined;
       try {
-        const body = (await req.json()) as { messages?: Array<{ content?: unknown }> };
+        const body = (await req.json()) as { model?: string; messages?: Array<{ content?: unknown }> };
         const content = body.messages?.[0]?.content;
         prompt = typeof content === "string" ? content : "";
+        cost = /^usd-(.+)$/.exec(body.model ?? "")?.[1];
       } catch {
         /* unparseable → falls through to the default rank verdict */
       }
@@ -584,6 +587,7 @@ function startFakeModelGateway(
 
         return respond(
           JSON.stringify({ ranking: ["candidate-1"], findings: ["blackbox fake critic verdict"] }),
+          cost,
         );
       } finally {
         inFlight--;

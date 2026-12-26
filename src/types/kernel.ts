@@ -664,6 +664,8 @@ export interface FlowBudgets {
   run?: {
     wall_clock_minutes?: number;
     max_tokens?: number;
+    /** Dollars the run's calls may report before the run halts (issue #236). */
+    max_cost_usd?: number;
   };
   per_wave?: {
     max_tokens?: number;

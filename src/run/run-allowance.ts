@@ -1,19 +1,20 @@
 /**
- * What an automatic resume may still spend (issue #226).
+ * What an automatic resume may still spend (issues #226 and #236).
  *
- * A run gets a token and a wall-clock allowance when it is launched and again
- * at each manual `conduit resume`. A resume the listener starts gets no new
- * allowance: it deducts what the current one has already used. Tokens used
- * come from the journal. Time used comes from `runs.driven_seconds`, which the
- * driving process saves while it runs, so the time between a driver's death
- * and the resume is never in it.
+ * A run gets a token, a cost and a wall-clock allowance when it is launched
+ * and again at each manual `conduit resume`. A resume the listener starts gets
+ * no new allowance: it deducts what the current one has already used. Tokens
+ * and cost used come from the journal. Time used comes from
+ * `runs.driven_seconds`, which the driving process saves while it runs, so the
+ * time between a driver's death and the resume is never in it.
  *
- * Tokens are one budget over all passes of a run (run-passes.ts). Wall clock is
- * per pass, so seeding a pass resets `driven_seconds`.
+ * Tokens and cost are one budget over all passes of a run (run-passes.ts).
+ * Wall clock is per pass, so seeding a pass resets `driven_seconds`.
  */
 import type { ConduitDB } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
 import type { FlowConfig } from '../types/kernel';
+import { runCost } from './run-cost';
 import { hasLaterPasses } from './run-passes';
 
 /** How often a driver saves its time. A killed driver loses at most about this much. */
@@ -44,6 +45,20 @@ export function tokensBeforeAllowance(db: ConduitDB, runId: string): number {
 export function startTokenAllowance(db: ConduitDB, runId: string, spentTokens: number): void {
   withBusyRetry(() => db.getStateDb()
     .query('UPDATE runs SET tokens_before_allowance = ? WHERE run_id = ?').run(spentTokens, runId));
+}
+
+/** Dollars the run's calls had reported when its current cost allowance began (issue #236). */
+export function costBeforeAllowance(db: ConduitDB, runId: string): number {
+  const row = db.getStateDb().query('SELECT cost_before_allowance AS n FROM runs WHERE run_id = ?')
+    .get(runId) as { n: number } | null;
+  return row?.n ?? 0;
+}
+
+/** As startTokenAllowance, for cost. A call with no reported cost adds nothing: `run status` counts those apart. */
+export function startCostAllowance(db: ConduitDB, runId: string): void {
+  const spent = runCost(db, runId).usd ?? 0;
+  withBusyRetry(() => db.getStateDb()
+    .query('UPDATE runs SET cost_before_allowance = ? WHERE run_id = ?').run(spent, runId));
 }
 
 /**
@@ -92,6 +107,6 @@ export function trackDriveTime(
 /** What a manual `conduit resume` grants, for the listener's alert and `run status`. */
 export function manualResumeGrant(db: ConduitDB, runId: string): string {
   return hasLaterPasses(db, runId)
-    ? 'A manual resume grants a new wall-clock allowance. Tokens stay shared by all passes of the run.'
-    : 'A manual resume grants a new token and wall-clock allowance.';
+    ? 'A manual resume grants a new wall-clock allowance. Tokens and cost stay shared by all passes of the run.'
+    : 'A manual resume grants a new token, cost and wall-clock allowance.';
 }

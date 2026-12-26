@@ -22,11 +22,16 @@
 // Consumption andon
 // ---------------------------------------------------------------------------
 
+/** Which run budget stopped a run. */
+export type RunBudgetKind = 'wall_clock' | 'tokens' | 'cost';
+
 export interface RunBudget {
   /** Maximum wall-clock seconds for this run (from flow config budgets.run). */
   wallClockSeconds: number;
   /** Maximum token spend for this run. */
   maxTokens: number;
+  /** Maximum reported cost in dollars (issue #236). Absent: no cap. */
+  maxCostUsd?: number;
 }
 
 export interface ConsumptionState {
@@ -36,6 +41,17 @@ export interface ConsumptionState {
   now: number;
   /** Total tokens spent so far in this run. */
   tokensSpent: number;
+  /** Dollars the run's calls reported so far. */
+  costUsd?: number;
+}
+
+/**
+ * What is left of a cost cap, 0 when it is spent. Costs are sums of fractions,
+ * so a remainder below a nano-dollar is rounding: ten calls at $0.10 spend $1.
+ */
+export function costLeft(capUsd: number, spentUsd: number): number {
+  const left = capUsd - spentUsd;
+  return left > 1e-9 ? left : 0;
 }
 
 export type ConsumptionAndon =
@@ -46,10 +62,11 @@ export type ConsumptionAndon =
        * (complete-and-checkpoint) — hard-kill is only for past-lease workers.
        */
       blockNewClaims: true;
-      reason: 'wall_clock' | 'tokens';
+      reason: RunBudgetKind;
       overshoot: {
         wallClockSeconds?: number;
         tokens?: number;
+        costUsd?: number;
       };
     }
   | { tripped: false; blockNewClaims: false; reason?: undefined; overshoot?: undefined };
@@ -59,9 +76,9 @@ export type ConsumptionAndon =
  *
  * Wall-clock is checked first; if exceeded, the wall-clock overshoot is
  * returned without checking tokens.  If wall-clock is within budget, tokens
- * are checked independently.
+ * are checked independently, and then the reported cost.
  *
- * Boundary: both checks use `>=` so hitting the budget EXACTLY trips the andon.
+ * Boundary: every check uses `>=` so hitting the budget EXACTLY trips the andon.
  * This mirrors the liveness watchdog's `>=` no-progress boundary (below) so the
  * two andons treat "exactly at the limit" identically — a budget is a ceiling
  * that is reached, not merely a value that must be surpassed.
@@ -88,6 +105,12 @@ export function checkConsumptionAndon(
       reason: 'tokens',
       overshoot: { tokens: state.tokensSpent - budget.maxTokens },
     };
+  }
+
+  const maxCostUsd = budget.maxCostUsd ?? Infinity;
+  const costUsd = state.costUsd ?? 0;
+  if (costLeft(maxCostUsd, costUsd) === 0) {
+    return { tripped: true, blockNewClaims: true, reason: 'cost', overshoot: { costUsd: costUsd - maxCostUsd } };
   }
 
   return { tripped: false, blockNewClaims: false };

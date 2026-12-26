@@ -38,6 +38,7 @@ describe('buildSubflowRunArgv (production CLI contract)', () => {
       seedPath: '/proj/work/in.json',
       projectRoot: '/proj',
       budgetMaxTokens: 900,
+      budgetMaxCostUsd: 0.75,
       budgetWallClockSeconds: 540,
       parentRunId: 'parent',
       parentStation: 'edit',
@@ -49,6 +50,7 @@ describe('buildSubflowRunArgv (production CLI contract)', () => {
       '--project-root', '/proj',
       '--input', '/proj/work/in.json',
       '--budget-tokens', '900',
+      '--budget-cost-usd', '0.75',
       '--budget-wall-clock-seconds', '540',
     ]);
   });
