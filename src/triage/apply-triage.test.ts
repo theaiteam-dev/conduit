@@ -8,6 +8,8 @@
  */
 
 import { describe, expect, test } from 'bun:test';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { parse } from 'yaml';
 import {
   LABEL_TIERS,
@@ -18,6 +20,9 @@ import {
   renderComment,
   TRIAGE_MARKER,
 } from './apply-triage';
+
+const REPO = join(import.meta.dir, '../..');
+const readRepoFile = (path: string) => readFileSync(join(REPO, path), 'utf8');
 
 const CLEAN = { injection_detected: false, evidence: '' };
 
@@ -229,20 +234,19 @@ describe('idempotency marker', () => {
     // Drift between these two is silent: the guard stops matching and every
     // re-run posts a second comment.
     expect(TRIAGE_MARKER).toBe('<!-- conduit-triage -->');
-    const wf = require('node:fs').readFileSync('.github/workflows/triage.yml', 'utf8');
+    const wf = readRepoFile('.github/workflows/triage.yml');
     expect(wf).toContain(`grep -qF '${TRIAGE_MARKER}'`);
   });
 });
 
 describe('GitHub Actions policy for the triage workflow', () => {
   const path = '.github/workflows/triage.yml';
-  const { readFileSync, readdirSync } = require('node:fs');
-  const workflow = parse(readFileSync(path, 'utf8'));
+  const workflow = parse(readRepoFile(path));
 
   test('allows exactly the events the workflow uses, for that workflow only', () => {
     // An event missing here ends in startup_failure. A wider path would lift
     // GitHub's default pull_request_target block for other workflows.
-    const policy = JSON.parse(readFileSync('.github/triage-actions-policy.json', 'utf8'));
+    const policy = JSON.parse(readRepoFile('.github/triage-actions-policy.json'));
     expect(policy.enforcement).toBe('active');
     expect(policy.conditions).toEqual({ workflow_path: { include: [path], exclude: [] } });
     expect(policy.rules).toEqual([
@@ -259,9 +263,9 @@ describe('GitHub Actions policy for the triage workflow', () => {
   });
 
   test('no other workflow uses pull_request_target', () => {
-    const files = readdirSync('.github/workflows').filter((f: string) => /\.ya?ml$/.test(f));
+    const files = readdirSync(join(REPO, '.github/workflows')).filter((f: string) => /\.ya?ml$/.test(f));
     const users = files.filter((f: string) => {
-      const on = parse(readFileSync(`.github/workflows/${f}`, 'utf8')).on;
+      const on = parse(readRepoFile(`.github/workflows/${f}`)).on;
       return [on].flat().some((e) => e === 'pull_request_target' || (e && typeof e === 'object' && 'pull_request_target' in e));
     });
     expect(users).toEqual(['triage.yml']);
