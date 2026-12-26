@@ -203,7 +203,7 @@ function journaledRuns({ stateDbPath, journalDbPath }: BackupPaths): Set<string>
 function deletedMeanwhile(before: Set<string>, live: BackupPaths, copy: BackupPaths): string | undefined {
   const copied = runIds(copy.stateDbPath);
   if (copied === null) return undefined;
-  const now = runIds(live.stateDbPath)!;
+  const now = runIds(live.stateDbPath) ?? new Set();
   const journaled = journaledRuns(copy);
   return [...copied].find((run) => !now.has(run) || (before.has(run) && !journaled.has(run)));
 }
@@ -282,6 +282,8 @@ function copyOneSession(
     copy.query(`UPDATE harness_sessions SET session_id = $id, updated_at = $at ${row}`)
       .run({ ...params, $id: lease.sessionId, $at: readHarnessSession(db, ref)?.updatedAt ?? null });
     if (copied === 'copied') return 'included';
+    // The live store has no files for this id either. The row stays, so that the engine reports the lost
+    // session (`session-lost`) after a restore as it does before one.
     rmSync(files, { recursive: true, force: true });
     return 'nothing_stored';
   } catch (err) {

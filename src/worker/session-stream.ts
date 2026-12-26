@@ -78,6 +78,7 @@ export function unpackSessionStream(fd: number, dst: string): void {
     const kind = head.toString('latin1', 0, 1);
     const nameLength = head.readUInt32BE(1);
     let left = Number(head.readBigUInt64BE(5));
+    if ((kind === 'e' && nameLength !== 0) || (kind !== 'f' && left !== 0)) throw new Error('the session stream has a malformed entry');
     if (kind === 'e') {
       if (pos !== fstatSync(fd).size) throw new Error('the session stream has data after its end');
       return;

@@ -1,10 +1,10 @@
-/** `conduit backup verify` (issue #232): is this folder a whole, unchanged backup? It only reads. */
+/** `conduit backup verify` (issue #232): is this folder a whole backup without damage? It only reads. */
 import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { openReadOnly } from '../persistence/read-only';
 import { assertIntact, userVersion } from './databases';
 import { previousFolder } from './destination';
-import { hashFile, listTree, MANIFEST_FILE, parseManifest, type BackupManifest } from './manifest';
+import { hashFile, JOURNAL_FILE, listTree, MANIFEST_FILE, parseManifest, STATE_FILE, type BackupManifest } from './manifest';
 
 export type BackupProblemCode =
   | 'not_a_backup'
@@ -70,7 +70,10 @@ export function verifyBackup(folder: string): VerifyResult {
     }
   }
 
-  for (const [label, { file, schema_version }] of Object.entries(manifest.databases)) {
+  // The file names are ours, not the manifest's, so that no manifest can name a file outside the folder.
+  for (const [label, file, { schema_version }] of [
+    ['state', STATE_FILE, manifest.databases.state], ['journal', JOURNAL_FILE, manifest.databases.journal],
+  ] as const) {
     // A stray -wal would be read as part of the database, and a changed file is reported already.
     if (problems.some((problem) => problem.path.startsWith(file))) continue;
     try {

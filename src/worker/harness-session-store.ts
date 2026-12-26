@@ -223,8 +223,9 @@ function copyRegularFile(src: string, dst: string): boolean {
 
 /**
  * Copy the real directories and regular files under `src` to a new directory
- * `dst` (mode 0700). Links and special files are skipped. `onSkip` hears of
- * every entry that was not copied, a file that could not be opened included.
+ * `dst` (mode 0700). Links and special files are not copied. `onSkip` hears of
+ * each of them, and of a file that could not be opened. It may throw to end the
+ * copy, as a backup does: that session is then named as left out.
  */
 function copyRealTree(src: string, dst: string, onSkip?: (path: string) => void): void {
   mkdirSync(dst, { mode: 0o700 });

@@ -183,6 +183,9 @@ start_listener
 expect 0 'run before: terminal (outcome=complete)' conduit run status --run before
 expect 1 'after' conduit run status --run after
 owners | grep -v -- '-wal\|-shm' >"$scratch/owners-restored"
+# The restored files are private: 0600 and 0700, except run-as/, which its login's group may enter.
+if grep -vE ' (600|700)$|run-as conduit 710$' "$scratch/owners-restored" >&2; then fail 'a restored file has an open mode'; fi
+# The engine made its live databases 0644, so the comparison of owners leaves the modes of files out.
 grep -v -- '-wal\|-shm' "$scratch/owners" | sed 's/ 644$//' >"$scratch/want"
 sed 's/ 600$//; s/ 644$//' "$scratch/owners-restored" >"$scratch/got"
 sed -i 's/ 600$//' "$scratch/want"

@@ -15,8 +15,9 @@ import {
 } from '../worker/harness-session-store';
 import { setRunAsHelperForTesting, type RunAsSpec } from '../worker/run-as';
 import { createBackup, type BackupDeps } from './backup';
+import { BUSY_TIMEOUT_MS } from './databases';
 import { openDestination } from './destination';
-import { listTree, MANIFEST_FILE, type BackupManifest } from './manifest';
+import { formatManifest, listTree, MANIFEST_FILE, type BackupManifest } from './manifest';
 import { verifyBackup } from './verify';
 
 const isRoot = process.getuid?.() === 0;
@@ -121,7 +122,8 @@ describe('conduit backup', () => {
     db.getStateDb().exec('BEGIN IMMEDIATE');
     const started = Date.now();
     backup();
-    expect(Date.now() - started).toBeLessThan(5_000);
+    // A copy that waited for the lock would take at least this long, and then fail.
+    expect(Date.now() - started).toBeLessThan(BUSY_TIMEOUT_MS);
     db.getStateDb().exec('ROLLBACK');
     expect(problems()).toEqual([]);
   });
@@ -374,7 +376,19 @@ describe('keyed sessions', () => {
   it('in a schema this binary does not know are named, and no lease is taken', () => {
     keep();
     db.getStateDb().exec('ALTER TABLE harness_sessions RENAME COLUMN holder_pid TO owner_pid');
-    expect(backup().manifest).toMatchObject({ complete: false, sessions: { included: 0, skipped: [ref] } });
+    expect(backup({ copySession: () => { throw new Error('must not be called'); } }).manifest)
+      .toMatchObject({ complete: false, sessions: { included: 0, skipped: [{ ...ref, reason: expect.stringContaining('schema version') }] } });
+    expect(db.getStateDb().query('SELECT owner_pid, holder_start_time, lease_acquired_at FROM harness_sessions').all())
+      .toEqual([{ owner_pid: null, holder_start_time: null, lease_acquired_at: null }]);
+  });
+
+  it('whose files are already gone are not in the backup, and their row stays, as in the live store', () => {
+    keep();
+    rmSync(join(store(), 'session'), { recursive: true });
+    expect(backup().manifest).toMatchObject({ complete: true, sessions: { included: 0, skipped: [] } });
+    expect(rowIn()).toEqual({ session_id: ID });
+    expect(existsSync(copyOf())).toBe(false);
+    free();
   });
 
   describe('of a run_as login (issue #182), with the switch replaced by the test\'s own user', () => {
@@ -408,6 +422,15 @@ describe('keyed sessions', () => {
       expect(backup(withLogin).manifest.sessions).toEqual({ included: 1, skipped: [] });
       expect(listTree(copyOf())).toEqual(listTree(store()));
       expect(spawnSync('diff', ['-r', store(), copyOf()]).status).toBe(0);
+      expect(problems()).toEqual([]);
+      free();
+    });
+
+    itLinux('whose folder has no transcript for the id leave nothing in the backup', () => {
+      const slug = keepAsLogin();
+      rmSync(join(slug, `${ID}.jsonl`));
+      expect(backup(withLogin).manifest).toMatchObject({ complete: true, sessions: { included: 0, skipped: [] } });
+      expect(existsSync(copyOf())).toBe(false);
       expect(problems()).toEqual([]);
       free();
     });
@@ -451,6 +474,17 @@ describe('conduit backup verify', () => {
     expect(problems().sort()).toEqual([
       ['file_changed', 'conduit.sqlite'], ['file_missing', 'conduit.journal.sqlite'], ['file_unexpected', 'conduit.sqlite-wal'],
     ]);
+  });
+
+  it('detects a database at another schema version than the manifest says, and opens no file that a manifest names elsewhere', () => {
+    const file = join(dest, MANIFEST_FILE);
+    const { manifest_sha256: _, ...manifest } = JSON.parse(readFileSync(file, 'utf8')) as BackupManifest & { manifest_sha256: string };
+    const { state, journal } = manifest.databases;
+    writeFileSync(file, formatManifest({ ...manifest, databases: { state: { ...state, schema_version: 3 }, journal: { ...journal, schema_version: 4 } } }));
+    expect(problems()).toEqual([['database_damaged', 'conduit.sqlite'], ['database_damaged', 'conduit.journal.sqlite']]);
+    expect(verifyBackup(dest).problems[0]!.message).toBe(`is at schema version ${SCHEMA_VERSION}, and the manifest says 3`);
+    writeFileSync(file, formatManifest({ ...manifest, databases: { state: { ...state, file: '../../nothing' as typeof state.file }, journal } }));
+    expect(problems()).toEqual([]);
   });
 
   it('detects a changed manifest, one of another format, and a folder without one', () => {

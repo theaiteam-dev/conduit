@@ -47,7 +47,7 @@ export interface BackupManifest {
   files: BackupFile[];
 }
 
-/** The text of `manifest.json`. Its last field is the SHA-256 of the rest, so a changed manifest is noticed too. */
+/** The text of `manifest.json`. Its last field is the SHA-256 of the rest, so a damaged manifest is noticed too. It has no key: who can write the backup can also write a matching digest. */
 export function formatManifest(manifest: BackupManifest): string {
   return `${JSON.stringify({ ...manifest, manifest_sha256: digestOf(manifest) }, null, 2)}\n`;
 }

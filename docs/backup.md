@@ -56,6 +56,9 @@ your flows work on. Conduit does not schedule, encrypt or upload backups.
   The kernel writes a card's journal rows before it moves the card, so the later copy has the
   rows behind everything in the state copy.
 
+`verify` finds damage and missing files. It does not prove who wrote the backup: the
+checksums are not signed, so someone who can write to the folder can also change them.
+
 ### Exit codes
 
 | Code | `backup` | `backup verify` |
@@ -125,7 +128,7 @@ When there is no manifest that can be read, `verify` prints only `path`, `ok` an
    data=/data backup=/backup/conduit old=/data/before-restore
    mkdir -m 700 "$old"
    for name in conduit.sqlite conduit.journal.sqlite harness-sessions; do
-     for file in "$data/$name" "$data/$name-wal" "$data/$name-shm"; do
+     for file in "$data/$name" "$data/$name-wal" "$data/$name-shm" "$data/$name-journal"; do
        if [ -e "$file" ]; then mv "$file" "$old/"; fi
      done
      if [ -e "$backup/$name" ]; then
@@ -175,11 +178,17 @@ When there is no manifest that can be read, `verify` prints only `path`, `ok` an
    ```
 
    `confirmed` is 0 when the station started and the engine did not see it finish. When two
-   runs have a card with the same id, both are listed.
+   runs have a card with the same id, both are listed. An empty `run` means that the old
+   database no longer had the run, because it was deleted.
 
-   Run it as `conduit`, for example with `docker run --rm -i --entrypoint sh`. If the old
-   files are lost, look in the systems your flows publish to, for everything after
-   `started_at` of the backup.
+   With the script in `effects.sh`, and before the listener starts:
+
+   ```bash
+   docker run --rm -i --entrypoint sh -v conduit_data:/data conduit-engine <effects.sh
+   ```
+
+   It runs as `conduit`, the user of the image. If the old files are lost, look in the
+   systems your flows publish to, for everything after `started_at` of the backup.
 
    For each run in the list, decide what to do. `conduit run delete --run <id>` keeps the
    listener from resuming it, and you finish its work by hand. If doing it twice does no

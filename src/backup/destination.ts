@@ -17,7 +17,7 @@ import { randomBytes } from 'node:crypto';
 import { closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { HARNESS_SESSIONS_DIRNAME } from '../worker/harness-session-store';
-import { EWOULDBLOCK, flock } from '../worker/host-lock';
+import { flock, FLOCK_HELD } from '../worker/host-lock';
 import { JOURNAL_FILE, MANIFEST_FILE, STATE_FILE } from './manifest';
 
 /** What a backup has at its top level. A folder with anything else in it is not replaced. */
@@ -56,7 +56,10 @@ export function openDestination(folder: string, live: readonly string[], rename:
 
   const lock = openSync(parent, constants.O_RDONLY | constants.O_DIRECTORY);
   let staging: string | undefined;
+  let closed = false;
   const close = (): void => {
+    if (closed) return;
+    closed = true;
     try {
       if (staging !== undefined) rmSync(staging, { recursive: true, force: true });
     } catch {
@@ -66,8 +69,8 @@ export function openDestination(folder: string, live: readonly string[], rename:
     closeSync(lock);
   };
   try {
-    const errno = process.platform === 'linux' ? flock(lock) : -1;
-    if (errno === EWOULDBLOCK) throw new Error(`another backup is being written in '${parent}'`);
+    const errno = flock(lock);
+    if (errno === FLOCK_HELD) throw new Error(`another backup is being written in '${parent}'`);
 
     assertNotLive(path, live);
     if (lstatSync(path, { throwIfNoEntry: false }) === undefined && existsSync(join(previous, MANIFEST_FILE))) rename(previous, path);
@@ -91,6 +94,7 @@ export function openDestination(folder: string, live: readonly string[], rename:
     staging,
     close,
     commit() {
+      if (staging === undefined) throw new Error('this backup was already finished or abandoned');
       const hadPrevious = lstatSync(path, { throwIfNoEntry: false }) !== undefined;
       if (hadPrevious) {
         // Left by a commit that could not remove it. The backup at `path` is newer.
@@ -98,7 +102,7 @@ export function openDestination(folder: string, live: readonly string[], rename:
         rename(path, previous);
       }
       try {
-        rename(staging!, path);
+        rename(staging, path);
       } catch (err) {
         if (hadPrevious) rename(previous, path);
         throw err;

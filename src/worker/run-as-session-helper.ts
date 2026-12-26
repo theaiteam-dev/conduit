@@ -319,8 +319,11 @@ export function stageSession(slotFd: number, configFd: number, sessionId: string
  * Write the slot's stored session to `out`, for `conduit backup` (issue #232).
  * 'absent' when the slot holds no regular transcript for `sessionId`. The slot
  * holds only what this helper copied into it, so an entry that is neither a
- * regular file nor a real directory, or that changes under it, is an error: a
- * backup must not leave out a file without saying so.
+ * regular file nor a real directory, or that is gone when it is opened, is an
+ * error: a backup must not leave out a file without saying so. The kernel holds
+ * the key's lease meanwhile, so no call replaces the session. A process that the
+ * login left running could still write to a file as it is read, which nothing
+ * here detects.
  */
 export function exportSession(slotFd: number, sessionId: string, out: number, deps: AnchoredDeps = {}): 'exported' | 'absent' {
   if (!isValidSessionId(sessionId)) return 'absent';
