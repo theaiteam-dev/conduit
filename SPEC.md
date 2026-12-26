@@ -854,6 +854,8 @@ removes nothing when a file was written after its record, or in the same second.
 
 **`confirm`** starts in the run folder, so a script in the project root is
 `../../../<name>`. Keep it outside the run folder, where a worker could have written it.
+Its exit code allows a deletion, so put it where no worker can write, such as a read-only
+mount. The loader does not check that.
 It reads `{ "run_id", "event_id", "outcome" }` from stdin, with `event_id` null for a run
 started by hand and `outcome` `completed` or `failed`, and it gets the run's settings as
 `CONDUIT_SETTING_*`. Exit 0 allows the cleanup and exit 10 means not yet. Any other exit, a

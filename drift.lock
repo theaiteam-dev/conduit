@@ -238,7 +238,7 @@ sig = "b9df1d46ce1ee043"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/retention.ts#pruneRunFolders"
-sig = "8d943db153641fe0"
+sig = "3a995edbc0124b2f"
 
 [[bindings]]
 doc = "SPEC.md"

@@ -65,6 +65,8 @@ export function formatRunCleanup({ startedAt, finishedAt }: RunCleanup): string 
 /**
  * A new pass, or the retry of a failed launch, starts to fill the folder again.
  * Automatic recovery that had stopped belongs to the work whose files are gone.
+ * Call it only with the new work's cards in place or seeded in the same
+ * transaction: without them, the run would look resumable.
  */
 export function clearRunCleanup(db: ConduitDB, runId: string): void {
   const state = db.getStateDb();
@@ -222,7 +224,8 @@ function endRunCleanup(db: ConduitDB, rows: readonly CleanupRow[], now: number, 
   }).immediate());
 }
 
-/** Forget a cleanup that removed nothing, so the run can still be resumed. */
-export function undoRunCleanup(db: ConduitDB, folderRunId: string): void {
+/** Forget the cleanup that ended with `report` if it removed nothing and is not finished, so the run can still be resumed. */
+export function undoRunCleanup(db: ConduitDB, folderRunId: string, report: FolderReport): void {
+  if (report.removedFiles > 0 || report.left.count === 0) return;
   withBusyRetry(() => db.getStateDb().query('DELETE FROM run_cleanups WHERE folder_run_id = ? AND finished_at IS NULL').run(folderRunId));
 }

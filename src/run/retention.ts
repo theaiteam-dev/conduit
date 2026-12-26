@@ -502,7 +502,7 @@ export async function pruneRunFolders(
     });
     if ('refused' in begun) return keepRun(c, begun.refused, pastLimit);
     const report = finishRunCleanup(deps, projectRoot, run_id, { plannedNewestMs: c.plan.newestEntryMs, ...(deps.clean !== undefined && { clean: deps.clean }) });
-    if (report.removedFiles === 0 && report.left.count > 0) undoRunCleanup(db, run_id);
+    undoRunCleanup(db, run_id, report);
     if (report.changed !== undefined) return keepRun(c, { reason: 'changed', detail: report.changed }, pastLimit);
     settle(result, c, kind, { ...report, freedBytes: disk.remove(report) }, false);
   };
