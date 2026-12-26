@@ -3,6 +3,7 @@
  * write, stdout holds one object, and every failure has its code.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { leaseClaimFor } from '../run/run-lock';
 import { Database } from 'bun:sqlite';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -130,6 +131,25 @@ describe('which command promises JSON', () => {
     expect(wantsJson(['run', 'delete', '--run', 'x', '--json'])).toBe(false);
     expect(wantsJson(['doctor', '--json'])).toBe(false);
   });
+});
+
+it('the text status names a card that waits for a host lock, also next to a held card (issue #230)', async () => {
+  const { pid, startTime } = leaseClaimFor(process.pid, 100);
+  db.insertRun({
+    run_id: 'job-1', flow: flowPath, input_fingerprint: 'fp', status: 'running',
+    holder_pid: pid, holder_start_time: startTime, lease_acquired_at: 100,
+  });
+  const card = (id: string, status: 'ready' | 'held') =>
+    db.insertCard({ run_id: 'job-1', id, parent_id: null, lane: 'render', status, attempt: 0, wave: 0, owned_paths: [], rework_count: 0 });
+  card('stopped', 'held');
+  card('queued', 'ready');
+  db.appendJournalSpan({
+    runId: 'job-1', cardId: 'queued', station: 'render', attempt: 0, name: 'render.host-lock-wait', attributes: { host_lock: 'gpu', since: 200 },
+  });
+  const text = async () => (await conduit(['run', 'status', '--run', 'job-1'])).out.join('\n');
+  expect(await text()).toContain("card queued waits for host lock 'gpu' at station 'render' since 1970-01-01T00:03:20.000Z");
+  db.getStateDb().exec('UPDATE runs SET holder_pid = NULL');
+  expect(await text()).not.toContain('waits for host lock');
 });
 
 describe('the read commands', () => {

@@ -222,7 +222,9 @@ After the first SIGTERM or SIGINT the listener:
    depends on a card that does, the run has no work to lose. The listener ends it, and the
    next start resumes it. The wait for a host lock, and its `wait_seconds`, start again. Each
    such restart counts as an interrupted resume, and three without progress stop the
-   automatic recovery, as in [Crash recovery](#crash-recovery).
+   automatic recovery, as in [Crash recovery](#crash-recovery). When the wait ends in the
+   moment before the listener ends the run, the work that just started is interrupted, like
+   that of any run ended here.
 5. **Exits 0** when there is nothing left to wait for. When time runs out it lists the
    runs still going, ends them and exits 0. It gives them up to 5 seconds to stop their
    commands, and logs any run that has not exited by then. The next start resumes them, subject to the checks in

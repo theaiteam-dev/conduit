@@ -50,7 +50,7 @@ function seedRun(status: string, outcome: string | null, over: { runId?: string;
   const live = leaseClaimFor(process.pid, NOW);
   db.insertRun({
     run_id: runId, flow: flowPath, project_root: dir, input_fingerprint: 'fp', status, outcome: outcome ?? undefined,
-    ...(over.holder === 'live' && { holder_pid: live.pid, holder_start_time: live.startTime, lease_acquired_at: NOW }),
+    ...(over.holder === 'live' && { holder_pid: live.pid, holder_start_time: live.startTime, lease_acquired_at: NOW - 600 }),
     ...(over.holder === 'dead' && { holder_pid: DEAD_PID, holder_start_time: 1, lease_acquired_at: NOW }),
   });
   db.getStateDb().prepare('UPDATE runs SET created_at = ? WHERE run_id = ?').run(CREATED, runId);
@@ -357,6 +357,11 @@ describe('buildRunStatus', () => {
     span('render.host-lock', { cardId: 'waits', attributes: wait.taken });
     expect(status().host_lock_waits).toEqual([]);
     span('render.host-lock-wait', { cardId: 'waits', attributes: wait.hostLock });
+    // A resume took the lease after this wait began, so it is the former driver's.
+    db.getStateDb().prepare('UPDATE runs SET lease_acquired_at = ?').run(NOW);
+    expect(status().host_lock_waits).toEqual([]);
+    db.getStateDb().prepare('UPDATE runs SET lease_acquired_at = ?').run(NOW - 600);
+    expect(status().host_lock_waits).toHaveLength(1);
     db.getStateDb().prepare('UPDATE runs SET holder_pid = ?, holder_start_time = 1').run(DEAD_PID);
     expect(status().host_lock_waits).toEqual([]);
   });

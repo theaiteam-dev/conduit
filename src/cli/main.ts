@@ -3186,8 +3186,9 @@ async function cmdBuild(argv: string[], deps: CliDeps): Promise<number> {
 function printRunStatus(runId: string, deps: CliDeps): number {
   const state = getRunState(deps.db, runId, deps.now());
   deps.io.out(formatRunState(runId, state));
-  // Issue #230: a running run says which cards wait for a host lock.
-  if (state.status === 'running') for (const wait of hostLockWaits(deps.db, runId)) deps.io.out(formatHostLockWait(wait));
+  // Issue #230: which cards wait for a host lock, also when another card is held.
+  const holder = peekRunLeaseHolder(deps.db, runId);
+  if (holder !== null && isLeaseHolderAlive(holder)) for (const wait of hostLockWaits(deps.db, runId)) deps.io.out(formatHostLockWait(wait));
   // Issue #30: a run with harness spans also reports how much of its wall
   // clock each harness station held the serial dispatch path. A run with
   // none prints only the line above.

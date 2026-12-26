@@ -592,11 +592,13 @@ across runs, flows, state databases and containers
 
 - The lock is an exclusive `flock(2)` on `<CONDUIT_HOST_LOCK_DIR>/<name>.lock`, so
   `/usr/bin/flock` on that file takes part in it. The kernel creates the file when it is
-  missing, never deletes it, and never opens it through a symlink. There is one holder. There is
+  missing, never deletes it, and refuses a file that is itself a symlink. There is one holder. There is
   no count, priority or order among waiters.
 - The kernel takes it **before the claim** (§3). A waiting card stays `ready` and holds no
   worker slot. `timeout_seconds` starts with the command. Without `wait_seconds` a card waits
-  as long as the run may. A resumed run starts the wait again.
+  as long as the run may. The limit is checked when a try fails: a card that finds the lock free
+  takes it, also when another station's work delayed the try past the limit. A resumed run
+  starts the wait again. No lock is taken once the run's budget is spent.
 - **The command inherits the locked file on descriptor 3**, through its worker when it runs in
   one, and nobody unlocks it explicitly. The lock therefore lasts as long as the command, also
   after a SIGKILL of the kernel. A process the command leaves behind with that descriptor open

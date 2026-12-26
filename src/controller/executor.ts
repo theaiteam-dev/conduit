@@ -578,8 +578,9 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
   /**
    * Take a station's host lock for a ready card before the card is claimed.
    * Returns null when the card must not run now: the lock is held elsewhere, and
-   * the card is gated behind `release_at` until the next try, or the card was
-   * held because the wait ran out or the lock cannot be used.
+   * the card is gated behind `release_at` until the next try, the run's budget
+   * is spent, or the card was held because the wait ran out or the lock cannot
+   * be used.
    */
   const takeHostLock = (cardId: string, station: string, lock: NonNullable<StationConfig['host_lock']>): HostLockHold | null => {
     const card = db.getCard(runId, cardId);
@@ -587,6 +588,9 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
     const key = `${slotKey(cardId, station)}\0${card.attempt}`;
     // Not the tick's clock: a station run earlier in this pass may have taken hours.
     const at = now();
+    // The loop's own check follows the dispatch and halts the run; a locked
+    // command must not start on the tick that wakes at the deadline.
+    if (checkConsumptionAndon({ runStartedAt, now: at, tokensSpent: getTokensSpent() }, { wallClockSeconds, maxTokens }).tripped) return null;
     const since = lockWaits.get(key)?.since;
     const waited = since === undefined ? 0 : at - since;
     const hold = (cause: CardStopCause): null => {
@@ -1585,6 +1589,8 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
           stateDb
             .prepare('DELETE FROM active_workers WHERE run_id = $runId AND card_id = $cardId AND station = $station')
             .run({ $runId: runId, $cardId: action.cardId, $station: action.station });
+          // A worker that did start got no command, and it holds the host lock.
+          workerHandles.get(slotKey(action.cardId, action.station))?.kill?.();
           workerHandles.delete(slotKey(action.cardId, action.station));
           if (failedCard && failedCard.status !== 'held') {
             escalateToHold(

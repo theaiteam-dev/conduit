@@ -117,6 +117,25 @@ describe('waiting for a host lock', () => {
     expect(card('a')).toMatchObject({ lane: 'render', status: 'ready', attempt: 0 });
   });
 
+  it('does not start the command when the lock frees at the deadline of the run', async () => {
+    seed('a', 'render');
+    holdElsewhere();
+    const stop = await drive(locked(['ran.sh']), { wallClock: 2, onSleep: () => { if (at >= 1120) releaseOther(); } });
+    expect(stop?.code).toBe('budget_exceeded');
+    expect(existsSync(join(dir, 'ran'))).toBe(false);
+    expect(card('a')).toMatchObject({ lane: 'render', status: 'ready', attempt: 0 });
+  });
+
+  it('takes a lock that is free when it tries, though another station delayed the try past wait_seconds', async () => {
+    seed('a', 'render');
+    holdElsewhere();
+    const stop = await drive(locked(['ran.sh']).replace('name: gpu', 'name: gpu, wait_seconds: 5'), {
+      onSleep: () => { at = 1600; releaseOther(); },
+    });
+    expect(stop).toBeNull();
+    expect(card('a').lane).toBe('done');
+  });
+
   it('runs cards that share a lock one at a time', async () => {
     writeFileSync(join(dir, 'ran.sh'), 'mkdir busy && sleep 0.05 && rmdir busy\n');
     for (const id of ['a', 'b', 'c']) seed(id, 'render');
@@ -148,6 +167,17 @@ describe('the lock ends with the command', () => {
     expect(heldAtSpawn).toBe(true);
     expect(free()).toBe(true);
   });
+});
+
+it('ends a worker that started but could not be given its command', async () => {
+  seed('a', 'render');
+  let killed = 0;
+  await drive(locked(['ran.sh']), {
+    concurrency: 2, onMessage: () => {},
+    spawn: () => ({ pid: process.pid, send: () => { throw new Error('channel closed'); }, kill: () => { killed++; } }),
+  });
+  expect(killed).toBe(1);
+  expect(card('a')).toMatchObject({ status: 'held', attempt: 0 });
 });
 
 it('releases the lock when the run throws between the claim and the spawn', async () => {
