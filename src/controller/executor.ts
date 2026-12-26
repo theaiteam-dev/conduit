@@ -5225,7 +5225,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
               // Issue #5 ask (4): a usage_unknown row that names WHY. This is
               // what separates "capped, cost nothing" from "ran for minutes and
               // its spend is unrecorded" without inferring it from duration.
-              outcome: 'harness-rate-limited',
+              // A stray write holds the card below, so the span says that instead.
+              outcome: strayWrites?.ok === false ? `integrity_violation: ${describeIntegrity(strayWrites)}` : 'harness-rate-limited',
               ready_waiting: readyWaiting,
               ...overlapAttrs,
               rate_limit_release_at: releaseAt,

@@ -253,6 +253,8 @@ describe('what a fallback does not cover', () => {
     await run(adapter);
     expect(calls()).toBe(1);
     expect(cardCause()).toMatchObject({ code: 'integrity_violation' });
+    const span = db.getJournalSpansForRun(DEFAULT_RUN_ID, 'entry').find((s) => s.name === 'coder.harness');
+    expect(span?.attributes['outcome']).toStartWith('integrity_violation');
     expect(card().status).toBe('held');
     expectNoFallback();
   });
