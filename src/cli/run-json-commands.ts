@@ -60,11 +60,17 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--budget-tokens', '--budget-wall-clock-seconds', '--concurrency', '--project-root',
 ]);
 
-/** Is `flag` given as a flag, not as another flag's value (`--input-inline --json`)? */
+/** The ones whose value can be any text, so `--input-inline --json` passes the input "--json". */
+const TEXT_FLAGS: ReadonlySet<string> = new Set(['--input-inline', '--run-key', '--pass-event']);
+
+/**
+ * Is `flag` given as a flag, not as another flag's value? In `--run --json` it
+ * is, and the run id is what is missing.
+ */
 export function hasFlag(argv: readonly string[], flag: string): boolean {
   for (let i = 1; i < argv.length; i++) {
     if (argv[i] === flag) return true;
-    if (VALUE_FLAGS.has(argv[i]!)) i++;
+    if (TEXT_FLAGS.has(argv[i]!) || (VALUE_FLAGS.has(argv[i]!) && argv[i + 1] !== flag)) i++;
   }
   return false;
 }
@@ -113,7 +119,7 @@ export function parseRunSelector(sub: string, args: readonly string[], switches:
       throw usage(`unknown argument ${JSON.stringify(arg)}`);
     }
     const value = args[++i];
-    if (value === undefined) throw usage(`${arg} needs a value`);
+    if (value === undefined || (!TEXT_FLAGS.has(arg) && switches.includes(value))) throw usage(`${arg} needs a value`);
     if (arg === '--run-key') runKey.push(value);
     else if (arg === '--flow') flowId = value;
     else runId = value;

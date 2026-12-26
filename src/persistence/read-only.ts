@@ -1,7 +1,7 @@
 /**
  * Opening a kernel database without being able to change it. Used by `conduit
  * watch` (src/watch/reader.ts) and by the JSON read commands
- * (`openReadOnlyConduitDB` in db.ts).
+ * (`withReadOnlyConduitDB` in db.ts).
  */
 import { Database } from 'bun:sqlite';
 import { existsSync } from 'node:fs';

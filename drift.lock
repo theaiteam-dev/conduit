@@ -258,7 +258,7 @@ sig = "122212ab81800ff6"
 [[bindings]]
 doc = "docs/run-json.md"
 target = "src/cli/run-json-commands.ts#parseRunSelector"
-sig = "d36559597ba4e9d6"
+sig = "bbaf6602030cf163"
 
 [[bindings]]
 doc = "docs/run-json.md"

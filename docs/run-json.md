@@ -148,7 +148,7 @@ of an unknown run prints `state: "not_found"` and exits 0, like the text command
 {
   "schema": "conduit.run-usage/v1",
   "run_id": "job-1",
-  "budget": { "used": 3800, "max": 6000, "raw": 14800 },
+  "budget": { "used": 5000, "max": 6000, "raw": 14800 },
   "totals": { "calls": 4, "...": "the same fields as a row, from calls down" },
   "rows": [
     {

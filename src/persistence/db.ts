@@ -2773,13 +2773,7 @@ const COLD_START_RETRY: Parameters<typeof withBusyRetry>[1] = {
 /** The oldest state DB version the migration ladder in openConduitDB accepts. */
 const OLDEST_MIGRATABLE_SCHEMA_VERSION = 2;
 
-/**
- * The error for a state DB this binary cannot open (issue #50). It names which
- * side is newer and what to do. The path is deliberately unquoted: the CLI's
- * buildProductionDeps appends a bare-metal CONDUIT_STATE_DB hint to any open
- * error containing the path in single quotes, which is wrong for this case.
- */
-/** The state DB is at a schema version this binary cannot use. */
+/** The databases have a schema this binary cannot read. */
 export class SchemaMismatchError extends Error {
   constructor(message: string) {
     super(message);
@@ -2787,6 +2781,12 @@ export class SchemaMismatchError extends Error {
   }
 }
 
+/**
+ * The error for a state DB this binary cannot open (issue #50). It names which
+ * side is newer and what to do. The path is deliberately unquoted: the CLI's
+ * buildProductionDeps appends a bare-metal CONDUIT_STATE_DB hint to any open
+ * error containing the path in single quotes, which is wrong for this case.
+ */
 function stateSchemaMismatchMessage(stateDbPath: string, found: number): string {
   const head = `conduit state DB schema mismatch: the state DB at ${stateDbPath} is at schema version ${found}, `;
   if (found > SCHEMA_VERSION) {
@@ -3541,6 +3541,24 @@ export function openConduitDB({
   return new ConduitDBImpl(stateDb, journalDb);
 }
 
+/** Does this journal have every table and column a new one has? */
+function hasJournalSchema(journalDb: Database): boolean {
+  const columns = (db: Database): string[] =>
+    (
+      db
+        .query("SELECT m.name || '.' || c.name AS id FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type = 'table'")
+        .all() as Array<{ id: string }>
+    ).map((row) => row.id);
+  const fresh = new Database(':memory:');
+  try {
+    fresh.exec(JOURNAL_DDL);
+    const found = new Set(columns(journalDb));
+    return columns(fresh).every((id) => found.has(id));
+  } finally {
+    fresh.close();
+  }
+}
+
 /** Longer than the watcher's wait: a one-shot read has no next poll to fall back on. */
 const READ_ONLY_BUSY_TIMEOUT_MS = 5000;
 
@@ -3569,9 +3587,10 @@ export function withReadOnlyConduitDB<T>(
     opened.push(db);
     return db;
   };
+  let journalDb: Database | undefined;
   try {
     const stateDb = open(stateDbPath, 'state database');
-    const journalDb = open(journalDbPath, 'journal database');
+    journalDb = open(journalDbPath, 'journal database');
     // A deferred transaction takes its snapshot at its first read of a page.
     stateDb.exec('BEGIN');
     const { user_version: found } = stateDb.query('PRAGMA user_version').get() as { user_version: number };
@@ -3587,10 +3606,11 @@ export function withReadOnlyConduitDB<T>(
     return read(new ConduitDBImpl(stateDb, journalDb));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    if (/no such (table|column)/.test(message)) {
+    // Only a journal that does lack something is a mismatch. Otherwise the query is wrong.
+    if (journalDb !== undefined && /no such (table|column)/.test(message) && !hasJournalSchema(journalDb)) {
       throw new SchemaMismatchError(
-        `the databases at ${stateDbPath} and ${journalDbPath} lack something this conduit binary reads (${message}). ` +
-          `Read them with the image that runs the engine. Nothing was changed.`,
+        `the journal database at ${journalDbPath} lacks something this conduit binary reads (${message}). ` +
+          `Read it with the image that runs the engine. Nothing was changed.`,
       );
     }
     throw err;

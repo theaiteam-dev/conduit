@@ -7,7 +7,7 @@ import { Database } from 'bun:sqlite';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openConduitDB, SCHEMA_VERSION, type ConduitDB } from '../persistence/db';
+import { openConduitDB, SCHEMA_VERSION, SchemaMismatchError, withReadOnlyConduitDB, type ConduitDB } from '../persistence/db';
 import { leaseClaimFor } from '../run/run-lock';
 import { main, type CliDeps, type RunEngineArgs, type WorkerPoolArgs } from './main';
 import { hasFlag, runReadCommand, wantsJson } from './run-json-commands';
@@ -118,6 +118,7 @@ describe('which command promises JSON', () => {
     expect(hasFlag(['run', 'f.yaml', '--input-inline', '--json'], '--json')).toBe(false);
     expect(wantsJson(['run', 'f.yaml', '--input-inline', '--json', '--json'])).toBe(true);
     expect(wantsJson(['resume', '--json', 'f.yaml'])).toBe(true);
+    expect(wantsJson(['run', 'status', '--run', '--json'])).toBe(true);
   });
 
   it('run status is a read command only with --json, usage and export always are', () => {
@@ -200,6 +201,20 @@ describe('the read commands', () => {
     file.exec('ALTER TABLE journal DROP COLUMN invocation_id');
     file.close();
     expect(errorOf(await conduit(READS[3]!))).toBe('schema_mismatch');
+  });
+
+  it('a query that is wrong for a journal of this version is not called a mismatch', () => {
+    db.close();
+    const read = () =>
+      withReadOnlyConduitDB({ stateDbPath: statePath, journalDbPath: journalPath }, (ro) =>
+        ro.getStateDb().query('SELECT nope FROM runs').get(),
+      );
+    expect(read).toThrow('no such column: nope');
+    expect(read).not.toThrow(SchemaMismatchError);
+  });
+
+  it('a --run with no id is a JSON error', async () => {
+    expect(errorOf(await conduit(['run', 'status', '--run', '--json']))).toBe('usage');
   });
 
   it('an unknown run is a state to status, and an error to usage and export', async () => {

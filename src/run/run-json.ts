@@ -172,7 +172,7 @@ function buildIngress(db: ConduitDB, runId: string): RunIngressJson | null {
     .getStateDb()
     .prepare(
       `SELECT spawn_state, flow_id, COUNT(*) AS n FROM ingress_events
-       WHERE run_id = $r AND flow_path IS NOT NULL GROUP BY spawn_state, flow_id`,
+       WHERE run_id = $r AND flow_path IS NOT NULL GROUP BY spawn_state, flow_id ORDER BY flow_id`,
     )
     .all({ $r: runId }) as Array<{ spawn_state: string; flow_id: string | null; n: number }>;
   if (keyed === null && rows.length === 0) return null;

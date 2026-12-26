@@ -20,5 +20,5 @@ export function writeStdout(text: string): void {
 
 /** Resolves once the reader's pipe has taken everything {@link writeStdout} was given. */
 export async function flushStdout(): Promise<void> {
-  await Promise.all(pending);
+  while (pending.size > 0) await Promise.all(pending);
 }
