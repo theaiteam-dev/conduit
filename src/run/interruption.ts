@@ -5,7 +5,7 @@ import { acquireRunLease, cgroupCleared, cgroupIdentity, stationGroupsEmpty, ini
 
 export const RESUME_LIMIT = 3;
 
-type ResumeClaim = Pick<RunLeaseHolder, 'holderPid' | 'holderStartTime' | 'holderClock'> & { id: string; parked: boolean; selection?: boolean };
+type ResumeClaim = Pick<RunLeaseHolder, 'holderPid' | 'holderStartTime' | 'holderClock'> & { id: string; parked: boolean; selection?: boolean; manual?: boolean };
 
 function parseResumeClaim(claim: string | null): ResumeClaim | null {
   if (!claim) return null;
@@ -14,6 +14,7 @@ function parseResumeClaim(claim: string | null): ResumeClaim | null {
     if (!value || !Number.isSafeInteger(value.holderPid) || value.holderPid <= 0 ||
         (value.holderStartTime !== null && (!Number.isSafeInteger(value.holderStartTime) || value.holderStartTime < 0)) ||
         (value.selection !== undefined && typeof value.selection !== 'boolean') ||
+        (value.manual !== undefined && typeof value.manual !== 'boolean') ||
         typeof value.id !== 'string' || !value.id || typeof value.parked !== 'boolean') return null;
     return value;
   } catch {
@@ -24,6 +25,14 @@ function parseResumeClaim(claim: string | null): ResumeClaim | null {
 export function claimIsLive(claim: string | null): boolean {
   const owner = parseResumeClaim(claim);
   return owner !== null && isLeaseHolderAlive(owner);
+}
+
+/**
+ * A resume no person asked for, which gets only what is left of the run's
+ * allowance (issue #226). A subflow child follows the resume of its parent.
+ */
+export function isAutomaticResume(claim: string | undefined): boolean {
+  return claim !== undefined && !parseResumeClaim(claim)?.manual;
 }
 
 export function runFlowVersion(db: ConduitDB, runId: string): number | null {
@@ -96,6 +105,8 @@ export function acquireResumeLease(
       state.query('UPDATE runs SET resume_attempts = 0, resume_stopped = 0, resume_claim = NULL WHERE run_id = ?')
         .run(runId);
     }
+    // A manual resume grants a new wall-clock allowance (issue #226).
+    if (!isAutomaticResume(claim)) state.query('UPDATE runs SET driven_seconds = 0 WHERE run_id = ?').run(runId);
     // A park or reply spends no attempt once the child owns its lease.
     // Later deaths leave a dead holder for interruption recovery.
     if (reservation?.parked || reservation?.selection) {

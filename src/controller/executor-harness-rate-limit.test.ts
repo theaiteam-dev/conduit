@@ -671,10 +671,11 @@ describe('issue #7 — the andon halt during a rate-limit park is reported as pa
 });
 
 describe('issue #84 — the wall-clock budget bounds the release-gate sleep', () => {
-  it('wakes at the wall-clock deadline, halts with the card parked, and never re-dispatches', async () => {
-    // A 60s budget and a 300s park (no reset reported). The run loop must wake
-    // at the 60s deadline and let the andon halt it, not sleep the full 300s and
-    // then call the capped harness again.
+  it('parks at once when the reset is past the wall-clock deadline, and never re-dispatches', async () => {
+    // A 60s budget and a 300s park (no reset reported). The run loop must not
+    // sleep the full 300s and call the capped harness again. Nor may it wait
+    // for the 60s deadline: that would spend the wall clock an automatic
+    // resume needs after the reset (issue #226).
     db = openDb();
     const clock = virtualClock(1000);
     const { adapter, calls } = makeScriptedHarness(rateLimited());
@@ -688,15 +689,15 @@ describe('issue #84 — the wall-clock budget bounds the release-gate sleep', ()
     await run(flow, registry, recording, { io: { out: () => {}, err: (l) => errors.push(l) } });
 
     expect(calls.length).toBe(1);
-    expect(sleeps).toEqual([60_000]);
-    expect(clock.read()).toBe(1060);
+    expect(sleeps).toEqual([]);
+    expect(clock.read()).toBe(1000);
     const releaseAt = releaseAtOf(db);
     expect(releaseAt).toBe(1300);
     const card = getCard(db);
     expect(card?.lane).toBe('coder');
     expect(card?.status).toBe('ready');
     expect(card?.attempt).toBe(0);
-    expect(errors.find((l) => /^andon:/.test(l))).toMatch(/wall_clock budget exceeded while parked behind a provider rate limit/);
+    expect(errors.find((l) => /^andon:/.test(l))).toMatch(/parked behind a provider rate limit that clears after the wall_clock budget ends; soonest release_at=1300/);
     expect(getRunParkedRelease(db, DEFAULT_RUN_ID, clock.read())?.releaseAt).toBe(1300);
   });
 

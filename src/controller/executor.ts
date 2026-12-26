@@ -36,6 +36,7 @@ import type { Database } from 'bun:sqlite';
 
 import { processStartTime } from '../worker/owner-tag';
 import { runBudgetTokens } from '../run/run-passes';
+import { runWallClockSeconds } from '../run/run-allowance';
 import type { CallerBudget, RunEngineArgs, SpawnedWorker } from '../cli/main';
 import { deriveSubflowRunId } from '../run/run-id';
 import type { StartWorkCommand, StartWorkMessage } from '../worker/ipc-protocol';
@@ -462,7 +463,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
   // passes its REMAINING budget; the tighter ceiling always wins (min), so a
   // child can never out-spend either its own declaration or its caller.
   const wallClockSeconds = Math.min(
-    (flow.budgets?.run?.wall_clock_minutes ?? 10) * 60,
+    runWallClockSeconds(flow),
     args.budgetWallClockSeconds ?? Infinity,
   );
   const maxTokens = Math.min(
@@ -1164,6 +1165,20 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
           return stop;
         }
         const deadline = runStartedAt + wallClockSeconds;
+        // Every card waits on a provider's reset, and the soonest comes no
+        // earlier than the deadline. Waiting would only spend the wall clock
+        // that the resume after the reset needs (issue #226), so park now.
+        if (releaseGate.soonest >= deadline) {
+          const parked = getRunParkedRelease(db, runId, currentNow);
+          if (parked !== null) {
+            const release_at = formatReleaseAt(parked.releaseAt);
+            const message = `andon: run halted — parked behind a provider rate limit that clears after the wall_clock budget ends; ` +
+              `soonest release_at=${parked.releaseAt} (${release_at}) — cards are untouched and the run is resumable after that time`;
+            args.onHalt?.('budget');
+            io.err(message);
+            return runStop('rate_limited', { release_at, budget: 'wall_clock' }, message);
+          }
+        }
         const wakeAt = Number.isFinite(deadline) ? Math.min(releaseGate.soonest, deadline) : releaseGate.soonest;
         const waitSeconds = Math.max(1, wakeAt - currentNow);
         await sleep(waitSeconds * 1000);
@@ -5478,6 +5493,8 @@ export interface SubflowInvocation {
   callerBudgets?: CallerBudget[];
   /** Weighted child spend already taken from the parent allowance. */
   deductedTokens?: number;
+  /** A person resumed the parent, so an interrupted child gets a new wall-clock allowance (issue #226). */
+  manualResume?: boolean;
   /** Lineage for the journal (parent run id + calling station). */
   parentRunId: string;
   parentStation: string;

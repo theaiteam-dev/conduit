@@ -34,7 +34,7 @@ import { validateTokenWeights, type FlowTokenWeights } from '../control/token-we
 import { validateRunId } from '../run/run-id';
 import { registerRun, computeFingerprint } from '../run/run-registry';
 import { acquireRunLease, cgroupIdentity, releaseRunLease, peekRunLeaseHolder, isLeaseHolderAlive, leaseClaimFor } from '../run/run-lock';
-import { acquireResumeLease, hasLiveDriver, runFlowVersion } from '../run/interruption';
+import { acquireResumeLease, hasLiveDriver, isAutomaticResume, runFlowVersion } from '../run/interruption';
 import { releaseResume, reserveResume } from '../ingress/gated-resume';
 import { dropHarnessSession, harnessSessionKeyJson } from '../run/harness-sessions';
 import { harnessSessionDir, harnessSessionsRoot, removeHarnessSessionDir } from '../worker/harness-session-store';
@@ -54,10 +54,19 @@ import {
   nextPassNumber,
   passEntryCardId,
   remainingRunTokens,
+  runBudgetTokens,
   runUsageByAdapter,
   EXIT_PASS_REFUSED,
   EXIT_RUN_LEASE_CONFLICT,
 } from '../run/run-passes';
+import {
+  drivenSeconds,
+  manualResumeGrant,
+  runWallClockSeconds,
+  startTokenAllowance,
+  tokensBeforeAllowance,
+  trackDriveTime,
+} from '../run/run-allowance';
 import { cardStop, runStop, safeErrorText, type RunStopCause } from '../run/stop-cause';
 import { getHarnessOccupancy, formatHarnessOccupancy } from '../run/harness-occupancy';
 import { getCacheUsage, formatCacheUsage, formatSpanCacheSplit } from '../run/cache-usage';
@@ -743,6 +752,10 @@ async function runPreflightGate(deps: CliDeps): Promise<boolean> {
   return !anyFail;
 }
 
+function reportDriveTimeError(deps: CliDeps, runId: string): (err: unknown) => void {
+  return (err) => deps.io.err(`run: could not save the time run ${JSON.stringify(runId)} was driven: ${String(err)}`);
+}
+
 /** Say why a run or resume is refused: on stderr, and with a code in the --json error. */
 function refuse(deps: CliDeps, code: JsonErrorCode, message: string): void {
   deps.io.err(message);
@@ -938,9 +951,10 @@ function formatRunLeaseSkip(runId: string, holderPid: number): string {
  *
  * Replaces the raw `JSON.stringify(state)` dump on the existing-run and
  * `run status` paths with a stable, script-readable summary: run id, status,
- * and either the outcome (terminal) or the held-card count (held).
+ * and either the outcome (terminal) or the held-card count (held). `grant` is
+ * what a manual resume adds, shown once the listener has stopped trying.
  */
-export function formatRunState(runId: string, state: RunStateResult): string {
+export function formatRunState(runId: string, state: RunStateResult, grant?: string): string {
   switch (state.status) {
     case 'not_found':
       return `run ${runId}: not_found`;
@@ -953,7 +967,7 @@ export function formatRunState(runId: string, state: RunStateResult): string {
     case 'halted':
       if (state.recovery === 'pending') return `run ${runId}: interrupted. The listener will resume this run.`;
       if (state.recovery === 'stopped') {
-        return `run ${runId}: the listener stopped trying. ${formatHaltedRun(runId, state)}`;
+        return `run ${runId}: the listener stopped trying.${grant ? ` ${grant}` : ''} ${formatHaltedRun(runId, state)}`;
       }
       return `run ${runId}: ${formatHaltedRun(runId, state)}`;
     case 'launch_failed':
@@ -1663,7 +1677,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       return 1;
     }
     const state = getRunState(deps.db, effectiveRunId, deps.now());
-    deps.io.out(formatRunState(effectiveRunId, state));
+    deps.io.out(formatRunState(effectiveRunId, state, manualResumeGrant(deps.db, effectiveRunId)));
     deps.report?.ran(effectiveRunId);
     return 0;
   }
@@ -1796,7 +1810,8 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
           // A concluded pass can be followed by a new version. A failed seed must keep the previous pin.
           // Invalidate the previous supervisor before it can mistake this pass for its own.
           const pin = deps.db.getStateDb().query(`
-            UPDATE runs SET flow_version = ?, holder_cgroup = ?, halt_cause = NULL, stop_cause_json = NULL, resume_claim = NULL
+            UPDATE runs SET flow_version = ?, holder_cgroup = ?, halt_cause = NULL, stop_cause_json = NULL, resume_claim = NULL,
+              driven_seconds = 0, tokens_before_allowance = 0
             WHERE run_id = ? AND holder_pid = ?
           `).run(flow.version, cgroup, effectiveRunId, process.pid);
           if (pin.changes !== 1) throw new Error('lost the run lease before seeding the pass');
@@ -1981,7 +1996,13 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   // ── Run the engine ─────────────────────────────────────────────────────────
   let stop: RunStopCause | null;
   try {
-    stop = (await deps.runEngine(runArgs)) ?? null;
+    const saveDriveTime = trackDriveTime(deps.db, effectiveRunId, deps.now, reportDriveTimeError(deps, effectiveRunId));
+    try {
+      stop = (await deps.runEngine(runArgs)) ?? null;
+    } finally {
+      // Before anything below releases the lease, which the save needs.
+      saveDriveTime();
+    }
   } catch (err) {
     abandonLaunch(err);
     throw err;
@@ -2004,6 +2025,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
 const EXIT_RESUME_VERSION_MISMATCH = 3;
 const EXIT_RESUME_VERSION_UNKNOWN = 4;
 const EXIT_RESUME_NO_CONTAINMENT = 5;
+const EXIT_RESUME_BUDGET_SPENT = 6;
 
 /**
  * `conduit resume <flow.yaml>` — re-drive a run that stopped before its work
@@ -2224,34 +2246,59 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     // A run that has taken passes (issue #36) has ONE token budget across all
     // of them, so its resume gets only what every earlier invocation left, as
     // --append-pass does. A child also retains its own cap when the parent
-    // resumes it. Refuse when nothing is left because the engine
-    // checks the andon after a dispatch, so a zero ceiling would still buy one
-    // model call. A standalone single-pass run keeps its per-invocation budget.
+    // resumes it. A resume the listener starts gets only what is left of the
+    // run's tokens and wall clock, whatever the run's type (issue #226). A
+    // manual resume of a standalone single-pass run keeps the full budgets.
+    // Refuse when nothing is left because the engine checks the andon after a
+    // dispatch, so a zero ceiling would still buy one model call.
+    const automatic = isAutomaticResume(listenerClaim);
+    const isChild = callerBudgets.length > 0 || parentTokens !== undefined || parentSeconds !== undefined;
+    const sharedTokens = hasLaterPasses(deps.db, runId) || isChild;
+    let spent: RunStopCause | undefined;
     let passBudgetMaxTokens: number | undefined;
     const deductedByChild = new Map<string, number>();
     const runMaxTokens = result.flow.budgets?.run?.max_tokens;
-    if (runMaxTokens !== undefined &&
-        (hasLaterPasses(deps.db, runId) || callerBudgets.length > 0 || parentTokens !== undefined || parentSeconds !== undefined)) {
-      passBudgetMaxTokens = remainingRunTokens(
-        deps.db, runId, runMaxTokens, result.flow.budgets?.token_weights, deductedByChild,
-      );
+    const tokenWeights = result.flow.budgets?.token_weights;
+    if (runMaxTokens !== undefined && (sharedTokens || automatic)) {
+      // Spend from before the last manual resume belongs to an earlier allowance.
+      const before = sharedTokens ? 0 : tokensBeforeAllowance(deps.db, runId);
+      passBudgetMaxTokens = remainingRunTokens(deps.db, runId, runMaxTokens + before, tokenWeights, deductedByChild);
       if (passBudgetMaxTokens <= 0) {
-        // Taking the lease cleared the last cause, and this is why the run goes no further.
-        const spent = `earlier work has spent the run token budget (${runMaxTokens})`;
-        const stop = runStop('budget_exceeded', { budget: 'tokens', limit: runMaxTokens, used: runMaxTokens - passBudgetMaxTokens }, spent);
-        try {
-          withBusyRetry(() => deps.db.getStateDb()
-            .query('UPDATE runs SET stop_cause_json = ? WHERE run_id = ? AND holder_pid = ?')
-            .run(JSON.stringify(stop), runId, process.pid));
-        } catch (recordErr) {
-          // The refusal and the lease release must not depend on this write.
-          deps.io.err(`resume: could not record why run ${JSON.stringify(runId)} stopped: ${String(recordErr)}`);
-        }
-        releaseRunLease(deps.db, runId, process.pid);
-        refuse(deps, 'pass_refused', `error: refusing to resume run ${JSON.stringify(runId)}: ${spent}`);
-        if (scopedRunId !== undefined) return 1;
-        continue;
+        spent = runStop('budget_exceeded', { budget: 'tokens', limit: runMaxTokens, used: runMaxTokens - passBudgetMaxTokens },
+          `earlier work has spent the run token budget (${runMaxTokens})`);
       }
+    } else if (runMaxTokens !== undefined) {
+      startTokenAllowance(deps.db, runId, runBudgetTokens(deps.db, runId, tokenWeights));
+    }
+    let secondsLeft: number | undefined;
+    if (automatic) {
+      const limit = runWallClockSeconds(result.flow);
+      const used = drivenSeconds(deps.db, runId);
+      secondsLeft = limit - used;
+      if (secondsLeft <= 0) {
+        spent ??= runStop('budget_exceeded', { budget: 'wall_clock', limit, used },
+          `earlier work has spent the run wall-clock budget (${limit} seconds)`);
+      }
+    }
+    if (spent !== undefined) {
+      // Taking the lease cleared the last cause, and this is why the run goes no further.
+      const verdict = "status = 'halted', outcome = 'halted', halt_cause = 'budget', stop_cause_json = ?";
+      try {
+        withBusyRetry(() => deps.db.getStateDb()
+          .query(`UPDATE runs SET ${verdict} WHERE run_id = ? AND holder_pid = ?`)
+          .run(JSON.stringify(spent), runId, process.pid));
+      } catch (recordErr) {
+        // The refusal and the lease release must not depend on this write.
+        deps.io.err(`resume: could not record why run ${JSON.stringify(runId)} stopped: ${String(recordErr)}`);
+      }
+      // The listener stops recovery and alerts once this process has exited. If
+      // the listener dies first, the dead holder is what makes the next one
+      // find the run and refuse it again.
+      if (!listenerClaim || isChild) releaseRunLease(deps.db, runId, process.pid);
+      refuse(deps, 'pass_refused', `error: refusing to resume run ${JSON.stringify(runId)}: ${spent.message}`);
+      if (listenerClaim) return EXIT_RESUME_BUDGET_SPENT;
+      if (scopedRunId !== undefined) return 1;
+      continue;
     }
 
     // A listener claim cannot authorize releasing a hold for human review.
@@ -2306,7 +2353,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       projectRoot: resumeProjectRoot,
       ...(deps.runSubflow && { runSubflow: async (invocation: SubflowInvocation) => {
         const deductedTokens = deductedByChild.get(invocation.runId) ?? 0;
-        const report = await deps.runSubflow!({ ...invocation, deductedTokens });
+        const report = await deps.runSubflow!({ ...invocation, deductedTokens, manualResume: !automatic });
         return { ...report, deductedTokens };
       } }),
       now: deps.now,
@@ -2318,7 +2365,9 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
         ? deps.bindHarnessRegistry(resumeProjectRoot)
         : deps.harnessRegistry,
     };
-    if (parentSeconds !== undefined) resumeArgs.budgetWallClockSeconds = parentSeconds;
+    if (parentSeconds !== undefined || secondsLeft !== undefined) {
+      resumeArgs.budgetWallClockSeconds = Math.min(parentSeconds ?? Infinity, secondsLeft ?? Infinity);
+    }
     if (callerBudgets.length) resumeArgs.callerBudgets = callerBudgets;
     if (parentTokens !== undefined || passBudgetMaxTokens !== undefined) {
       resumeArgs.budgetMaxTokens = Math.min(parentTokens ?? Infinity, passBudgetMaxTokens ?? Infinity);
@@ -2335,11 +2384,14 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     let verdictRecorded = false;
     try {
       let stop: RunStopCause | null;
+      const saveDriveTime = trackDriveTime(deps.db, runId, deps.now, reportDriveTimeError(deps, runId));
       try {
         stop = (await deps.runEngine(resumeArgs)) ?? null;
       } catch (err) {
         recordEngineFailure(deps, runId, err);
         throw err;
+      } finally {
+        saveDriveTime();
       }
       // Publish the verdict while still holding the lease. Otherwise a
       // second driver can acquire it before a new park becomes visible.
@@ -3136,7 +3188,7 @@ async function cmdBuild(argv: string[], deps: CliDeps): Promise<number> {
 /** The text form of `conduit run status`. A run that does not exist is a lookup miss, exit 1. */
 function printRunStatus(runId: string, deps: CliDeps): number {
   const state = getRunState(deps.db, runId, deps.now());
-  deps.io.out(formatRunState(runId, state));
+  deps.io.out(formatRunState(runId, state, manualResumeGrant(deps.db, runId)));
   // Issue #30: a run with harness spans also reports how much of its wall
   // clock each harness station held the serial dispatch path. A run with
   // none prints only the line above.
@@ -3581,7 +3633,7 @@ export function buildProductionDeps(): CliDeps {
     let claim: string | undefined;
     try {
       if (interrupted) {
-        const reservation = reserveResume(db, runId, 'subflow');
+        const reservation = reserveResume(db, runId, 'subflow', undefined, invocation.manualResume);
         if ('reason' in reservation) {
           return { ok: false, interrupted, error: 'child recovery is ' + reservation.reason };
         }
@@ -3599,6 +3651,9 @@ export function buildProductionDeps(): CliDeps {
       const { code } = await launchConduitRun(args, command, claim, budgets).exited;
       if (interrupted && code === EXIT_RESUME_NO_CONTAINMENT) {
         return { ok: false, interrupted, error: 'cannot confirm child station cleanup' };
+      }
+      if (interrupted && code === EXIT_RESUME_BUDGET_SPENT) {
+        return { ok: false, interrupted, error: `the child was not resumed: ${getRunStopCause(db, runId)?.message ?? 'its budget is spent'}` };
       }
       return code === 0 ? { ok: true, interrupted }
         : { ok: false, interrupted, error: `conduit ${command} exited with code ${code}` };
@@ -3625,6 +3680,10 @@ export function buildProductionDeps(): CliDeps {
     const exitCode = await proc.exited;
     if (exitCode === EXIT_RESUME_NO_CONTAINMENT) {
       return { ok: false, error: 'Cannot confirm station cleanup for the previous driver. Stop any surviving commands before resuming.' };
+    }
+    if (exitCode === EXIT_RESUME_BUDGET_SPENT) {
+      const cause = getRunStopCause(db, req.runId);
+      return { ok: false, error: `The resume was refused: ${cause?.message ?? 'its budget is spent'}.` };
     }
     if (exitCode === EXIT_RESUME_VERSION_UNKNOWN) {
       return { ok: false, error: 'This run predates per-run version pins. Verify its flow before resuming manually.' };

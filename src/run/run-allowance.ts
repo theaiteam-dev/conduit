@@ -1,0 +1,83 @@
+/**
+ * What an automatic resume may still spend (issue #226).
+ *
+ * A run gets a token and a wall-clock allowance when it is launched and again
+ * at each manual `conduit resume`. A resume the listener starts gets no new
+ * allowance: it deducts what the current one has already used. Tokens used
+ * come from the journal. Time used comes from `runs.driven_seconds`, which the
+ * driving process saves while it runs, so the time between a driver's death
+ * and the resume is never in it.
+ *
+ * Tokens are one budget over all passes of a run (run-passes.ts). Wall clock is
+ * per pass, so seeding a pass resets `driven_seconds`.
+ */
+import type { ConduitDB } from '../persistence/db';
+import { withBusyRetry } from '../persistence/busy-retry';
+import type { FlowConfig } from '../types/kernel';
+import { hasLaterPasses } from './run-passes';
+
+/** How often a driver saves its time. A killed driver loses at most about this much. */
+export const DRIVE_SAVE_SECONDS = 5;
+
+const DEFAULT_WALL_CLOCK_MINUTES = 10;
+
+/** The flow's `budgets.run.wall_clock_minutes` in seconds. */
+export function runWallClockSeconds(flow: FlowConfig): number {
+  return (flow.budgets?.run?.wall_clock_minutes ?? DEFAULT_WALL_CLOCK_MINUTES) * 60;
+}
+
+/** Seconds the run has been driven since its current wall-clock allowance began. */
+export function drivenSeconds(db: ConduitDB, runId: string): number {
+  const row = db.getStateDb().query('SELECT driven_seconds AS n FROM runs WHERE run_id = ?')
+    .get(runId) as { n: number } | null;
+  return row?.n ?? 0;
+}
+
+/** Budget tokens the run had spent when its current token allowance began. */
+export function tokensBeforeAllowance(db: ConduitDB, runId: string): number {
+  const row = db.getStateDb().query('SELECT tokens_before_allowance AS n FROM runs WHERE run_id = ?')
+    .get(runId) as { n: number } | null;
+  return row?.n ?? 0;
+}
+
+/** A manual resume of a single-pass run: only spend after this counts against its new allowance. */
+export function startTokenAllowance(db: ConduitDB, runId: string, spentTokens: number): void {
+  withBusyRetry(() => db.getStateDb()
+    .query('UPDATE runs SET tokens_before_allowance = ? WHERE run_id = ?').run(spentTokens, runId));
+}
+
+/**
+ * Save the time this process drives `runId`, every DRIVE_SAVE_SECONDS and once
+ * more when the returned function is called. The caller holds the run lease,
+ * and a process that lost it writes nothing. A failed periodic save is made up
+ * by the next one, since each writes the whole time so far.
+ */
+export function trackDriveTime(
+  db: ConduitDB,
+  runId: string,
+  now: () => number,
+  onError: (err: unknown) => void,
+  saveEveryMs = DRIVE_SAVE_SECONDS * 1000,
+): () => void {
+  const before = drivenSeconds(db, runId);
+  const startedAt = now();
+  // MAX: a clock set back must not return time already counted.
+  const save = () => db.getStateDb().query(`
+    UPDATE runs SET driven_seconds = MAX(driven_seconds, ?) WHERE run_id = ? AND holder_pid = ?
+  `).run(before + now() - startedAt, runId, process.pid);
+  const timer = setInterval(() => {
+    try { save(); } catch { /* The next save covers this one. */ }
+  }, saveEveryMs);
+  timer.unref();
+  return () => {
+    clearInterval(timer);
+    try { withBusyRetry(save); } catch (err) { onError(err); }
+  };
+}
+
+/** What a manual `conduit resume` grants, for the listener's alert and `run status`. */
+export function manualResumeGrant(db: ConduitDB, runId: string): string {
+  return hasLaterPasses(db, runId)
+    ? 'A manual resume grants a new wall-clock allowance. Tokens stay shared by all passes of the run.'
+    : 'A manual resume grants a new token and wall-clock allowance.';
+}

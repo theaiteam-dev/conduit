@@ -183,10 +183,10 @@ describe("harness journey: a park longer than the remaining wall-clock budget", 
   });
 
   // Issue #84: the capped call returns at once, with the reset an hour out and
-  // `--budget-wall-clock-seconds 2`. The release-gate sleep must end at the
-  // wall-clock deadline, not at the reset, so the andon halts the run parked.
+  // `--budget-wall-clock-seconds 2`. The run must park, not sleep to the reset.
+  // It parks at once, which keeps the rest of its wall clock (issue #226).
   test(
-    "halts at its wall-clock budget and records the run parked",
+    "halts before its wall-clock budget is spent and records the run parked",
     async () => {
       const resetsAt = Math.floor(Date.now() / 1000) + 3600;
       f = startHarnessFlow({
@@ -199,7 +199,7 @@ describe("harness journey: a park longer than the remaining wall-clock budget", 
       // exit code alone separates a halted run from one sleeping to the reset.
       const run = await f.run(["--budget-wall-clock-seconds", "2"], { timeoutMs: 15_000 });
       expect(run.exitCode).toBe(1);
-      expect(run.stderr).toContain("andon: run halted — wall_clock budget exceeded while parked behind a provider rate limit");
+      expect(run.stderr).toContain("andon: run halted — parked behind a provider rate limit that clears after the wall_clock budget ends");
       expect(run.stderr).toContain(`run "${f.runId}" parked behind a provider rate limit`);
       expect(f.stubLog()).toHaveLength(1);
       const status = await f.runStatus();
