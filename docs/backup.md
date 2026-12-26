@@ -143,6 +143,10 @@ When there is no manifest that can be read, `verify` prints only `path`, `ok` an
    chown conduit:conduit "$old"
    ```
 
+   The script stops at once when `before-restore` exists. If an earlier try
+   failed halfway, delete the files in `/data` that have the same names as those in
+   `before-restore`, move those back, remove the empty folder, and run the script again.
+
    For example, with the script in `restore.sh`:
 
    ```bash

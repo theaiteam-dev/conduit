@@ -103,12 +103,14 @@ export function openDestination(folder: string, live: readonly string[], rename:
       }
       try {
         rename(staging, path);
+        fsyncSync(lock);
       } catch (err) {
+        // After a failed sync the new backup is in place already, and may not survive a power cut.
+        if (!existsSync(staging)) renameSync(path, staging);
         if (hadPrevious) rename(previous, path);
         throw err;
       }
       staging = undefined;
-      fsyncSync(lock);
       if (hadPrevious) {
         try {
           rmSync(previous, { recursive: true, force: true });
@@ -123,7 +125,8 @@ export function openDestination(folder: string, live: readonly string[], rename:
 function assertNotLive(path: string, live: readonly string[]): void {
   const inside = (child: string, folder: string): boolean => child === folder || child.startsWith(folder + sep);
   for (const file of live) {
-    const real = existsSync(file) ? realpathSync(file) : resolve(file);
+    // The session store may not exist yet. Its folder does.
+    const real = existsSync(file) ? realpathSync(file) : join(realpathSync(dirname(file)), basename(file));
     if (inside(real, path) || inside(path, real)) throw new Error(`'${path}' cannot be a backup: the live file '${real}' is there`);
   }
 }

@@ -70,8 +70,16 @@ export function parseManifest(text: string): BackupManifest {
     );
   }
   if (digest !== digestOf(rest)) throw new Error(`${MANIFEST_FILE} was changed after the backup was made`);
-  // The digest matches, so this is what formatManifest wrote.
-  return rest as unknown as BackupManifest;
+  if (!hasManifestShape(rest)) throw new Error(`${MANIFEST_FILE} lacks fields that every Conduit backup manifest has`);
+  return rest;
+}
+
+/** Whether the fields that `verify` reads are there. The digest alone can be made for any document. */
+function hasManifestShape(doc: object): doc is BackupManifest {
+  const { databases, sessions, files } = doc as Partial<BackupManifest>;
+  return typeof databases?.state?.schema_version === 'number' && databases.journal?.schema_version !== undefined &&
+    Array.isArray(sessions?.skipped) && sessions.skipped.every((session) => typeof session === 'object' && session !== null) &&
+    Array.isArray(files) && files.every((file) => typeof file?.path === 'string');
 }
 
 function digestOf(manifest: object): string {

@@ -368,7 +368,7 @@ sig = "7779cb9271ca6a0f"
 [[bindings]]
 doc = "docs/backup.md"
 target = "src/backup/destination.ts#openDestination"
-sig = "0ed12fc40dab1a2c"
+sig = "8c7c6e0f0028fde6"
 
 [[bindings]]
 doc = "docs/backup.md"

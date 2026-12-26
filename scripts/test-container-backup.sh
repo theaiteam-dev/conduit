@@ -83,7 +83,7 @@ SETUP
 
 start_listener() {
   container=$(docker run -d --privileged --cgroupns=private --user root --entrypoint conduit-entry \
-    -v "$data:/data" -v "$vault:/backup" --tmpfs /small:size=1200k,mode=1777 -v "$vault:/readonly:ro" \
+    -v "$data:/data" -v "$vault:/backup" --tmpfs /small:size=1200k,mode=1777 --tmpfs '/with space' -v "$vault:/readonly:ro" \
     -e CONDUIT_API_KEY=fake -e CONDUIT_BASE_URL=http://127.0.0.1:9 -e SECRET=test \
     "$login" listen --flows probe=/data/flow.yaml --port 8119 --global-alert-channel test)
   count=0
@@ -138,6 +138,8 @@ owners >"$scratch/owners"
 
 expect 1 'run the backup as the user that runs the engine' docker exec --user root "$container" bun src/cli/main.ts backup /backup/conduit
 expect 1 "name a folder inside it, such as '/backup/conduit'" conduit backup /backup
+# The mount table writes the space as \040.
+expect 1 "name a folder inside it, such as '/with space/conduit'" conduit backup '/with space'
 expect 1 'EROFS' conduit backup /readonly/conduit
 echo 'ok: root, a mount point and a read-only destination are refused'
 

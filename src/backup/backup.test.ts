@@ -193,14 +193,16 @@ describe('a backup that fails', () => {
     expect(readdirSync(vault)).toEqual(['conduit']);
   });
 
-  it('puts the previous backup back when the last rename fails', () => {
+  it.each(['before', 'after'])('puts the previous backup back on an error just %s the last rename', (when) => {
     addRun('one');
     backup();
     addRun('two');
     let renames = 0;
     const rename = (from: Parameters<typeof renameSync>[0], to: Parameters<typeof renameSync>[1]) => {
-      if (++renames === 2) throw new Error('rename failed');
+      const last = ++renames === 2;
+      if (last && when === 'before') throw new Error('rename failed');
       renameSync(from, to);
+      if (last) throw new Error('rename failed');
     };
     expect(() => backup({ openDestination: (folder, files) => openDestination(folder, files, rename) })).toThrow('rename failed');
     expect(runsIn(dest)).toEqual(['one']);
@@ -246,6 +248,10 @@ describe('the destination', () => {
     expect(() => backup()).toThrow('the live file');
     expect(existsSync(live.stateDbPath)).toBe(true);
     dest = join(root, 'data', 'harness-sessions');
+    expect(() => backup()).toThrow('the live file');
+    // The store does not exist yet, and the live files are named through a link.
+    symlinkSync(join(root, 'data'), join(root, 'link'));
+    live = { stateDbPath: join(root, 'link', 'state.db'), journalDbPath: join(root, 'link', 'journal.db') };
     expect(() => backup()).toThrow('the live file');
   });
 
@@ -485,6 +491,10 @@ describe('conduit backup verify', () => {
     expect(verifyBackup(dest).problems[0]!.message).toBe(`is at schema version ${SCHEMA_VERSION}, and the manifest says 3`);
     writeFileSync(file, formatManifest({ ...manifest, databases: { state: { ...state, file: '../../nothing' as typeof state.file }, journal } }));
     expect(problems()).toEqual([]);
+    for (const field of ['databases', 'sessions', 'files'] as const) {
+      writeFileSync(file, formatManifest({ ...manifest, [field]: undefined }));
+      expect(verifyBackup(dest).problems[0]).toMatchObject({ code: 'manifest_invalid', message: expect.stringContaining('lacks fields') });
+    }
   });
 
   it('detects a changed manifest, one of another format, and a folder without one', () => {
