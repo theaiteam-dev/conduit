@@ -13,6 +13,14 @@ historical context, not public releases or public repository history.
 
 ### Added
 
+- Versioned JSON for programs that read a run
+  ([#216](https://github.com/theaiteam-dev/conduit/issues/216)): `conduit run
+  status --json`, `conduit run usage [--json]`, `conduit run export`, and
+  `--json` on `conduit run` and `conduit resume`. stdout holds one object, and
+  errors are objects with a `code`. The read commands open the databases
+  read-only and accept `--flow <flow id> --run-key <part>` in place of `--run`.
+  [`docs/run-json.md`](./docs/run-json.md) documents every field and the
+  versioning rule.
 - Model gate critics accept `check.critic.params` and an optional per-attempt
   `check.critic.timeout_ms` ([#170](https://github.com/theaiteam-dev/conduit/issues/170)).
 
@@ -36,6 +44,12 @@ historical context, not public releases or public repository history.
     `defaults.enforce_owned_paths`. Only `findings_hash` is supported for
     `progress_signal`, and `deny_shell_metachars` must be true if set.
     `network_egress: deny` warns that denial is still unenforced (#173).
+
+### Fixed
+
+- Output longer than a pipe's buffer (64 KiB on Linux) is no longer cut short
+  when the reader is slower than the command
+  ([#216](https://github.com/theaiteam-dev/conduit/issues/216)).
 
 ## [2.2.0] - 2026-12-25
 

@@ -13,6 +13,7 @@
 import { Database, type Statement } from 'bun:sqlite';
 import type { Card, Status } from '../types/kernel';
 import { withBusyRetry } from './busy-retry';
+import { openReadOnly } from './read-only';
 import type { RateLimitWindow, UsageBreakdown } from '../worker/harness-adapter';
 
 // ---------------------------------------------------------------------------
@@ -706,6 +707,38 @@ export interface StoredJournalSpan {
   cacheReadInputTokens?: number | null;
   /** Cache-creation input tokens; null when the adapter reported none. */
   cacheCreationInputTokens?: number | null;
+  /** The next four are read by getJournalSpansForRun only (issue #216). */
+  outputTokens?: number | null;
+  model?: string | null;
+  /** The stored cost. An adapter that reports none stores 0 (run/run-json.ts `reportedCost`). */
+  costUsd?: number | null;
+  /** When the row was written, epoch seconds. */
+  createdAt?: number;
+}
+
+/** One journal span as the budget and usage readers see it (issues #125 and #216). */
+export interface SpanBudgetRow {
+  runId: string;
+  station: string;
+  name: string;
+  adapter: string | null;
+  model: string | null;
+  childRunId: string | null;
+  /** NULL token columns read as 0; `hasUsage` tells the two apart. */
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadInputTokens: number;
+  cacheCreationInputTokens: number;
+  /** `cache_read_input_tokens` is not NULL. */
+  cacheSplit: boolean;
+  /** `cache_creation_input_tokens` is not NULL. */
+  cacheCreationReported: boolean;
+  /** The span records token usage. */
+  hasUsage: boolean;
+  /** The call ran and reported no usage. */
+  usageUnknown: boolean;
+  costUsd: number | null;
+  durationMs: number | null;
 }
 
 /** One span's token columns, as read by getSpanTokenUsageForRun (issue #156). */
@@ -1275,7 +1308,7 @@ export interface ConduitDB {
    * Return journal spans scoped to a specific run and card, ordered by insertion.
    * Use this instead of getJournalSpans when cross-run isolation is required.
    */
-  getJournalSpansForRun(runId: string, cardId: string): StoredJournalSpan[];
+  getJournalSpansForRun(runId: string, cardId?: string): StoredJournalSpan[];
   /**
    * Total journaled token/cost spend for an entire run (the original multi-flow engine work): a parent
    * flow attributes a subflow child's spend into its own budgets from this.
@@ -1289,15 +1322,7 @@ export interface ConduitDB {
    * (`cache_read_input_tokens` not NULL). run/run-passes.ts weights each row
    * by its adapter and recurses into a subflow span's child run.
    */
-  getSpanBudgetRows(runId: string): Array<{
-    adapter: string | null;
-    childRunId: string | null;
-    inputTokens: number;
-    outputTokens: number;
-    cacheReadInputTokens: number;
-    cacheCreationInputTokens: number;
-    cacheSplit: boolean;
-  }>;
+  getSpanBudgetRows(runId: string): SpanBudgetRow[];
   /**
    * Issue #30: every harness maker (`<station>.harness`) and harness critic
    * (`<station>.harness-critic`) span of a run, with its duration, its
@@ -1318,8 +1343,8 @@ export interface ConduitDB {
    * stdout drain, and a transient SQLITE_BUSY should not cost the row.
    */
   appendHarnessEvent(event: HarnessEventRowInput): void;
-  /** Issue #71: a card's harness events in one run, in insertion order. */
-  getHarnessEventsForRun(runId: string, cardId: string): StoredHarnessEvent[];
+  /** Issue #71: a card's harness events in one run, in insertion order; every card's without `cardId`. */
+  getHarnessEventsForRun(runId: string, cardId?: string): StoredHarnessEvent[];
   /**
    * Append an ingress event outcome to the observability log (D5, FR-11).
    *
@@ -1388,7 +1413,7 @@ export interface ConduitDB {
    * Return card_log entries scoped to a specific run and card, ordered by insertion (id ASC).
    * Use this instead of getCardLog when cross-run isolation is required.
    */
-  getCardLogForRun(runId: string, cardId: string): StoredCardLogEntry[];
+  getCardLogForRun(runId: string, cardId?: string): StoredCardLogEntry[];
   /**
    * Expose the raw state Database so the dispatch layer (claim.ts) can run
    * active_workers + cards writes in a single atomic `BEGIN IMMEDIATE`
@@ -1444,6 +1469,15 @@ const CURRENT_USAGE = `(adapter IS NULL OR adapter NOT GLOB 'subflow:*' OR NOT E
     AND newer.adapter GLOB 'subflow:*'
     AND json_extract(newer.attributes_json, '$.child_run_id') = json_extract(journal.attributes_json, '$.child_run_id')
 ))`;
+
+/** Run-scoped reads take an optional card id: without one they read the whole run, in insertion order. */
+function cardFilter(cardId: string | undefined): string {
+  return cardId === undefined ? '' : ' AND card_id = $card_id';
+}
+
+function cardParams(runId: string, cardId: string | undefined): Record<string, string> {
+  return cardId === undefined ? { $run_id: runId } : { $run_id: runId, $card_id: cardId };
+}
 
 class ConduitDBImpl implements ConduitDB {
   constructor(
@@ -1858,7 +1892,7 @@ class ConduitDBImpl implements ConduitDB {
     withBusyRetry(() => insert.run(params));
   }
 
-  getHarnessEventsForRun(runId: string, cardId: string): StoredHarnessEvent[] {
+  getHarnessEventsForRun(runId: string, cardId?: string): StoredHarnessEvent[] {
     const rows = this.journalDb
       .prepare(
         `SELECT run_id, card_id, station, attempt, invocation_id, seq, kind,
@@ -1866,10 +1900,10 @@ class ConduitDBImpl implements ConduitDB {
                 tokens, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cost_usd,
                 context_tokens, rate_limit_status, rate_limit_windows_json, phase, decision, gate_code, agent_id, reason, at_ms
          FROM harness_events
-         WHERE run_id = $run_id AND card_id = $card_id
+         WHERE run_id = $run_id${cardFilter(cardId)}
          ORDER BY id ASC`,
       )
-      .all({ $run_id: runId, $card_id: cardId }) as RawHarnessEventRow[];
+      .all(cardParams(runId, cardId)) as RawHarnessEventRow[];
     return rows.map((r) => ({
       runId: r.run_id,
       cardId: r.card_id,
@@ -2033,18 +2067,12 @@ class ConduitDBImpl implements ConduitDB {
     return { tokens: row.tokens, costUsd: row.cost_usd };
   }
 
-  getSpanBudgetRows(runId: string): Array<{
-    adapter: string | null;
-    childRunId: string | null;
-    inputTokens: number;
-    outputTokens: number;
-    cacheReadInputTokens: number;
-    cacheCreationInputTokens: number;
-    cacheSplit: boolean;
-  }> {
+  getSpanBudgetRows(runId: string): SpanBudgetRow[] {
     const rows = this.journalDb
       .prepare(
-        `SELECT adapter,
+        `SELECT run_id, station, name, adapter, model, cost_usd, duration_ms, usage_unknown,
+                input_tokens IS NOT NULL AS has_usage,
+                cache_creation_input_tokens IS NOT NULL AS creation_reported,
                 json_extract(attributes_json, '$.child_run_id') AS child_run_id,
                 COALESCE(input_tokens, 0) AS input_tokens,
                 COALESCE(output_tokens, 0) AS output_tokens,
@@ -2056,7 +2084,16 @@ class ConduitDBImpl implements ConduitDB {
          ORDER BY rowid`,
       )
       .all({ $run_id: runId }) as Array<{
+        run_id: string;
+        station: string;
+        name: string;
         adapter: string | null;
+        model: string | null;
+        cost_usd: number | null;
+        duration_ms: number | null;
+        usage_unknown: number;
+        has_usage: number;
+        creation_reported: number;
         child_run_id: unknown;
         input_tokens: number;
         output_tokens: number;
@@ -2065,6 +2102,15 @@ class ConduitDBImpl implements ConduitDB {
         cache_split: number;
       }>;
     return rows.map((r) => ({
+      runId: r.run_id,
+      station: r.station,
+      name: r.name,
+      model: r.model,
+      costUsd: r.cost_usd,
+      durationMs: r.duration_ms,
+      usageUnknown: r.usage_unknown === 1,
+      hasUsage: r.has_usage === 1,
+      cacheCreationReported: r.creation_reported === 1,
       adapter: r.adapter,
       childRunId: typeof r.child_run_id === 'string' ? r.child_run_id : null,
       inputTokens: r.input_tokens,
@@ -2141,18 +2187,19 @@ class ConduitDBImpl implements ConduitDB {
     }));
   }
 
-  getJournalSpansForRun(runId: string, cardId: string): StoredJournalSpan[] {
+  getJournalSpansForRun(runId: string, cardId?: string): StoredJournalSpan[] {
     const rows = this.journalDb
       .prepare(
         `SELECT card_id, station, attempt, name, attributes_json,
                 adapter, duration_ms, usage_unknown,
                 binding_stamp, prompt_template_version, agent, agent_sha256, invocation_id,
-                input_tokens, cache_read_input_tokens, cache_creation_input_tokens
+                input_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+                output_tokens, model, cost_usd, created_at
          FROM journal
-         WHERE run_id = $run_id AND card_id = $card_id
+         WHERE run_id = $run_id${cardFilter(cardId)}
          ORDER BY id ASC`,
       )
-      .all({ $run_id: runId, $card_id: cardId }) as {
+      .all(cardParams(runId, cardId)) as {
         card_id: string;
         station: string;
         attempt: number;
@@ -2169,6 +2216,10 @@ class ConduitDBImpl implements ConduitDB {
         input_tokens: number | null;
         cache_read_input_tokens: number | null;
         cache_creation_input_tokens: number | null;
+        output_tokens: number | null;
+        model: string | null;
+        cost_usd: number | null;
+        created_at: number;
       }[];
 
     return rows.map((row) => ({
@@ -2192,6 +2243,10 @@ class ConduitDBImpl implements ConduitDB {
       inputTokens: row.input_tokens,
       cacheReadInputTokens: row.cache_read_input_tokens,
       cacheCreationInputTokens: row.cache_creation_input_tokens,
+      outputTokens: row.output_tokens,
+      model: row.model,
+      costUsd: row.cost_usd,
+      createdAt: row.created_at,
     }));
   }
 
@@ -2527,7 +2582,7 @@ class ConduitDBImpl implements ConduitDB {
     });
   }
 
-  getCardLogForRun(runId: string, cardId: string): StoredCardLogEntry[] {
+  getCardLogForRun(runId: string, cardId?: string): StoredCardLogEntry[] {
     const rows = this.journalDb
       .prepare(
         `SELECT run_id, card_id, station, attempt, kind,
@@ -2535,10 +2590,10 @@ class ConduitDBImpl implements ConduitDB {
                 verdict, findings_json, return_to,
                 reason
          FROM card_log
-         WHERE run_id = $run_id AND card_id = $card_id
+         WHERE run_id = $run_id${cardFilter(cardId)}
          ORDER BY id ASC`,
       )
-      .all({ $run_id: runId, $card_id: cardId }) as {
+      .all(cardParams(runId, cardId)) as {
         run_id: string;
         card_id: string;
         station: string;
@@ -2724,6 +2779,14 @@ const OLDEST_MIGRATABLE_SCHEMA_VERSION = 2;
  * buildProductionDeps appends a bare-metal CONDUIT_STATE_DB hint to any open
  * error containing the path in single quotes, which is wrong for this case.
  */
+/** The state DB is at a schema version this binary cannot use. */
+export class SchemaMismatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SchemaMismatchError';
+  }
+}
+
 function stateSchemaMismatchMessage(stateDbPath: string, found: number): string {
   const head = `conduit state DB schema mismatch: the state DB at ${stateDbPath} is at schema version ${found}, `;
   if (found > SCHEMA_VERSION) {
@@ -2913,7 +2976,7 @@ export function openConduitDB({
     needsV12ToV13Migration = true;
   } else if (user_version !== 13 && user_version !== SCHEMA_VERSION) {
     stateDb.close();
-    throw new Error(stateSchemaMismatchMessage(stateDbPath, user_version));
+    throw new SchemaMismatchError(stateSchemaMismatchMessage(stateDbPath, user_version));
   }
 
   if (needsV3ToV4Migration) {
@@ -3476,4 +3539,62 @@ export function openConduitDB({
   journalDb.exec(JOURNAL_DDL);
 
   return new ConduitDBImpl(stateDb, journalDb);
+}
+
+/** Longer than the watcher's wait: a one-shot read has no next poll to fall back on. */
+const READ_ONLY_BUSY_TIMEOUT_MS = 5000;
+
+/**
+ * Read both databases without writing to either (issue #216): run `read`
+ * against one snapshot of each, then close them.
+ *
+ * `openConduitDB` migrates and creates, so a reader from a newer image would
+ * upgrade a state DB that an older engine then refuses to open. This opens
+ * existing files with SQLite's read-only flag, and refuses a state DB whose
+ * version is not this binary's rather than migrating it. The journal has no
+ * version of its own, so one missing a column or table this binary reads is
+ * reported the same way. The state snapshot is taken first: the kernel writes
+ * a card's journal rows before it moves the card, so the journal snapshot
+ * holds at least the rows behind every state row read here.
+ *
+ * Calling a write method of the ConduitDB passed to `read` throws.
+ */
+export function withReadOnlyConduitDB<T>(
+  { stateDbPath, journalDbPath }: { stateDbPath: string; journalDbPath: string },
+  read: (db: ConduitDB) => T,
+): T {
+  const opened: Database[] = [];
+  const open = (path: string, label: string): Database => {
+    const db = openReadOnly(path, label, READ_ONLY_BUSY_TIMEOUT_MS);
+    opened.push(db);
+    return db;
+  };
+  try {
+    const stateDb = open(stateDbPath, 'state database');
+    const journalDb = open(journalDbPath, 'journal database');
+    // A deferred transaction takes its snapshot at its first read of a page.
+    stateDb.exec('BEGIN');
+    const { user_version: found } = stateDb.query('PRAGMA user_version').get() as { user_version: number };
+    stateDb.query('SELECT COUNT(*) FROM sqlite_master').get();
+    if (found !== SCHEMA_VERSION) {
+      throw new SchemaMismatchError(
+        `the state database at ${stateDbPath} is at schema version ${found} and this conduit binary reads version ` +
+          `${SCHEMA_VERSION}. Read it with the image that runs the engine. Nothing was changed.`,
+      );
+    }
+    journalDb.exec('BEGIN');
+    journalDb.query('SELECT COUNT(*) FROM sqlite_master').get();
+    return read(new ConduitDBImpl(stateDb, journalDb));
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (/no such (table|column)/.test(message)) {
+      throw new SchemaMismatchError(
+        `the databases at ${stateDbPath} and ${journalDbPath} lack something this conduit binary reads (${message}). ` +
+          `Read them with the image that runs the engine. Nothing was changed.`,
+      );
+    }
+    throw err;
+  } finally {
+    for (const db of opened) db.close();
+  }
 }

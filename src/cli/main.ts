@@ -9,6 +9,7 @@
  *   conduit doctor                    — run prereq probes; report + exit non-zero on any fail
  *   conduit journal inspect <cardId>  — read-only journal print
  *   conduit journal tail   <cardId>   — read-only journal print
+ *   conduit run status|usage|export   — read one run, as text or JSON (issue #216, run-json-commands.ts)
  *   conduit watch [--run <id>]        — read-only War Room TUI (issue #89)
  *
  * The binary wires the real planTick loop as `runEngine`; tests inject a fake so
@@ -59,6 +60,21 @@ import {
 import { getHarnessOccupancy, formatHarnessOccupancy } from '../run/harness-occupancy';
 import { getCacheUsage, formatCacheUsage, formatSpanCacheSplit } from '../run/cache-usage';
 import { formatBudgetTokens } from '../run/budget-usage';
+import { describeStoppedCard, type JsonErrorCode } from '../run/run-json';
+import { databasePaths, DEFAULT_JOURNAL_DB, DEFAULT_STATE_DB } from './db-paths';
+import {
+  CliError,
+  cmdRunRead,
+  driveWithJson,
+  errorJsonLine,
+  hasFlag,
+  parseRunSelector,
+  runReadCommand,
+  selectRunId,
+  wantsJson,
+  type DriveReport,
+} from './run-json-commands';
+import { flushStdout, writeStdout } from './stdout';
 import type { ModelAdapter, ModelCall, ModelResponse } from '../worker/adapter';
 import {
   buildHarnessDefinitionRegistry,
@@ -151,6 +167,8 @@ export interface WorkerPoolArgs {
   flowPath: string;
   /** Project root the worker uses as cwd for deterministic commands. */
   projectRoot: string;
+  /** Send the workers' stdout to this process's stderr: with --json, stdout holds one JSON object (issue #216). */
+  stdoutToStderr?: boolean;
 }
 
 /**
@@ -172,7 +190,7 @@ export function buildWorkerPool(args: WorkerPoolArgs, io: CliIO): WorkerPool {
       const child = Bun.spawn(
         [process.execPath, import.meta.path, '__worker', flowPath, projectRoot, ...(args.cgroupParent ? [args.cgroupParent] : [])],
         {
-          stdout: 'inherit',
+          stdout: args.stdoutToStderr === true ? 2 : 'inherit',
           stderr: 'inherit',
           ipc(raw: unknown) {
             if (typeof raw !== 'string' || handler === null) return;
@@ -374,6 +392,8 @@ export interface CliDeps {
    * seams into runEngine so deterministic stations run as out-of-process workers.
    */
   makeWorkerPool?: (args: WorkerPoolArgs) => WorkerPool;
+  /** Set by `driveWithJson` under --json: how cmdRun and cmdResume say why they refused, or which run they drove. */
+  report?: DriveReport;
 }
 
 // ---------------------------------------------------------------------------
@@ -711,9 +731,18 @@ async function runPreflightGate(deps: CliDeps): Promise<boolean> {
     const status = result.ok ? 'ok' : 'FAIL';
     const detail = result.detail ? ` — ${result.detail}` : '';
     deps.io.out(`  ${probe.name}: ${status}${detail}`);
-    if (!result.ok) anyFail = true;
+    if (!result.ok) {
+      anyFail = true;
+      deps.report?.fail('preflight_failed', `${probe.name}${result.detail ? `: ${result.detail}` : ''}`);
+    }
   }
   return !anyFail;
+}
+
+/** Say why a run or resume is refused: on stderr, and with a code in the --json error. */
+function refuse(deps: CliDeps, code: JsonErrorCode, message: string): void {
+  deps.io.err(message);
+  deps.report?.fail(code, message);
 }
 
 // ---------------------------------------------------------------------------
@@ -986,32 +1015,13 @@ function parseProjectRootFlag(
 export function buildHaltedRunSummary(db: ConduitDB, runId: string): string[] {
   const rows = db
     .getStateDb()
-    .prepare("SELECT id, lane, attempt FROM cards WHERE run_id = $run_id AND lane != 'done' ORDER BY id")
-    .all({ $run_id: runId }) as { id: string; lane: string; attempt: number }[];
+    .prepare("SELECT id, lane, status, attempt FROM cards WHERE run_id = $run_id AND lane != 'done' ORDER BY id")
+    .all({ $run_id: runId }) as { id: string; lane: string; status: string; attempt: number }[];
 
-  const lines: string[] = [];
-  for (const row of rows) {
-    // The card's post-transition lane for scrap/hold is just 'scrap'/'hold' —
-    // the station it was actually working comes from the last 'terminal'
-    // card_log entry (appended in the same transaction that moves the card
-    // there), which also carries the human-readable reason. A card still
-    // parked at a work-station lane (stuck, non-terminal) has no such entry;
-    // its lane IS the station in that case.
-    let station = row.lane;
-    let reason: string | undefined;
-    const cardLog = db.getCardLogForRun(runId, row.id);
-    for (let i = cardLog.length - 1; i >= 0; i--) {
-      const entry = cardLog[i]!;
-      if (entry.kind === 'terminal') {
-        station = entry.station;
-        reason = entry.reason;
-        break;
-      }
-    }
-    const reasonSuffix = reason !== undefined ? ` — ${reason}` : '';
-    lines.push(`  ${row.id}: lane=${row.lane} station=${station} attempt=${row.attempt}${reasonSuffix}`);
-  }
-  return lines;
+  return rows.map((row) => {
+    const { station, reason } = describeStoppedCard(db, runId, row);
+    return `  ${row.id}: lane=${row.lane} station=${station} attempt=${row.attempt}${reason === null ? '' : ` — ${reason}`}`;
+  });
 }
 
 /**
@@ -1095,6 +1105,7 @@ function decidePassEventAdmission(deps: CliDeps, passEvents: readonly string[]):
 
   if (applied.length === passEvents.length) {
     deps.io.out(formatPassEventNothingToDoMessage(applied));
+    deps.report?.ran(applied[0]!.runId);
     return 0;
   }
 
@@ -1104,7 +1115,9 @@ function decidePassEventAdmission(deps: CliDeps, passEvents: readonly string[]):
         `event ${JSON.stringify(a.eventId)} was already consumed by pass ${a.pass} of run ${JSON.stringify(a.runId)}`,
     )
     .join('; ');
-  deps.io.err(
+  refuse(
+    deps,
+    'pass_refused',
     `error: refusing this launch — it mixes ${applied.length} already-consumed --pass-event id(s) with ` +
       `${passEvents.length - applied.length} new one(s) (${detail}); refusing rather than silently dropping ` +
       `the new event(s)`,
@@ -1187,18 +1200,22 @@ function admitAppendPass(
 ): AppendPassAdmission {
   const run = deps.db.getRun(runId);
   if (run === null) {
-    deps.io.err(`error: cannot append a pass to run ${JSON.stringify(runId)}: the run does not exist`);
+    refuse(deps, 'pass_refused', `error: cannot append a pass to run ${JSON.stringify(runId)}: the run does not exist`);
     return { ok: false, code: 1 };
   }
   if (run.flow !== flowPath) {
-    deps.io.err(
+    refuse(
+      deps,
+      'pass_refused',
       `error: cannot append a pass to run ${JSON.stringify(runId)}: it was recorded against a different flow ` +
         `(${JSON.stringify(run.flow)})`,
     );
     return { ok: false, code: 1 };
   }
   if ((run.project_root ?? null) !== projectRoot) {
-    deps.io.err(
+    refuse(
+      deps,
+      'pass_refused',
       `error: cannot append a pass to run ${JSON.stringify(runId)}: it was recorded against a different project root ` +
         `(${JSON.stringify(run.project_root)})`,
     );
@@ -1207,13 +1224,13 @@ function admitAppendPass(
 
   const lease = acquireRunLease(deps.db, runId, process.pid, deps.now());
   if (!lease.acquired) {
-    deps.io.err(formatRunLeaseConflict(runId, lease.holderPid));
+    refuse(deps, 'run_locked', formatRunLeaseConflict(runId, lease.holderPid));
     return { ok: false, code: EXIT_RUN_LEASE_CONFLICT };
   }
 
-  const refuse = (detail: string): AppendPassAdmission => {
+  const refusePass = (detail: string): AppendPassAdmission => {
     releaseRunLease(deps.db, runId, process.pid);
-    deps.io.err(`error: refusing to append a pass to run ${JSON.stringify(runId)}: ${detail}`);
+    refuse(deps, 'pass_refused', `error: refusing to append a pass to run ${JSON.stringify(runId)}: ${detail}`);
     return { ok: false, code: EXIT_PASS_REFUSED };
   };
 
@@ -1224,17 +1241,17 @@ function admitAppendPass(
   }
 
   if (deps.db.getStateDb().query('SELECT 1 FROM runs WHERE run_id = ? AND resume_stopped = 1').get(runId)) {
-    return refuse('automatic recovery stopped. Review the run before resuming manually.');
+    return refusePass('automatic recovery stopped. Review the run before resuming manually.');
   }
 
   const appendable = checkRunAppendable(deps.db, runId, deps.now());
-  if (!appendable.ok) return refuse(appendable.detail);
+  if (!appendable.ok) return refusePass(appendable.detail);
 
   const maxTokens = flow.budgets?.run?.max_tokens;
   if (maxTokens === undefined) return { ok: true, passNumber: nextPassNumber(deps.db, runId) };
   const remaining = remainingRunTokens(deps.db, runId, maxTokens, flow.budgets?.token_weights);
   if (remaining <= 0) {
-    return refuse(`the run token budget (${maxTokens}) is spent by earlier passes`);
+    return refusePass(`the run token budget (${maxTokens}) is spent by earlier passes`);
   }
   return { ok: true, passNumber: nextPassNumber(deps.db, runId), budgetMaxTokens: remaining };
 }
@@ -1283,14 +1300,14 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       // min()ed with the flow's own declaration inside runExecutor.
       const parsed = parseInt(argv[++i]!, 10);
       if (Number.isNaN(parsed) || parsed < 0) {
-        deps.io.err(`invalid --budget-tokens value: ${argv[i]} (expected an integer >= 0)`);
+        refuse(deps, 'usage', `invalid --budget-tokens value: ${argv[i]} (expected an integer >= 0)`);
         return 1;
       }
       budgetTokensFlag = parsed;
     } else if (arg === '--budget-wall-clock-seconds' && i + 1 < argv.length) {
       const parsed = parseInt(argv[++i]!, 10);
       if (Number.isNaN(parsed) || parsed < 0) {
-        deps.io.err(`invalid --budget-wall-clock-seconds value: ${argv[i]} (expected an integer >= 0)`);
+        refuse(deps, 'usage', `invalid --budget-wall-clock-seconds value: ${argv[i]} (expected an integer >= 0)`);
         return 1;
       }
       budgetWallClockFlag = parsed;
@@ -1304,7 +1321,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   }
 
   if (!flowPath) {
-    deps.io.err('usage: conduit run <flow.yaml> [--input <file>] [--input-inline <text>] [--project-root <dir>]');
+    refuse(deps, 'usage', 'usage: conduit run <flow.yaml> [--input <file>] [--input-inline <text>] [--project-root <dir>] [--json]');
     return 1;
   }
 
@@ -1312,28 +1329,29 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   if (appendPass && (runIdFlag === undefined || runIdFlag === DEFAULT_RUN_ID)) {
     // The default run's entry card is 'conduit-run-entry', outside the pass
     // naming scheme, so it cannot take passes.
-    deps.io.err('error: --append-pass requires --run-id naming the run to extend (not the default run)');
+    refuse(deps, 'usage', 'error: --append-pass requires --run-id naming the run to extend (not the default run)');
     return 1;
   }
   if (appendPass && inputFilePath === undefined && inputInlineText === undefined) {
-    deps.io.err('error: --append-pass requires --input or --input-inline carrying the new pass input');
+    refuse(deps, 'usage', 'error: --append-pass requires --input or --input-inline carrying the new pass input');
     return 1;
   }
   // --pass-event names the ingress events a pass covers (issue #36); they are
   // recorded against the pass, which needs a named run and an input to seed.
   if (passEvents.length > 0 && (runIdFlag === undefined || runIdFlag === DEFAULT_RUN_ID)) {
-    deps.io.err('error: --pass-event requires --run-id naming the run (not the default run)');
+    refuse(deps, 'usage', 'error: --pass-event requires --run-id naming the run (not the default run)');
     return 1;
   }
   if (passEvents.length > 0 && inputFilePath === undefined && inputInlineText === undefined) {
-    deps.io.err('error: --pass-event requires --input or --input-inline carrying the pass input');
+    refuse(deps, 'usage', 'error: --pass-event requires --input or --input-inline carrying the pass input');
     return 1;
   }
 
-  const concurrencyFromFlag = parseConcurrencyFlag(argv.slice(1), deps.io);
+  const usageErrors = { err: (msg: string) => refuse(deps, 'usage', msg) };
+  const concurrencyFromFlag = parseConcurrencyFlag(argv.slice(1), usageErrors);
   if (concurrencyFromFlag === null) return 1;
 
-  const projectRootOverride = parseProjectRootFlag(argv.slice(1), deps.io);
+  const projectRootOverride = parseProjectRootFlag(argv.slice(1), usageErrors);
   if (projectRootOverride === null) return 1;
 
   // ── Doctor pre-flight gate (FR-2): abort before dispatch on any probe failure ──
@@ -1345,7 +1363,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   const result = loadFlow(resolvedFlowPath, { harnessRegistry: deps.harnessRegistry });
   if (!result.ok) {
     for (const err of result.errors) {
-      deps.io.err(`validation error [${err.code}]: ${err.message}`);
+      refuse(deps, 'invalid_flow', `validation error [${err.code}]: ${err.message}`);
     }
     return 1;
   }
@@ -1359,7 +1377,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     const harnessErrors = await probeHarnessBinaries(flow, deps.harnessRegistry);
     if (harnessErrors.length > 0) {
       for (const err of harnessErrors) {
-        deps.io.err(`validation error [${err.code}]: ${err.message}`);
+        refuse(deps, 'preflight_failed', `validation error [${err.code}]: ${err.message}`);
       }
       return 1;
     }
@@ -1376,7 +1394,9 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   // what to fix before any work is dispatched.
   const hasSlackEgress = (flow.channels?.egress ?? []).some((ch) => ch.type === 'slack');
   if (hasSlackEgress && !process.env.SLACK_BOT_TOKEN) {
-    deps.io.err(
+    refuse(
+      deps,
+      'preflight_failed',
       'boot error: this flow declares a Slack egress channel but SLACK_BOT_TOKEN ' +
         'is not set — HITL short-list posts and delivery notifications require a ' +
         'valid bot token. Set SLACK_BOT_TOKEN before running this flow.',
@@ -1397,7 +1417,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     try {
       effectiveRunId = validateRunId(runIdFlag);
     } catch {
-      deps.io.err(`error: invalid run-id ${JSON.stringify(runIdFlag)} — run-id must match [A-Za-z0-9_-]{1..128}`);
+      refuse(deps, 'invalid_run_id', `error: invalid run-id ${JSON.stringify(runIdFlag)} — run-id must match [A-Za-z0-9_-]{1..128}`);
       return 1;
     }
   }
@@ -1425,7 +1445,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       mkdirSync(projectRoot, { recursive: true });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      deps.io.err(`error: cannot create per-run workspace '${projectRoot}': ${detail}`);
+      refuse(deps, 'engine_error', `error: cannot create per-run workspace '${projectRoot}': ${detail}`);
       return 1;
     }
   }
@@ -1492,7 +1512,9 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
           existedBefore = true;
           const stat = statSync(seedTargetPath);
           if (!stat.isFile()) {
-            deps.io.err(
+            refuse(
+              deps,
+              'engine_error',
               `error: refusing to seed entry input at ${seedTargetPath} — this path exists ` +
                 `but is not a regular file (e.g. a directory). Remove it or point the entry ` +
                 `input at a readable regular file, then re-run.`,
@@ -1505,7 +1527,9 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        deps.io.err(
+        refuse(
+          deps,
+          'engine_error',
           `error: refusing to seed entry input at ${seedTargetPath} — could not inspect the ` +
             `existing file (${message}). Make the entry input path a readable regular file, ` +
             `or remove it, then re-run.`,
@@ -1516,7 +1540,9 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       // at the entry input path is the run's own earlier input, not operator
       // data. The guard keeps protecting every run that is not a pass.
       if (!appendPass && existingBuffer !== null && !existingBuffer.equals(seedBuffer)) {
-        deps.io.err(
+        refuse(
+          deps,
+          'engine_error',
           `error: refusing to overwrite pre-staged entry input at ${seedTargetPath} — ` +
             `this file already exists, is non-empty, and its content differs from the ` +
             `--input/--input-inline data being seeded. Seeding would destroy the ` +
@@ -1592,15 +1618,18 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     // possibly-stale run state out from under an in-progress run (the original run-lock and busy-retry work).
     const holder = peekRunLeaseHolder(deps.db, effectiveRunId);
     if (holder !== null && holder.holderPid !== process.pid && isLeaseHolderAlive(holder)) {
-      deps.io.err(formatRunLeaseConflict(effectiveRunId, holder.holderPid));
+      refuse(deps, 'run_locked', formatRunLeaseConflict(effectiveRunId, holder.holderPid));
       return 1;
     }
     const state = getRunState(deps.db, effectiveRunId, deps.now());
     deps.io.out(formatRunState(effectiveRunId, state));
+    deps.report?.ran(effectiveRunId);
     return 0;
   }
   if (registration.kind === 'conflict') {
-    deps.io.err(
+    refuse(
+      deps,
+      'usage',
       `error: run-id conflict — run ${JSON.stringify(effectiveRunId)} already exists with a different flow or input. ` +
         `Use a different --run-id to start a new run.`,
     );
@@ -1797,9 +1826,10 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
           // on, just discovered one step later. Only a MIXED set (some
           // consumed, some new) is genuinely ambiguous and worth refusing.
           deps.io.out(formatPassEventNothingToDoMessage(applied));
+          deps.report?.ran(applied[0]!.runId);
           return 0;
         }
-        deps.io.err(`error: refusing this launch — ${formatPassEventRaceRefusal(applied)}`);
+        refuse(deps, 'pass_refused', `error: refusing this launch — ${formatPassEventRaceRefusal(applied)}`);
         return EXIT_PASS_REFUSED;
       }
     } else if (flow.happyPathNext !== undefined && entryStationId !== undefined) {
@@ -1819,7 +1849,9 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
         .get(...terminalLanes) as { n: number };
 
       if (n === 0) {
-        deps.io.err(
+        refuse(
+          deps,
+          'usage',
           'no runnable card in DB and no --input/--input-inline provided — ' +
             'nothing to seed for this run (use --input <file> to provide the entry data)',
         );
@@ -1859,6 +1891,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     }
     if (concurrency > 1 && deps.makeWorkerPool) {
       pool = deps.makeWorkerPool({ flowPath: resolve(flowPath), projectRoot,
+        stdoutToStderr: deps.report !== undefined,
         ...(containment.mechanism === 'cgroup' && { cgroupParent: containment.parent }) });
       runArgs.spawn = pool.spawn;
       runArgs.onMessage = pool.onMessage;
@@ -1879,7 +1912,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   // this re-entrant acquire refreshes it rather than contending for it.
   const leaseResult = acquireRunLease(deps.db, effectiveRunId, process.pid, deps.now(), {}, cgroup);
   if (!leaseResult.acquired) {
-    deps.io.err(formatRunLeaseConflict(effectiveRunId, leaseResult.holderPid));
+    refuse(deps, 'run_locked', formatRunLeaseConflict(effectiveRunId, leaseResult.holderPid));
     return 1;
   }
 
@@ -1923,6 +1956,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     : !deps.db.getStateDb().query("SELECT 1 FROM cards WHERE run_id = ? AND lane != 'done' LIMIT 1").get(effectiveRunId);
   const { parked } = recordRunExit(deps, effectiveRunId, completed, resolvedFlowPath, haltCause);
   if (!completed && !parked) printHaltedRunSummary(deps, effectiveRunId);
+  deps.report?.ran(effectiveRunId);
   return completed ? 0 : 1;
 }
 
@@ -1964,7 +1998,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       // A resumed parent passes the same ceilings to a child as on its first launch.
       const value = Number(argv[++i]);
       if (!Number.isSafeInteger(value) || value < 0) {
-        deps.io.err(`invalid ${arg} value (expected an integer >= 0)`);
+        refuse(deps, 'usage', `invalid ${arg} value (expected an integer >= 0)`);
         return 1;
       }
       if (arg === '--budget-tokens') parentTokens = value;
@@ -1981,7 +2015,11 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
   }
 
   if (!flowPath) {
-    deps.io.err('usage: conduit resume [--rebind] [--run <id>] [--project-root <dir>] <flow.yaml>');
+    refuse(deps, 'usage', 'usage: conduit resume [--rebind] [--run <id>] [--project-root <dir>] [--json] <flow.yaml>');
+    return 1;
+  }
+  if (deps.report !== undefined && runIdFlag === undefined) {
+    refuse(deps, 'usage', 'error: resume --json requires --run <id>, because a bare resume can drive several runs');
     return 1;
   }
 
@@ -1991,23 +2029,26 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     try {
       scopedRunId = validateRunId(runIdFlag);
     } catch {
-      deps.io.err(
+      refuse(
+        deps,
+        'invalid_run_id',
         `error: invalid run-id ${JSON.stringify(runIdFlag)} — run-id must match [A-Za-z0-9_-]{1..128}`,
       );
       return 1;
     }
   }
 
-  const concurrencyFromFlagResume = parseConcurrencyFlag(argv.slice(1), deps.io);
+  const usageErrors = { err: (msg: string) => refuse(deps, 'usage', msg) };
+  const concurrencyFromFlagResume = parseConcurrencyFlag(argv.slice(1), usageErrors);
   if (concurrencyFromFlagResume === null) return 1;
 
-  const projectRootOverride = parseProjectRootFlag(argv.slice(1), deps.io);
+  const projectRootOverride = parseProjectRootFlag(argv.slice(1), usageErrors);
   if (projectRootOverride === null) return 1;
 
   const result = loadFlow(flowPath, { harnessRegistry: deps.harnessRegistry });
   if (!result.ok) {
     for (const err of result.errors) {
-      deps.io.err(`validation error [${err.code}]: ${err.message}`);
+      refuse(deps, 'invalid_flow', `validation error [${err.code}]: ${err.message}`);
     }
     return 1;
   }
@@ -2018,7 +2059,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     const harnessErrors = await probeHarnessBinaries(result.flow, deps.harnessRegistry);
     if (harnessErrors.length > 0) {
       for (const err of harnessErrors) {
-        deps.io.err(`validation error [${err.code}]: ${err.message}`);
+        refuse(deps, 'preflight_failed', `validation error [${err.code}]: ${err.message}`);
       }
       return 1;
     }
@@ -2056,7 +2097,9 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
   const effectiveRunIds = runIdsToResume.length > 0 ? runIdsToResume : [DEFAULT_RUN_ID];
 
   const versionMismatch = (pinned: number) => {
-    deps.io.err(
+    refuse(
+      deps,
+      'invalid_flow',
       `flow version mismatch: pinned=${pinned}, current=${result.flow.version}. ` +
         `Run with --rebind to re-validate binding stamps and update the pinned version.`,
     );
@@ -2085,7 +2128,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     // taking it would make a failed launch's dead holder this live process.
     if (isFailedLaunch(deps.db, recordedRun)) {
       if (scopedRunId !== undefined) {
-        deps.io.err(`error: run ${JSON.stringify(runId)} has nothing to resume: ${formatLaunchFailedRun()}`);
+        refuse(deps, 'pass_refused', `error: run ${JSON.stringify(runId)} has nothing to resume: ${formatLaunchFailedRun()}`);
         return 1;
       }
       deps.io.err(`warning: skipping run ${JSON.stringify(runId)}: ${formatLaunchFailedRun()}`);
@@ -2132,7 +2175,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
         deps.io.err(formatRunLeaseSkip(runId, leaseResult.holderPid));
         continue;
       }
-      deps.io.err(formatRunLeaseConflict(runId, leaseResult.holderPid));
+      refuse(deps, 'run_locked', formatRunLeaseConflict(runId, leaseResult.holderPid));
       return 1;
     }
 
@@ -2154,7 +2197,9 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       );
       if (passBudgetMaxTokens <= 0) {
         releaseRunLease(deps.db, runId, process.pid);
-        deps.io.err(
+        refuse(
+          deps,
+          'pass_refused',
           `error: refusing to resume run ${JSON.stringify(runId)}: earlier work has spent the run token budget ` +
             `(${runMaxTokens})`,
         );
@@ -2235,6 +2280,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     let resumePool: WorkerPool | undefined;
     if (resumeConcurrency > 1 && deps.makeWorkerPool) {
       resumePool = deps.makeWorkerPool({ flowPath: resolve(flowPath), projectRoot: resumeProjectRoot,
+        stdoutToStderr: deps.report !== undefined,
         ...(containment.mechanism === 'cgroup' && { cgroupParent: containment.parent }) });
       resumeArgs.spawn = resumePool.spawn;
       resumeArgs.onMessage = resumePool.onMessage;
@@ -2251,6 +2297,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
         .get({ $run_id: runId }) as { n: number };
       recordRunExit(deps, runId, notAtDone === 0, resolve(flowPath), haltCause);
       verdictRecorded = true;
+      deps.report?.ran(runId);
     } finally {
       resumePool?.dispose();
       if (!verdictRecorded) releaseRunLease(deps.db, runId, process.pid);
@@ -2724,8 +2771,7 @@ async function cmdWatch(argv: string[], deps: CliDeps): Promise<number> {
     // native renderer) is reported like any other watch failure.
     const { runWatch } = await (deps.loadWatch ?? (() => import('../watch/command')))();
     return await runWatch({
-      stateDbPath: process.env.CONDUIT_STATE_DB ?? process.env.CONDUIT_DB ?? DEFAULT_STATE_DB,
-      journalDbPath: process.env.CONDUIT_JOURNAL_DB ?? DEFAULT_JOURNAL_DB,
+      ...databasePaths(),
       runId,
       err: deps.io.err,
     });
@@ -3036,9 +3082,36 @@ async function cmdBuild(argv: string[], deps: CliDeps): Promise<number> {
   return 0;
 }
 
+/** The text form of `conduit run status`. A run that does not exist is a lookup miss, exit 1. */
+function printRunStatus(runId: string, deps: CliDeps): number {
+  const state = getRunState(deps.db, runId, deps.now());
+  deps.io.out(formatRunState(runId, state));
+  // Issue #30: a run with harness spans also reports how much of its wall
+  // clock each harness station held the serial dispatch path. A run with
+  // none prints only the line above.
+  const occupancy = state.status === 'not_found' ? null : getHarnessOccupancy(deps.db, runId);
+  if (occupancy !== null) {
+    for (const line of formatHarnessOccupancy(occupancy)) deps.io.out(line);
+  }
+  // Issue #156: a run with usage spans reports cache reads per station, for
+  // harness and transform spans alike. A station whose spans record no split
+  // prints "no cache figure" rather than 0%.
+  const cache = state.status === 'not_found' ? null : getCacheUsage(deps.db, runId);
+  if (cache !== null) {
+    for (const line of formatCacheUsage(cache)) deps.io.out(line);
+  }
+  // Issue #125: when cache weighting makes the budget figure differ from
+  // raw tokens, say both, with the weights from the run's flow file.
+  const budgetLine = state.status === 'not_found' ? null : formatBudgetTokens(deps.db, runId);
+  if (budgetLine !== null) deps.io.out(budgetLine);
+  // A not_found run is a non-zero (lookup miss) outcome; everything else is 0.
+  return state.status === 'not_found' ? 1 : 0;
+}
+
 /**
  * conduit run delete --run <id>   — delete every row owned by a run (#5).
- * conduit run status --run <id>   — print a run's state summary (#5).
+ * conduit run status --run <id>   — print a run's state summary (#5). With
+ *   --json, main() sends it to cmdRunRead instead.
  *
  * Both REQUIRE an explicit --run id (delete refuses to wipe a run without one;
  * status needs to know which run to report). The run id is validated fail-closed
@@ -3046,6 +3119,17 @@ async function cmdBuild(argv: string[], deps: CliDeps): Promise<number> {
  */
 async function cmdRunManage(argv: string[], deps: CliDeps): Promise<number> {
   const sub = argv[1]; // 'delete' | 'status' (gated by the dispatcher)
+
+  // Issue #216: status also finds a run by its binding's run_key.
+  if (sub === 'status' && (hasFlag(argv, '--flow') || hasFlag(argv, '--run-key'))) {
+    try {
+      return printRunStatus(selectRunId(deps.db, parseRunSelector('status', argv.slice(2), ['--json'])), deps);
+    } catch (err) {
+      if (!(err instanceof CliError)) throw err;
+      deps.io.err(`error: ${err.message}`);
+      return 1;
+    }
+  }
 
   // Parse the required --run/--run-id flag.
   let runIdFlag: string | undefined;
@@ -3071,30 +3155,7 @@ async function cmdRunManage(argv: string[], deps: CliDeps): Promise<number> {
     return 1;
   }
 
-  if (sub === 'status') {
-    const state = getRunState(deps.db, runId, deps.now());
-    deps.io.out(formatRunState(runId, state));
-    // Issue #30: a run with harness spans also reports how much of its wall
-    // clock each harness station held the serial dispatch path. A run with
-    // none prints only the line above.
-    const occupancy = state.status === 'not_found' ? null : getHarnessOccupancy(deps.db, runId);
-    if (occupancy !== null) {
-      for (const line of formatHarnessOccupancy(occupancy)) deps.io.out(line);
-    }
-    // Issue #156: a run with usage spans reports cache reads per station, for
-    // harness and transform spans alike. A station whose spans record no split
-    // prints "no cache figure" rather than 0%.
-    const cache = state.status === 'not_found' ? null : getCacheUsage(deps.db, runId);
-    if (cache !== null) {
-      for (const line of formatCacheUsage(cache)) deps.io.out(line);
-    }
-    // Issue #125: when cache weighting makes the budget figure differ from
-    // raw tokens, say both, with the weights from the run's flow file.
-    const budgetLine = state.status === 'not_found' ? null : formatBudgetTokens(deps.db, runId);
-    if (budgetLine !== null) deps.io.out(budgetLine);
-    // A not_found run is a non-zero (lookup miss) outcome; everything else is 0.
-    return state.status === 'not_found' ? 1 : 0;
-  }
+  if (sub === 'status') return printRunStatus(runId, deps);
 
   // sub === 'delete'
   // Issue #125: a parent's journal budget reads its subflow child's spans in
@@ -3194,17 +3255,21 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   const cmd = argv[0];
 
   switch (cmd) {
-    case 'run':
+    case 'run': {
+      // Issue #216: these open the databases read-only themselves and never touch deps.db.
+      const read = runReadCommand(argv);
+      if (read !== null) return cmdRunRead(read, argv, deps);
       // #5: `run delete` / `run status` are management subcommands; everything
       // else (`run <flow.yaml> ...`) drives a flow. The subcommand keywords are
       // reserved — a flow path is always a *.yaml file, never a bare keyword.
       if (argv[1] === 'delete' || argv[1] === 'status') {
         return cmdRunManage(argv, deps);
       }
-      return cmdRun(argv, deps);
+      return wantsJson(argv) ? driveWithJson(deps, (d) => cmdRun(argv, d)) : cmdRun(argv, deps);
+    }
 
     case 'resume':
-      return cmdResume(argv, deps);
+      return wantsJson(argv) ? driveWithJson(deps, (d) => cmdResume(argv, d)) : cmdResume(argv, deps);
 
     case 'doctor':
       return cmdDoctor(argv, deps);
@@ -3233,7 +3298,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     default:
       deps.io.err(
         `unknown command: ${cmd ?? '(none)'}. Available: run, run delete, run status, ` +
-          `resume, doctor, journal, reply, listen, build, explain, watch, session drop`,
+          `run usage, run export, resume, doctor, journal, reply, listen, build, explain, watch, session drop`,
       );
       return 1;
   }
@@ -3251,9 +3316,6 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
 // The injected-seam design is preserved: tests still import and call main(argv,
 // deps) with stubs. Only the binary path uses buildProductionDeps().
 // ---------------------------------------------------------------------------
-
-const DEFAULT_STATE_DB = '/data/conduit.sqlite';
-const DEFAULT_JOURNAL_DB = '/data/conduit.journal.sqlite';
 
 /**
  * Construct a real ModelAdapter LAZILY. Conduit drives any provider per station;
@@ -3280,8 +3342,7 @@ function buildLazyModelAdapter(): ModelAdapter {
 
 /** Build the PRODUCTION CliDeps for the real binary (mounted DB, lazy adapter). */
 export function buildProductionDeps(): CliDeps {
-  const stateDbPath = process.env.CONDUIT_STATE_DB ?? process.env.CONDUIT_DB ?? DEFAULT_STATE_DB;
-  const journalDbPath = process.env.CONDUIT_JOURNAL_DB ?? DEFAULT_JOURNAL_DB;
+  const { stateDbPath, journalDbPath } = databasePaths();
 
   // (a pre-public engine review finding 4a): both DB defaults are Docker paths (/data/...), so a
   // bare-metal boot with no env vars set hits ENOENT here with no clue which
@@ -3310,7 +3371,7 @@ export function buildProductionDeps(): CliDeps {
   ensureCheckpointSchema(db.getStateDb());
 
   const io: CliIO = {
-    out: (line: string) => process.stdout.write(line + '\n'),
+    out: (line: string) => writeStdout(line + '\n'),
     err: (line: string) => process.stderr.write(line + '\n'),
   };
 
@@ -3933,10 +3994,15 @@ function buildExplainHarnessRegistry(configured: HarnessRegistry): HarnessRegist
   };
 }
 
-/** Build minimal production deps for commands that must not open the state DB. */
-export function buildReadOnlyProductionDeps(): CliDeps {
+/**
+ * Build minimal production deps for commands that must not open the state DB.
+ * `env` is where the harness adapters are configured: the run read commands
+ * pass an empty one, since a malformed adapter setting is no reason to refuse
+ * to report on a run (issue #216).
+ */
+export function buildReadOnlyProductionDeps(env: Record<string, string | undefined> = process.env): CliDeps {
   const io: CliIO = {
-    out: (line: string) => process.stdout.write(line + '\n'),
+    out: (line: string) => writeStdout(line + '\n'),
     err: (line: string) => process.stderr.write(line + '\n'),
   };
 
@@ -3957,7 +4023,7 @@ export function buildReadOnlyProductionDeps(): CliDeps {
   // passes explain's validation (loadFlow treats an undefined registry as
   // "skip harness checks entirely", not fail-closed). The separate explain
   // registry describes shipped adapters without registering them for other commands.
-  const parsedHarnessConfig = parseHarnessConfig(process.env);
+  const parsedHarnessConfig = parseHarnessConfig(env);
   if (!parsedHarnessConfig.ok) {
     throw new Error(parsedHarnessConfig.error);
   }
@@ -4196,6 +4262,44 @@ function headersToRecord(headers: Headers): Record<string, string> {
   });
 }
 
+/** Build the deps the command needs, run it and close the databases. Returns the exit code and never throws. */
+async function runBinary(args: string[]): Promise<number> {
+  // Amy's WI-594 FLAG: buildProductionDeps()/buildReadOnlyProductionDeps()
+  // throw SYNCHRONOUSLY on a malformed CONDUIT_HARNESS_* config (WI-588
+  // fail-at-boot). Constructing deps outside a try/catch let that throw
+  // escape as a raw uncaught exception (a scary Bun stack trace exposing
+  // internal file paths) instead of the same clean `fatal: <message>`
+  // formatting the second catch below already gives every other
+  // startup failure. deps.io doesn't exist yet at this point, so this
+  // branch writes to stderr directly rather than through deps.io.err.
+  let deps: CliDeps;
+  try {
+    // `watch` and the run read commands open their own read-only DB handles;
+    // the read-write open in buildProductionDeps migrates the schema, which a
+    // reader must not do.
+    if (runReadCommand(args) !== null) deps = buildReadOnlyProductionDeps({});
+    else if (args[0] === 'explain' || args[0] === 'watch') deps = buildReadOnlyProductionDeps();
+    else deps = buildProductionDeps();
+  } catch (err) {
+    process.stderr.write(`fatal: ${err instanceof Error ? err.message : String(err)}\n`);
+    if (wantsJson(args)) writeStdout(errorJsonLine(err) + '\n');
+    return 1;
+  }
+  try {
+    const code = await main(args, deps);
+    deps.db.close();
+    return code;
+  } catch (err) {
+    deps.io.err(`fatal: ${err instanceof Error ? err.message : String(err)}`);
+    try {
+      deps.db.close();
+    } catch {
+      /* already closed */
+    }
+    return 1;
+  }
+}
+
 // The real binary entrypoint. Without this, `conduit run flow.yaml` was a no-op.
 if (import.meta.main) {
   // Before anything else, in the kernel and in every worker: harness children run as the same
@@ -4210,38 +4314,9 @@ if (import.meta.main) {
   if (process.argv[2] === '__worker') {
     startWorkerMain(process.argv.slice(3));
   } else {
-    // Amy's WI-594 FLAG: buildProductionDeps()/buildReadOnlyProductionDeps()
-    // throw SYNCHRONOUSLY on a malformed CONDUIT_HARNESS_* config (WI-588
-    // fail-at-boot). Constructing deps outside a try/catch let that throw
-    // escape as a raw uncaught exception (a scary Bun stack trace exposing
-    // internal file paths) instead of the same clean `fatal: <message>`
-    // formatting main()'s async .catch() below already gives every other
-    // startup failure. deps.io doesn't exist yet at this point, so this
-    // branch writes to stderr directly rather than through deps.io.err.
-    let deps: CliDeps;
-    try {
-      // `watch` opens its own read-only DB handles; the read-write open in
-      // buildProductionDeps migrates the schema, which a reader must not do.
-      deps = process.argv[2] === 'explain' || process.argv[2] === 'watch'
-        ? buildReadOnlyProductionDeps()
-        : buildProductionDeps();
-    } catch (err) {
-      process.stderr.write(`fatal: ${err instanceof Error ? err.message : String(err)}\n`);
-      process.exit(1);
-    }
-    main(process.argv.slice(2), deps)
-      .then((code) => {
-        deps.db.close();
-        process.exit(code);
-      })
-      .catch((err) => {
-        deps.io.err(`fatal: ${err instanceof Error ? err.message : String(err)}`);
-        try {
-          deps.db.close();
-        } catch {
-          /* already closed */
-        }
-        process.exit(1);
-      });
+    void runBinary(process.argv.slice(2)).then(async (code) => {
+      await flushStdout();
+      process.exit(code);
+    });
   }
 }

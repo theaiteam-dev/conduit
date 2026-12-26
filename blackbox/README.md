@@ -84,6 +84,14 @@ user or CI consumer actually sees, not internal implementation details.
   "no cache figure" for the third; `journal inspect` appends the split to the
   two spans that have one; the span columns hold uncached input and cache
   reads summing to `prompt_tokens`.
+- `run-json.test.ts`: a program reads runs through stdout only (issue #216).
+  `run --json` at concurrency 1 and 2 prints one object, equal to what
+  `run status --json` prints, while a preload makes every pooled worker write to
+  its own stdout. A budget halt exits 1 with its status and `resume --json`
+  completes it, `run usage` counts a subflow's call once, an object longer than a
+  pipe's buffer arrives whole, the read commands leave both database files
+  byte-identical, and failures are `conduit.error/v1` objects. It runs in the
+  `blackbox` job with the rest of the directory.
 - `cache-aware-budget.test.ts`: the run token budget counts cache reads at
   the billing adapter's weight, 0.1 for `claude-headless`, unless the flow's
   `budgets.token_weights` sets one (issue #125, ADR-0014). Two Claude harness
