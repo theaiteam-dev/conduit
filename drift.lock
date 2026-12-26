@@ -47,11 +47,6 @@ sig = "54c3229ccd9fb9a6"
 
 [[bindings]]
 doc = "SPEC.md"
-target = "src/controller/executor.ts#runExecutor"
-sig = "36509725ab8d3529"
-
-[[bindings]]
-doc = "SPEC.md"
 target = "src/controller/harness-overlap.ts#OverlapWindows"
 sig = "92ccb841810270de"
 
