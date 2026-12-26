@@ -55,7 +55,13 @@ const read = (name: string) => (existsSync(file(name)) ? readFileSync(file(name)
 const lines = (name: string) => read(name).split("\n").filter(Boolean);
 const status = async (id: string) => (await h.runConduit(["run", "status", "--run", id])).stdout;
 const complete = (id: string) => h.waitFor(async () => (await status(id)).includes("outcome=complete"), { timeoutMs: 45_000 });
-const alive = (pid: number) => existsSync(`/proc/${pid}`) && !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
+function alive(pid: number): boolean {
+  try {
+    return !/^State:\s+[ZX]/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
+  } catch {
+    return false; // It has exited.
+  }
+}
 const alerts = () => h.listenerStderr().split("\n").filter((line) => line.includes("[ingress alert]"));
 
 /** `slow` records its pid and its kernel's, then runs until `release` exists. */
