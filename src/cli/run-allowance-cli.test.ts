@@ -246,6 +246,22 @@ describe('wall clock', () => {
   });
 });
 
+it('a refused manual resume leaves a finished run finished', async () => {
+  writeFlow(1, 'max_tokens: 100');
+  expect(await start()).toBe(0);
+  const append = ['run', flowPath(), '--run-id', RUN, '--append-pass', '--input-inline', '{"a":2}'];
+  await conduit(append, engine());
+  const finished = { status: 'done', outcome: 'complete', holder_pid: null };
+  expect(db.getRun(RUN)).toMatchObject(finished);
+
+  // Its flow was given a smaller budget since.
+  writeFlow(1, 'max_tokens: 60');
+  expect(await manual()).toBe(1);
+  expect(errors.at(-1)).toContain('has spent the run token budget (60)');
+  expect(db.getRun(RUN)).toMatchObject(finished);
+  expect(getRunStopCause(db, RUN)).toBeNull();
+});
+
 it('run status says what a manual resume grants once the listener has stopped', async () => {
   writeFlow(3, 'max_tokens: 100');
   await start({ stopAfterOne: true });

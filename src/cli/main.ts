@@ -2285,11 +2285,12 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       }
     }
     if (spent !== undefined) {
-      // Taking the lease cleared the last cause, and this is why the run goes no further.
+      // Taking the lease cleared the last cause, and this is why the run goes no
+      // further. A finished run keeps its verdict: it had nothing left to stop.
       const verdict = "status = 'halted', outcome = 'halted', halt_cause = 'budget', stop_cause_json = ?";
       try {
         withBusyRetry(() => deps.db.getStateDb()
-          .query(`UPDATE runs SET ${verdict} WHERE run_id = ? AND holder_pid = ?`)
+          .query(`UPDATE runs SET ${verdict} WHERE run_id = ? AND holder_pid = ? AND status <> 'done'`)
           .run(JSON.stringify(spent), runId, process.pid));
       } catch (recordErr) {
         // The refusal and the lease release must not depend on this write.
