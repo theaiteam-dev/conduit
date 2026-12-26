@@ -138,7 +138,7 @@ describe("harness journey: critic spend trips the run token budget", () => {
     const status = await f.runStatus();
     expect(status.exitCode).toBe(0);
     expect(status.stdout).not.toContain(`run ${f.runId}: running`);
-    expect(status.stdout).toContain(`run ${f.runId}: halted with 1 unfinished card;`);
+    expect(status.stdout).toContain(`run ${f.runId}: halted (budget_exceeded: tokens) with 1 unfinished card;`);
     expect(status.stdout).toMatch(new RegExp(`resume with: conduit resume \\S+ --run ${f.runId}`));
   });
 });

@@ -38,8 +38,8 @@ import { processStartTime } from '../worker/owner-tag';
 import { runBudgetTokens } from '../run/run-passes';
 import type { CallerBudget, RunEngineArgs, SpawnedWorker } from '../cli/main';
 import { deriveSubflowRunId } from '../run/run-id';
-import type { StartWorkMessage } from '../worker/ipc-protocol';
-import { sanitizeStderrTail } from '../worker/ipc-protocol';
+import type { StartWorkCommand, StartWorkMessage } from '../worker/ipc-protocol';
+import { parseWorkerMessage, sanitizeStderrTail, serializeWorkerMessage } from '../worker/ipc-protocol';
 import type { ModelAdapter } from '../worker/adapter';
 import { sweepStaleRunScopedDirsOnce } from '../worker/stale-temp-dirs';
 import { DEFAULT_RUN_ID, parseColumn, type ConduitDB, type JournalSpanInput, type JournalProvenance } from '../persistence/db';
@@ -1402,6 +1402,39 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
           continue;
         }
 
+        // What the worker runs comes from the flow this run loaded, never from
+        // flow.yaml as it is now (issue #240). Input references only, never
+        // artifact bytes. Built before the claim so a message that cannot be sent
+        // claims nothing; the card's counters are read again once it is claimed.
+        const readyCard = db.getCard(runId, action.cardId);
+        const startWork: StartWorkMessage = {
+          type: 'START_WORK',
+          cardId: action.cardId,
+          station: action.station,
+          attempt: readyCard?.attempt ?? 0,
+          reworkCount: readyCard?.rework_count ?? 0,
+          inputRefs: stationConfig.inputs ?? [],
+          run: startWorkCommand(stationConfig, commandAllowlist),
+        };
+
+        // The worker refuses a message its codec rejects and cannot say so, which
+        // would leave the card to its lease. Apply the same codec first and hold
+        // the card: it never ran, so it is not scrapped and spends no attempt.
+        const checked = parseWorkerMessage(serializeWorkerMessage(startWork));
+        if (!checked.ok) {
+          const card = db.getCard(runId, action.cardId);
+          if (card && card.status !== 'held') {
+            escalateToHold(
+              stateDb, db, action.cardId, action.station, card,
+              cardStop('setup_failed', { what: 'worker' },
+                `cannot send the work of station '${action.station}' to a worker: ${checked.error}`),
+              io.err, runId,
+            );
+            lastLaneChangeAt = currentNow;
+          }
+          continue;
+        }
+
         // Claim the slot (wip + readiness check inside one IMMEDIATE txn).
         // Spawn AFTER claim so we have a real pid to write. Then update the pid.
         const poolClaim = attemptClaim(db, {
@@ -1426,14 +1459,12 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
         cardDispatches.set(action.cardId, (cardDispatches.get(action.cardId) ?? 0) + 1);
 
         // The card's attempt is echoed in START_WORK → MARK_DONE so a stale
-        // completion from a reclaimed-and-re-dispatched worker is dropped. Its
-        // rework_count rides along too so the pooled deterministic worker can
-        // inject CONDUIT_REWORK_COUNT/CONDUIT_ATTEMPT — the same env the
-        // synchronous path builds (otherwise a pool-eligible station would see
-        // these only at concurrency=1). PATCH 2.
+        // completion from a reclaimed-and-re-dispatched worker is dropped. Both
+        // counters become the CONDUIT_REWORK_COUNT/CONDUIT_ATTEMPT env the
+        // synchronous path builds (PATCH 2).
         const claimedCard = db.getCard(runId, action.cardId);
-        const claimedAttempt = claimedCard?.attempt ?? 0;
-        const claimedReworkCount = claimedCard?.rework_count ?? 0;
+        startWork.attempt = claimedCard?.attempt ?? 0;
+        startWork.reworkCount = claimedCard?.rework_count ?? 0;
 
         // Spawn + pid-write + START_WORK — all must succeed atomically from the
         // slot's perspective. If any step throws (OS limit, IPC failure), release
@@ -1452,16 +1483,6 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
             .prepare('UPDATE active_workers SET pid = $pid, pid_start_time = $start WHERE run_id = $runId AND card_id = $cardId AND station = $station')
             .run({ $pid: worker.pid, $start: processStartTime(worker.pid) ?? null, $runId: runId, $cardId: action.cardId, $station: action.station });
 
-          // Send START_WORK with input references (paths/names), never artifact bytes.
-          const inputRefs: string[] = stationConfig.inputs ?? [];
-          const startWork: StartWorkMessage = {
-            type: 'START_WORK',
-            cardId: action.cardId,
-            station: action.station,
-            attempt: claimedAttempt,
-            reworkCount: claimedReworkCount,
-            inputRefs,
-          };
           worker.send(startWork);
           dispatchedThisTick = true;
         } catch (spawnErr) {
@@ -2719,6 +2740,20 @@ function countDeterministicFailure(
     })
     .immediate();
   return true;
+}
+
+/** The command a pooled worker runs for `station`, with the run's allowlist (issue #240). */
+function startWorkCommand(station: StationConfig, allowlist: string[]): StartWorkCommand {
+  const timeoutMs = (station.timeout_seconds ?? 0) * 1000;
+  return {
+    // The loader lets a station without `next` omit its command. The codec
+    // refuses the message, and the card is held.
+    command: station.command!,
+    args: station.args ?? [],
+    allowlist: [...new Set(allowlist)],
+    // runDeterministic also ignores a limit that is not above 0.
+    ...(Number.isFinite(timeoutMs) && timeoutMs > 0 && { timeoutMs }),
+  };
 }
 
 async function executeDeterministicStation(args: DeterministicArgs): Promise<boolean> {

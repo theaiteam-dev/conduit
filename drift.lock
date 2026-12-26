@@ -8,7 +8,7 @@ sig = "590ee08aafd66b64"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/controller/executor.ts#runExecutor"
-sig = "32bd1e0a4084dd55"
+sig = "983f9b262b9ff9fb"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -38,7 +38,7 @@ sig = "f809423f1f3dabd4"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/cli/main.ts#cmdRun"
-sig = "08535cdbec0c1003"
+sig = "dda9e06cdd566e04"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -212,6 +212,11 @@ sig = "0ecc19b228398767"
 
 [[bindings]]
 doc = "SPEC.md"
+target = "src/worker/ipc-protocol.ts#StartWorkCommand"
+sig = "7a0a81506af4ea13"
+
+[[bindings]]
+doc = "SPEC.md"
 target = "src/worker/landlock-confinement.ts#confinedWritableSet"
 sig = "04caef8b326c4a8f"
 
@@ -223,7 +228,7 @@ sig = "789d8a3c7b448ad9"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/worker/worker-entry.ts#makeRunStation"
-sig = "8b2beeae3949569f"
+sig = "781f013145d5e989"
 
 [[bindings]]
 doc = "docs/agent-sdk-structured-output.md"
@@ -283,7 +288,7 @@ sig = "10a931cd4d3ba8e7"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "408e00fd0322cb8f"
+sig = "9ba9b6aa2eaff5df"
 
 [[bindings]]
 doc = "docs/installation.md"

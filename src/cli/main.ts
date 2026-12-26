@@ -165,8 +165,6 @@ export interface WorkerPool {
 export interface WorkerPoolArgs {
   /** A pooled station must use the cgroup parent recorded on the run lease. */
   cgroupParent?: string;
-  /** Absolute flow path the worker subprocess re-loads to run its station. */
-  flowPath: string;
   /** Project root the worker uses as cwd for deterministic commands. */
   projectRoot: string;
   /** Send the workers' stdout to this process's stderr: with --json, stdout holds one JSON object (issue #216). */
@@ -175,13 +173,13 @@ export interface WorkerPoolArgs {
 
 /**
  * Build a real worker pool: one Bun subprocess per dispatched card, running the
- * `__worker <flowPath> <projectRoot>` entry. Each child's IPC is routed into the
+ * `__worker <projectRoot>` entry. Each child's IPC is routed into the
  * single handler runExecutor registers via onMessage (the kernel is the sole DB
  * writer; NFR-3). Messages cross the wire as codec-validated strings. Exported so
  * the multi-process integration test drives the exact production spawn path.
  */
 export function buildWorkerPool(args: WorkerPoolArgs, io: CliIO): WorkerPool {
-  const { flowPath, projectRoot } = args;
+  const { projectRoot } = args;
   let handler: ((msg: WorkerMessage) => void) | null = null;
   const live = new Set<ReturnType<typeof Bun.spawn>>();
   return {
@@ -190,7 +188,7 @@ export function buildWorkerPool(args: WorkerPoolArgs, io: CliIO): WorkerPool {
     },
     spawn: ({ cardId, station }) => {
       const child = Bun.spawn(
-        [process.execPath, import.meta.path, '__worker', flowPath, projectRoot, ...(args.cgroupParent ? [args.cgroupParent] : [])],
+        [process.execPath, import.meta.path, '__worker', projectRoot, ...(args.cgroupParent ? [args.cgroupParent] : [])],
         {
           stdout: args.stdoutToStderr === true ? 2 : 'inherit',
           stderr: 'inherit',
@@ -1931,7 +1929,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       runArgs.budgetMaxTokens = Math.min(runArgs.budgetMaxTokens ?? Infinity, passBudgetMaxTokens);
     }
     if (concurrency > 1 && deps.makeWorkerPool) {
-      pool = deps.makeWorkerPool({ flowPath: resolve(flowPath), projectRoot,
+      pool = deps.makeWorkerPool({ projectRoot,
         stdoutToStderr: deps.report !== undefined,
         ...(containment.mechanism === 'cgroup' && { cgroupParent: containment.parent }) });
       runArgs.spawn = pool.spawn;
@@ -2321,7 +2319,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     }
     let resumePool: WorkerPool | undefined;
     if (resumeConcurrency > 1 && deps.makeWorkerPool) {
-      resumePool = deps.makeWorkerPool({ flowPath: resolve(flowPath), projectRoot: resumeProjectRoot,
+      resumePool = deps.makeWorkerPool({ projectRoot: resumeProjectRoot,
         stdoutToStderr: deps.report !== undefined,
         ...(containment.mechanism === 'cgroup' && { cgroupParent: containment.parent }) });
       resumeArgs.spawn = resumePool.spawn;

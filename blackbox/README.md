@@ -19,6 +19,10 @@ user or CI consumer actually sees, not internal implementation details.
   fails its station with the field named, on a transform and a harness station,
   that a corrected answer passes, and that `conduit explain` reports a bad
   `output_schema` (#228).
+- `pool-flow-snapshot.test.ts` breaks, removes, edits and blocks `flow.yaml`
+  during a run with `--concurrency 2` and checks that the workers still run the
+  flow from run start. It also checks that `conduit resume` uses the current
+  file (#240).
 - `golden-journey.test.ts` — the FR-1 golden Studio journey (WI-679): signed
   Slack event → real `conduit run` → HITL rank ask → Socket Mode reply →
   real `conduit resume` → terminal `done`, asserted entirely through public

@@ -2,11 +2,14 @@
  * Worker subprocess entry — the out-of-process side of the pool (SPEC §10A).
  *
  * The controller spawns one of these PER dispatched card (the makeWorkerPool
- * seam), passing the flow path, project root and optional cgroup parent on argv. The worker:
- *   1. loads + validates the flow ONCE at startup (config validated, not trusted);
- *   2. waits for a single START_WORK over Bun IPC;
- *   3. runs the (plain, pure) deterministic station body via the worker harness;
- *   4. reports exactly one MARK_DONE, then self-exits.
+ * seam), passing the project root and optional cgroup parent on argv. The worker:
+ *   1. waits for a single START_WORK over Bun IPC;
+ *   2. runs the command it carries (plain, pure deterministic) via the worker harness;
+ *   3. reports exactly one MARK_DONE, then self-exits.
+ *
+ * It never opens flow.yaml (issue #240). The command, its arguments, timeout and
+ * allowlist come from the flow the kernel validated at run start, so an edit or a
+ * broken file during a run changes nothing a worker does.
  *
  * NFR-3: NO state-DB import and NO DB I/O — the kernel is the SOLE writer. All
  * results flow over IPC. NFR-4: MARK_DONE carries an outcome + token counts only,
@@ -17,17 +20,12 @@
  * in-process path), so this runner deliberately handles only that case.
  */
 
-import { loadFlow } from '../flow/load';
-import type { LoadFlowResult } from '../flow/load';
-import { buildHarnessDefinitionRegistry, bindHarnessDefinitions } from './harness-adapter';
-import { parseHarnessConfig } from './harness-config';
 import { resolveContainment } from './cgroup-containment';
 import { runDeterministic, deterministicCardEnv } from './deterministic';
 import { handleStartWork } from './harness';
 import type { HarnessTimers, StationRunResult } from './harness';
 import { parseWorkerMessage, serializeWorkerMessage, sanitizeStderrTail } from './ipc-protocol';
 import type { StartWorkMessage, WorkerMessage } from './ipc-protocol';
-import type { FlowConfig } from '../types/kernel';
 
 /** Injected I/O seams so the worker loop is unit-testable without a real subprocess. */
 export interface WorkerProcessIO {
@@ -45,35 +43,19 @@ export interface WorkerProcessIO {
 
 export interface WorkerProcessConfig {
   cgroupParent?: string;
-  flowPath: string;
   projectRoot: string;
 }
 
 /**
- * Build the deterministic station runner for a loaded flow. The allowlist is the
- * union of every declared deterministic command — identical to how the executor
- * derives its runtime allowlist, so the worker enforces the same Law-lite gate.
+ * Build the station runner. The kernel sends the command with the work, and the
+ * allowlist check still happens here, in runDeterministic, before the spawn.
  */
 function makeRunStation(
-  flow: FlowConfig,
   projectRoot: string,
   err: (line: string) => void,
   cgroupParent?: string,
 ): (start: StartWorkMessage) => Promise<StationRunResult> {
-  const allowlist: string[] = [];
-  for (const s of Object.values(flow.stations)) {
-    if (s.kind === 'deterministic' && s.command) allowlist.push(s.command);
-  }
-
   return async (start: StartWorkMessage): Promise<StationRunResult> => {
-    const station = flow.stations[start.station];
-    if (!station || station.kind !== 'deterministic' || !station.command) {
-      // The controller should never route a non-deterministic station here; if
-      // it does, fail closed with a scrap rather than silently no-op.
-      err(`worker: station '${start.station}' is not a runnable deterministic station`);
-      return { outcome: 'scrap', attempt: start.attempt };
-    }
-
     // A process-group fallback here could leave an invisible station
     // behind when a later driver sweeps the recorded cgroup parent.
     if (cgroupParent) {
@@ -83,8 +65,7 @@ function makeRunStation(
         return { outcome: 'scrap', attempt: start.attempt };
       }
     }
-    const timeoutMs =
-      station.timeout_seconds !== undefined ? station.timeout_seconds * 1000 : undefined;
+    const { command, args, allowlist, timeoutMs } = start.run;
 
     // Inject the same per-card env the synchronous path builds (PATCH 2), sourced
     // from START_WORK. Without this a pool-eligible (plain pure) deterministic
@@ -92,7 +73,7 @@ function makeRunStation(
     // and get empty strings under `--concurrency K>1`. reworkCount is optional on
     // the message → coalesce to 0.
     const result = await runDeterministic(
-      { command: station.command, args: station.args ?? [] },
+      { command, args },
       {
         allowlist,
         station: start.station,
@@ -108,8 +89,7 @@ function makeRunStation(
     // named scrap at it — exactly as the synchronous path does, so the same
     // flaky command behaves identically at concurrency=1 and K>1. The worker
     // never decides terminality for a command failure; it only reports.
-    // ('scrap' remains the worker's verdict for routing errors above, where a
-    // retry genuinely cannot help.)
+    // ('scrap' remains the worker's verdict for the containment refusal above.)
     if (!result.ok) {
       // Sanitized (control chars stripped) + sliced to the codec cap — the tail
       // lands in kernel reason strings and journal rows, never raw.
@@ -142,67 +122,7 @@ function makeRunStation(
  * handler has been registered (the process then lives until `exit` is called).
  */
 export function runWorkerProcess(config: WorkerProcessConfig, io: WorkerProcessIO): void {
-  // WI-576/588: this subprocess cannot receive a live registry over argv/IPC,
-  // so it constructs its own registry instance from the same config source
-  // (the CONDUIT_HARNESS_* env, as main.ts's DI does), bound directly to this
-  // worker's own projectRoot — no load-time placeholder needed since the real
-  // root is already known here.
-  // A malformed CONDUIT_HARNESS_* config (or an unshipped adapter name) is
-  // treated as a load failure rather than an uncaught throw: the controller
-  // already validates config at boot (buildProductionDeps), so reaching this
-  // is a defensive backstop, not the common path.
-  let loaded: LoadFlowResult;
-  try {
-    const parsedHarnessConfig = parseHarnessConfig(process.env);
-    if (!parsedHarnessConfig.ok) {
-      throw new Error(parsedHarnessConfig.error);
-    }
-    const harnessRegistry = bindHarnessDefinitions(
-      buildHarnessDefinitionRegistry(parsedHarnessConfig.defs),
-      config.projectRoot,
-    );
-    loaded = loadFlow(config.flowPath, { harnessRegistry });
-  } catch (err) {
-    loaded = {
-      ok: false,
-      errors: [
-        {
-          code: 'HARNESS_CONFIG_INVALID',
-          message: err instanceof Error ? err.message : String(err),
-        },
-      ],
-    };
-  }
-
-  // Flow failed to load: we cannot run any station. Reply 'scrap' to whatever
-  // START_WORK arrives so the controller advances the card to a terminal lane
-  // instead of waiting out the lease, then exit. (The controller validates the
-  // flow before spawning, so this is a defensive backstop, not the common path.)
-  if (!loaded.ok) {
-    io.err(
-      `worker: failed to load flow '${config.flowPath}': ` +
-        loaded.errors.map((e) => e.message).join('; '),
-    );
-    io.onMessage((raw) => {
-      if (typeof raw !== 'string') return;
-      const parsed = parseWorkerMessage(raw);
-      if (!parsed.ok || parsed.message.type !== 'START_WORK') return;
-      const m = parsed.message;
-      io.send(
-        serializeWorkerMessage({
-          type: 'MARK_DONE',
-          cardId: m.cardId,
-          station: m.station,
-          attempt: m.attempt,
-          outcome: 'scrap',
-        }),
-      );
-      io.exit(0);
-    });
-    return;
-  }
-
-  const runStation = makeRunStation(loaded.flow, config.projectRoot, io.err, config.cgroupParent);
+  const runStation = makeRunStation(config.projectRoot, io.err, config.cgroupParent);
 
   io.onMessage((raw) => {
     if (typeof raw !== 'string') {
@@ -211,6 +131,9 @@ export function runWorkerProcess(config: WorkerProcessConfig, io: WorkerProcessI
     }
     const parsed = parseWorkerMessage(raw);
     if (!parsed.ok) {
+      // No MARK_DONE: a message that cannot be read is no verdict on the card.
+      // The kernel checks each START_WORK before it sends it, so this is a
+      // backstop; the card's lease expires and the kernel readies it again.
       io.err(`worker: rejected IPC message: ${parsed.error}`);
       return;
     }
@@ -236,19 +159,18 @@ export function runWorkerProcess(config: WorkerProcessConfig, io: WorkerProcessI
 
 /**
  * Production entry: wire `runWorkerProcess` to the real Bun process IPC + timers.
- * Invoked by the `__worker <flowPath> <projectRoot>` CLI subcommand.
+ * Invoked by the `__worker <projectRoot>` CLI subcommand.
  */
 export function startWorkerMain(argv: string[]): void {
-  const flowPath = argv[0];
-  const projectRoot = argv[1];
-  if (!flowPath || !projectRoot) {
-    process.stderr.write('worker: usage: __worker <flowPath> <projectRoot> [cgroupParent]\n');
+  const projectRoot = argv[0];
+  if (!projectRoot) {
+    process.stderr.write('worker: usage: __worker <projectRoot> [cgroupParent]\n');
     process.exit(1);
     return;
   }
 
   runWorkerProcess(
-    { flowPath, projectRoot, cgroupParent: argv[2] },
+    { projectRoot, cgroupParent: argv[1] },
     {
       onMessage: (handler) => {
         process.on('message', handler);

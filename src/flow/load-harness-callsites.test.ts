@@ -10,7 +10,7 @@
  * FR-10 / NFR-Security-3 forbid.
  *
  * This is an INTEGRATION WIRING test: it drives each real call site end-to-end
- * (through the exported `main()`, `runWorkerProcess()`, and the production
+ * (through the exported `main()` and the production
  * `buildProductionDeps().startListener` closure) and asserts a malformed harness
  * flow is rejected AT LOAD/STARTUP. A call site that forgets to thread the
  * registry lets the malformed flow load, and its test fails. Each malformed flow
@@ -20,10 +20,11 @@
  *
  * Registry note: the CLI commands take the registry the caller injects via
  * CliDeps.harnessRegistry (WI-560), so those tests can exercise BOTH the
- * unknown-adapter and tools-unexpressible paths with a fake registry. The worker
- * pool and ingress listener build the registry internally from engine config
- * (which is empty until a real adapter is registered), so those two exercise the
- * unknown-adapter path against that real (empty) registry.
+ * unknown-adapter and tools-unexpressible paths with a fake registry. The
+ * ingress listener builds the registry internally from engine config (which is
+ * empty until a real adapter is registered), so it exercises the
+ * unknown-adapter path against that real (empty) registry. Pooled workers load
+ * no flow (issue #240).
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
 import { join, dirname } from 'node:path';
@@ -39,8 +40,6 @@ import {
   type PrereqProbe,
   type RunEngineArgs,
 } from '../cli/main';
-import { runWorkerProcess, type WorkerProcessIO } from '../worker/worker-entry';
-import { parseWorkerMessage, type WorkerMessage } from '../worker/ipc-protocol';
 import {
   createHarnessRegistry,
   buildHarnessDefinitionRegistry,
@@ -303,54 +302,6 @@ describe('a non-harness flow loads unchanged when the registry is threaded (AC5)
 });
 
 // ---------------------------------------------------------------------------
-// AC4 — the worker pool entry point loads through the registry-aware path.
-// ---------------------------------------------------------------------------
-
-/** A controllable WorkerProcessIO capturing err lines (no real subprocess). */
-function makeWorkerIO(): { io: WorkerProcessIO; errs: string[]; sent: WorkerMessage[] } {
-  let handler: ((raw: unknown) => void) | null = null;
-  const sent: WorkerMessage[] = [];
-  const errs: string[] = [];
-  const io: WorkerProcessIO = {
-    onMessage: (h) => {
-      handler = h;
-    },
-    send: (raw) => {
-      const parsed = parseWorkerMessage(raw);
-      if (parsed.ok) sent.push(parsed.message);
-    },
-    err: (line) => errs.push(line),
-    timers: { setInterval: () => 0, clearInterval: () => {} },
-    exit: () => {},
-  };
-  // `handler` is retained for parity with the real IO shape; not exercised here.
-  void handler;
-  return { io, errs, sent };
-}
-
-describe('the worker pool entry point rejects a malformed harness flow at load (AC4)', () => {
-  it('runWorkerProcess fails closed on an unknown harness adapter', () => {
-    const w = makeWorkerIO();
-    runWorkerProcess(
-      { flowPath: unknownAdapterFlow, projectRoot: dirname(unknownAdapterFlow) },
-      w.io,
-    );
-
-    // Wired registry → the harness station fails load → the worker reports the
-    // failure rather than proceeding to run any station.
-    expect(w.errs.some((l) => l.includes('failed to load flow'))).toBe(true);
-    expect(w.errs.some((l) => l.includes('ghost-headless'))).toBe(true);
-  });
-
-  it('runWorkerProcess still loads a valid non-harness flow (no behavior change)', () => {
-    const w = makeWorkerIO();
-    runWorkerProcess({ flowPath: controlFlow, projectRoot: dirname(controlFlow) }, w.io);
-
-    expect(w.errs.some((l) => l.includes('failed to load flow'))).toBe(false);
-  });
-});
-
-// ---------------------------------------------------------------------------
 // AC4 — the ingress listener loads flows through the registry-aware path.
 //
 // Drives the REAL production wiring: buildProductionDeps().startListener is the
@@ -505,33 +456,13 @@ describe('invalid CONDUIT_HARNESS_* config fails at engine boot, never at first 
 //
 // The five CLI commands all read deps.harnessRegistry, which buildProductionDeps
 // now builds from config (AC1 above) — and the WI-576 fail-closed tests above
-// already prove each CLI command threads that registry into loadFlow. The two
-// INTERNAL builders (worker-entry, ingress listener) construct their own
-// registry from process.env, so they are proven here by a negative->positive
-// flip: a claude-headless flow is rejected as UNKNOWN when unconfigured and
+// already prove each CLI command threads that registry into loadFlow. The
+// ingress listener constructs its own registry from process.env, so it is
+// proven here by a negative->positive flip: a claude-headless flow is rejected as UNKNOWN when unconfigured and
 // resolves when CONDUIT_HARNESS_* configures it.
 // ---------------------------------------------------------------------------
 
-describe('the config-built registry is wired into the internal-builder entry points (AC2)', () => {
-  it('worker-entry builds its registry from config — claude-headless loads only when configured', () => {
-    const emptyEnv = makeWorkerIO();
-    withHarnessEnv({}, () => {
-      runWorkerProcess({ flowPath: claudeFlow, projectRoot: dirname(claudeFlow) }, emptyEnv.io);
-    });
-    // Unconfigured: empty registry -> claude-headless unknown -> load fails naming it.
-    expect(
-      emptyEnv.errs.some((l) => l.includes('failed to load flow') && l.includes('claude-headless')),
-    ).toBe(true);
-
-    const configured = makeWorkerIO();
-    withHarnessEnv(CLAUDE_ENV, () => {
-      runWorkerProcess({ flowPath: claudeFlow, projectRoot: dirname(claudeFlow) }, configured.io);
-    });
-    // Configured: registry resolves claude-headless (canRestrictTools=true, tools
-    // expressible) -> the flow loads, so no load failure is reported.
-    expect(configured.errs.some((l) => l.includes('failed to load flow'))).toBe(false);
-  });
-
+describe('the config-built registry is wired into the ingress listener (AC2)', () => {
   it('the ingress listener builds its loadFlow registry from config — claude-headless resolves only when configured', async () => {
     const emptyResult = await withHarnessEnvAsync({}, async () =>
       buildProductionDeps().startListener!({ allowlist: { badflow: claudeFlow } }),

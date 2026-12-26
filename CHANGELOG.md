@@ -107,6 +107,13 @@ historical context, not public releases or public repository history.
 
 ### Fixed
 
+- Changing `flow.yaml` during a run with `--concurrency` above 1 no longer
+  affects its workers ([#240](https://github.com/theaiteam-dev/conduit/issues/240)).
+  Each pooled worker used to load the file again. If it did not load at that
+  moment, the worker scrapped a card that had never run, and a valid edit
+  reached workers partway through the run. Workers now run the command from the
+  flow loaded at run start and never open the file. `conduit resume` still
+  loads the current file.
 - Output longer than a pipe's buffer (64 KiB on Linux) is no longer cut short
   when the reader is slower than the command
   ([#216](https://github.com/theaiteam-dev/conduit/issues/216)).

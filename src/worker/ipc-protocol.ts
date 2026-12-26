@@ -1,8 +1,32 @@
 // Kernel<->worker IPC message protocol (SPEC §10A, FR-2/NFR-4).
 // Pure functions only — no I/O, no process spawning.
 
-// Serialized-size ceiling: references only, never artifact bytes.
+// Serialized-size ceiling for what a worker reports: references only, never artifact bytes.
 export const MAX_IPC_MESSAGE_BYTES = 64 * 1024; // 64 KiB
+
+/**
+ * Ceiling for START_WORK, which carries the station's whole argument list
+ * (issue #240). Linux never accepts more than 6 MiB of arguments and
+ * environment for one program, so a command this limit refuses could not start.
+ */
+export const MAX_START_WORK_BYTES = 8 * 1024 * 1024; // 8 MiB
+
+/**
+ * What a pooled worker runs, taken from the flow the kernel validated when the
+ * run started (issue #240). The worker has no other source for it: it is not
+ * told where flow.yaml is and never opens it.
+ */
+export interface StartWorkCommand {
+  command: string;
+  args: string[];
+  /**
+   * Every command the flow's deterministic stations declare: the allowlist the
+   * worker checks `command` against before it spawns, as the in-process path does.
+   */
+  allowlist: string[];
+  /** Wall-clock limit. Absent: no limit. */
+  timeoutMs?: number;
+}
 
 export interface StartWorkMessage {
   type: 'START_WORK';
@@ -23,6 +47,7 @@ export interface StartWorkMessage {
    */
   reworkCount?: number;
   inputRefs: string[];
+  run: StartWorkCommand;
 }
 
 /** Token/cost spend a worker attributes to its station run (NFR-4: counts only, never bytes). */
@@ -100,12 +125,11 @@ export function serializeWorkerMessage(msg: WorkerMessage): string {
 export function parseWorkerMessage(raw: string): ParseResult {
   try {
     const byteLen = Buffer.byteLength(raw, 'utf8');
-    if (byteLen > MAX_IPC_MESSAGE_BYTES) {
-      return {
-        ok: false,
-        error: `Message size ${byteLen} exceeds limit of ${MAX_IPC_MESSAGE_BYTES} bytes`,
-      };
-    }
+    const tooLarge = (limit: number) => ({
+      ok: false as const,
+      error: `Message size ${byteLen} exceeds limit of ${limit} bytes`,
+    });
+    if (byteLen > MAX_START_WORK_BYTES) return tooLarge(MAX_START_WORK_BYTES);
 
     let parsed: unknown;
     try {
@@ -125,6 +149,7 @@ export function parseWorkerMessage(raw: string): ParseResult {
     }
 
     const type = obj['type'];
+    if (type !== 'START_WORK' && byteLen > MAX_IPC_MESSAGE_BYTES) return tooLarge(MAX_IPC_MESSAGE_BYTES);
 
     if (type === 'START_WORK') {
       return validateStartWork(obj);
@@ -138,6 +163,24 @@ export function parseWorkerMessage(raw: string): ParseResult {
   } catch (err) {
     return { ok: false, error: String(err) };
   }
+}
+
+/** Validate START_WORK's `run`. An error names the field and never its value: it may be logged. */
+function validateStartWorkCommand(raw: unknown): { ok: true; run: StartWorkCommand } | { ok: false; error: string } {
+  const bad = (what: string) => ({ ok: false as const, error: `START_WORK: ${what}` });
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return bad('run must be an object');
+  const { command, args, allowlist, timeoutMs, ...rest } = raw as Record<string, unknown>;
+  const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every((v) => typeof v === 'string');
+
+  if (typeof command !== 'string' || !command) return bad('run.command must be a non-empty string');
+  if (!isStrings(args)) return bad('run.args must be an array of strings');
+  if (!isStrings(allowlist)) return bad('run.allowlist must be an array of strings');
+  if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+    return bad('run.timeoutMs must be a positive number');
+  }
+  const extra = Object.keys(rest)[0];
+  if (extra !== undefined) return bad(`run has unexpected field "${extra}"`);
+  return { ok: true, run: { command, args, allowlist, ...(timeoutMs !== undefined && { timeoutMs }) } };
 }
 
 function validateStartWork(obj: Record<string, unknown>): ParseResult {
@@ -182,8 +225,11 @@ function validateStartWork(obj: Record<string, unknown>): ParseResult {
     }
   }
 
+  const command = validateStartWorkCommand(obj['run']);
+  if (!command.ok) return command;
+
   // Reject unknown fields — no smuggling artifact bytes via extra properties
-  const allowed = new Set(['type', 'cardId', 'station', 'attempt', 'reworkCount', 'inputRefs']);
+  const allowed = new Set(['type', 'cardId', 'station', 'attempt', 'reworkCount', 'inputRefs', 'run']);
   for (const key of Object.keys(obj)) {
     if (!allowed.has(key)) {
       return {
@@ -202,6 +248,7 @@ function validateStartWork(obj: Record<string, unknown>): ParseResult {
       attempt: obj['attempt'] as number,
       ...(obj['reworkCount'] !== undefined ? { reworkCount: obj['reworkCount'] as number } : {}),
       inputRefs: obj['inputRefs'] as string[],
+      run: command.run,
     },
   };
 }
