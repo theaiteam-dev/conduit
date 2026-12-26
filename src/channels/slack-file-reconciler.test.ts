@@ -177,7 +177,7 @@ const KEY_PREFIX = 'run1/c1/deliver/0/work/edited.jpg';
 /** Crash the first delivery attempt so a PENDING (uncommitted) intent remains. */
 async function seedPendingIntent(): Promise<void> {
   const crashing = recordingFileTransport({ failAlways: true });
-  await egressSendFile(db, crashing.transport, { channel: CHANNEL, filePath, keyPrefix: KEY_PREFIX }).catch(() => {});
+  await egressSendFile(db, crashing.transport, { runId: 'default', channel: CHANNEL, filePath, keyPrefix: KEY_PREFIX }).catch(() => {});
   expect(outboxRows()).toHaveLength(1);
   expect(outboxRows()[0]!.delivered_at).toBeNull();
 }
@@ -252,7 +252,7 @@ describe('file reconciler + egressSendFile — safe-window re-fire (AC2)', () =>
     const reconciler = createFilesInfoReconciler({ botToken: BOT_TOKEN, fetchImpl: probe.fetchImpl, channel: CHANNEL });
     const t2 = recordingFileTransport(); // the re-fired upload now succeeds
 
-    const result = await egressSendFile(db, t2.transport, { channel: CHANNEL, filePath, keyPrefix: KEY_PREFIX }, reconciler);
+    const result = await egressSendFile(db, t2.transport, { runId: 'default', channel: CHANNEL, filePath, keyPrefix: KEY_PREFIX }, reconciler);
 
     expect(result.posted).toBe(true);
     expect(reconcileDecisionOf(result)).toBe('fire');
@@ -276,7 +276,7 @@ describe('file reconciler + egressSendFile — unanswerable probe escalates (AC3
     const reconciler = createFilesInfoReconciler({ botToken: BOT_TOKEN, fetchImpl: probe.fetchImpl, channel: CHANNEL });
     const t2 = recordingFileTransport();
 
-    const result = await egressSendFile(db, t2.transport, { channel: CHANNEL, filePath, keyPrefix: KEY_PREFIX }, reconciler);
+    const result = await egressSendFile(db, t2.transport, { runId: 'default', channel: CHANNEL, filePath, keyPrefix: KEY_PREFIX }, reconciler);
 
     expect(result.posted).toBe(false);
     expect(result.escalatedToHold).toBe(true);
@@ -342,7 +342,7 @@ describe('file reconciler + egressSendFile — surfaced reconcile decision (AC5)
     const reconciler = createFilesInfoReconciler({ botToken: BOT_TOKEN, fetchImpl: probe.fetchImpl, channel: CHANNEL });
     const t2 = recordingFileTransport();
 
-    const result = await egressSendFile(db, t2.transport, { channel: CHANNEL, filePath, keyPrefix: KEY_PREFIX }, reconciler);
+    const result = await egressSendFile(db, t2.transport, { runId: 'default', channel: CHANNEL, filePath, keyPrefix: KEY_PREFIX }, reconciler);
 
     expect(result.posted).toBe(false);
     expect(reconcileDecisionOf(result)).toBe('skip');

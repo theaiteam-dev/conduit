@@ -1347,6 +1347,8 @@ The ingress listener adds:
 - Schema v20 adds `run_cleanups` and `retention_passes` for
   [`retention`](#cleaning-up-run-folders-retention), and `runs.last_active_at`, from which a
   run's age counts. A run from before it counts from its last lease, event or journal row.
+- Schema v21 gives each outbox record the id of its run and adds `outbox_unresolved`. Read
+  [the upgrade notes](./installation.md#upgrading-to-schema-version-21) first.
 
 Migrations are idempotent and additive:
 

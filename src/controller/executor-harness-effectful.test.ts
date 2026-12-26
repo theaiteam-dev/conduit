@@ -158,7 +158,7 @@ describe('WI-571 AC1 — an effectful harness fires once and commits its outbox 
 
     expect(calls).toHaveLength(1);
     // The intent is COMMITTED (written pending before invoke, committed after success).
-    expect(getIntentStatus(db.getStateDb(), idemKey('entry', 'coder'))).toBe('committed');
+    expect(getIntentStatus(db.getStateDb(), idemKey('entry', 'coder'), 'default')).toBe('committed');
     expect(getCard(db)?.lane).toBe('done');
   });
 });
@@ -179,13 +179,13 @@ describe('WI-571 AC2 — a committed intent on resume skips the invoke (no re-fi
     const priorOutput: StationOutput<{ summary: string }> = {
       payload: { summary: 'committed' }, findings_hash: 'h', return_to: null, usage: { tokens: 10, cost: 0.01 },
     };
-    writeCheckpoint(db.getStateDb(), { flow: '1', card: 'entry', station: 'coder', attempt: 0 }, { stamp: 'prior-stamp', output: priorOutput });
+    writeCheckpoint(db.getStateDb(), { run: 'default', flow: '1', card: 'entry', station: 'coder', attempt: 0 }, { stamp: 'prior-stamp', output: priorOutput });
     const key = idemKey('entry', 'coder');
-    writePendingIntent(db.getStateDb(), {
+    writePendingIntent(db.getStateDb(), { run: 'default',
       flow: '1', card: 'entry', station: 'coder', attempt: 0, idempotencyKey: key,
       intent: { kind: 'harness', station: 'coder', outputs: ['result.json'] },
     });
-    commitIntent(db.getStateDb(), key);
+    commitIntent(db.getStateDb(), key, 'default');
     // The declared output the prior (committed) attempt produced is on disk.
     writeFileSync(join(dir, 'result.json'), JSON.stringify({ summary: 'committed' }), 'utf-8');
 
@@ -211,7 +211,7 @@ describe('WI-571 AC3 — a pending intent of unknown outcome escalates to hold (
 
     // A PENDING intent, never committed — a crash mid-effect. Whether the effect
     // landed is indeterminate, so the kernel must NOT blind-retry it.
-    writePendingIntent(db.getStateDb(), {
+    writePendingIntent(db.getStateDb(), { run: 'default',
       flow: '1', card: 'entry', station: 'coder', attempt: 0, idempotencyKey: idemKey('entry', 'coder'),
       intent: { kind: 'harness', station: 'coder', outputs: ['result.json'] },
     });
@@ -241,6 +241,6 @@ describe('WI-571 AC4 — a pure harness station is unaffected by the outbox', ()
     expect(calls).toHaveLength(1);
     expect(getCard(db)?.lane).toBe('done');
     // A pure station leaves the outbox completely untouched.
-    expect(getIntentStatus(db.getStateDb(), idemKey('entry', 'coder'))).toBe('none');
+    expect(getIntentStatus(db.getStateDb(), idemKey('entry', 'coder'), 'default')).toBe('none');
   });
 });

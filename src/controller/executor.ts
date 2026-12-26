@@ -3020,7 +3020,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
 
     if (reconcile.action === 'escalate_hold') {
       // Pending intent of unknown outcome — never blind-retry.
-      escalateToHold(stateDb, db, cardId, stationId, card, cardStop('effect_unresolved', { idempotency_key: idempotencyKey }, `effectful deterministic station '${stationId}' has a pending outbox intent with unknown outcome (key: ${idempotencyKey}); manual reconciliation required`), err, runId);
+      escalateToHold(stateDb, db, cardId, stationId, card, unresolvedEffect(reconcile, `effectful deterministic station '${stationId}'`, idempotencyKey), err, runId);
       return false;
     }
 
@@ -4260,7 +4260,7 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
 
     if (reconcile.action === 'escalate_hold') {
       // Pending intent of unknown outcome — never blind-retry the model call.
-      escalateToHold(stateDb, db, cardId, stationId, card, cardStop('effect_unresolved', { idempotency_key: idempotencyKey }, `effectful transform station '${stationId}' has a pending outbox intent with unknown outcome (key: ${idempotencyKey}); manual reconciliation required`), err, runId);
+      escalateToHold(stateDb, db, cardId, stationId, card, unresolvedEffect(reconcile, `effectful transform station '${stationId}'`, idempotencyKey), err, runId);
       return false;
     }
 
@@ -4756,8 +4756,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // Pending intent of unknown outcome — never blind-retry the harness invoke.
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        cardStop('effect_unresolved', { idempotency_key: idempotencyKey },
-          `effectful harness station '${stationId}' has a pending outbox intent with unknown outcome (key: ${idempotencyKey}); manual reconciliation required`),
+        unresolvedEffect(reconcile, `effectful harness station '${stationId}'`, idempotencyKey),
         err, runId, true,
       );
       return false;
@@ -6191,6 +6190,13 @@ function gateReworksSpent(
   stationId: string,
 ): number {
   return countGateReworks(db.getCardLogForRun(runId, cardId), stationId);
+}
+
+/** Why a card is held at an effectful station it may not run: `intent` is null when an older version did not record whose effect it was (issue #9). */
+function unresolvedEffect(held: { intent: Record<string, unknown> | null }, station: string, key: string): CardStopCause {
+  return cardStop('effect_unresolved', { idempotency_key: key }, held.intent === null
+    ? `${station} may already have had its effect: an older engine version recorded one for another run or this one, without saying which (key: ${key}); check whether this run's effect happened`
+    : `${station} has a pending outbox intent with unknown outcome (key: ${key}); manual reconciliation required`);
 }
 
 /**

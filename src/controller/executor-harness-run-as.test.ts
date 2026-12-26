@@ -202,7 +202,7 @@ describe('issue #181: run_as through the executor', () => {
 
     expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('hold');
     expect(calls).toHaveLength(0);
-    expect(getIntentStatus(db.getStateDb(), '1:entry:coder:0')).toBe('none');
+    expect(getIntentStatus(db.getStateDb(), '1:entry:coder:0', 'default')).toBe('none');
   });
 });
 

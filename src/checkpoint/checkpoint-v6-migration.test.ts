@@ -149,13 +149,13 @@ describe('checkpoints v5→v6 migration', () => {
       ensureCheckpointSchema(db);
 
       // The migrated legacy row must be readable via readCheckpoint.
-      const legacyKey: CheckpointKey = { flow: 'ref', card: 'card-1', station: 'render', attempt: 0 };
+      const legacyKey: CheckpointKey = { run: 'default', flow: 'ref', card: 'card-1', station: 'render', attempt: 0 };
       const legacy = readCheckpoint(db, legacyKey);
       expect(legacy).not.toBeNull();
       expect(legacy!.stamp).toBe('legacy-stamp');
 
       // Now write a NEW checkpoint under the default run and read it back.
-      const newKey: CheckpointKey = { flow: 'ref', card: 'card-2', station: 'critique', attempt: 0 };
+      const newKey: CheckpointKey = { run: 'default', flow: 'ref', card: 'card-2', station: 'critique', attempt: 0 };
       const stamp = computeBindingStamp(STAMP_INPUTS);
       const output = {
         payload: { result: 'ok' },
@@ -202,7 +202,7 @@ describe('checkpoints v5→v6 migration', () => {
       // Fresh new-schema DB.
       ensureCheckpointSchema(db);
 
-      const key: CheckpointKey = { flow: 'ref', card: 'card-1', station: 'render', attempt: 0 };
+      const key: CheckpointKey = { run: 'default', flow: 'ref', card: 'card-1', station: 'render', attempt: 0 };
       const stamp = computeBindingStamp(STAMP_INPUTS);
       const output = {
         payload: { v: 1 },

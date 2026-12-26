@@ -234,7 +234,7 @@ async function runForStampKeepDb(opts: { reworkCount: number; rejectFindings: st
   };
 }
 
-const IDEATE_KEY: CheckpointKey = { flow: '1', card: 'entry', station: 'ideate', attempt: 0 };
+const IDEATE_KEY: CheckpointKey = { run: 'default', flow: '1', card: 'entry', station: 'ideate', attempt: 0 };
 
 // ===========================================================================
 // Feedback rendering into the maker prompt (FR-5, NFR-4).

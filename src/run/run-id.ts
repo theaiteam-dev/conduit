@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { DEFAULT_RUN_ID } from '../persistence/db';
 
 const VALID_RUN_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -8,15 +7,6 @@ export function validateRunId(id: string): string {
     throw new Error(`Invalid run id: ${JSON.stringify(id)}`);
   }
   return id;
-}
-
-/**
- * The stable back-compat run id used when a caller omits an explicit run.
- * Delegates to the canonical DEFAULT_RUN_ID from the persistence db module so
- * there is a single source of truth in TS code.
- */
-export function defaultRunId(): string {
-  return DEFAULT_RUN_ID;
 }
 
 /**

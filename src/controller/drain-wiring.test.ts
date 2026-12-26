@@ -420,7 +420,7 @@ describe('drain wiring — consumption andon trips with workers in flight (AC1)'
     // lease-valid c2 was NOT killed
     expect(fake.killed).not.toContain('c2');
     // c2's passive drain produced a real checkpoint (work preserved, not discarded)
-    const cp = readCheckpoint(db.getStateDb(), {
+    const cp = readCheckpoint(db.getStateDb(), { run: 'default',
       flow: String(flow.version),
       card: 'c2',
       station: 'w2',
@@ -468,7 +468,7 @@ describe('drain wiring — lease-valid worker checkpoints on MARK_DONE, not disc
     // c1 was NOT killed (lease-valid → passive drain, not hard_kill)
     expect(fake.killed).not.toContain('c1');
     // Checkpoint exists — work was preserved via the real MARK_DONE → checkpoint path
-    const cp = readCheckpoint(db.getStateDb(), {
+    const cp = readCheckpoint(db.getStateDb(), { run: 'default',
       flow: String(flow.version),
       card: 'c1',
       station: 'work',
@@ -539,7 +539,7 @@ describe('drain wiring — past-lease worker is hard-killed (AC3)', () => {
 
     expect(fake.killed).toEqual([]); // lease-valid → never killed
     // Positive half: lease-valid means drained-to-checkpoint, not abandoned.
-    const cp = readCheckpoint(db.getStateDb(), {
+    const cp = readCheckpoint(db.getStateDb(), { run: 'default',
       flow: String(flow.version),
       card: 'c1',
       station: 'work',

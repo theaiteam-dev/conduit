@@ -238,6 +238,67 @@ migrate (version 1), says that no migration ran. The binary has no migration
 for that version, so start a new state DB by pointing `CONDUIT_STATE_DB` at a
 new file.
 
+### Upgrading to schema version 21
+
+Older versions stored the outbox record of every
+[effectful station](../SPEC.md#effectful-stations-rev-1-c3--side-effects-arent-pure) under
+the run id `default`, whatever run had acted
+([#9](https://github.com/theaiteam-dev/conduit/issues/9)). When two runs in one state
+database had a card with the same id at the same station and attempt, as the children of a
+fan-out often do, the second run skipped a command that the first had run, and was held at a
+model or agent station. From this version on, each run has its own records.
+
+**Before you upgrade,** let unfinished runs end if you can. Make a
+[backup](./backup.md). Stop every process that uses the state database, the listener and any
+`conduit run` or `resume`: an older process that is still running goes on writing records
+under `default`.
+
+**The upgrade gives an old record to a run only when one run alone can have made it.** That
+run has a card with the id, at the recorded attempt or a later one, and it did not start more
+than five minutes after the record was written. Every other record is set aside, with an
+empty run id. If an unfinished card may still act on a record that was set aside, it is held
+when it reaches the station and nothing is sent. The stop cause is `effect_unresolved`, and
+its message names the key and says that an older version did not record whose effect it was.
+Check in the system the station writes to whether this run's effect is there.
+
+One case cannot be seen: a run was deleted, its record stayed, and at the time of the
+upgrade another run's card was at the same station and attempt with its work begun. The
+record then goes to that other run, and its effect is skipped or held.
+
+**After the upgrade, find effects that were skipped before it.** This reads both databases
+and changes nothing. It lists the cards that finished a step for which another run has a record and their
+own run has none:
+
+<!-- skipped-effects-query: blackbox/outbox-two-runs.test.ts runs this block -->
+```sh
+bun -e '
+  const { Database } = require("bun:sqlite");
+  const db = new Database("/data/conduit.sqlite", { readonly: true });
+  db.query("ATTACH ? AS journal").run("/data/conduit.journal.sqlite");
+  console.table(db.query(`
+    WITH effect AS (
+      SELECT run_id, idempotency_key AS key, payload_json->>"$.flow" AS version, payload_json->>"$.card" AS card,
+             payload_json->>"$.station" AS station, payload_json->>"$.attempt" AS attempt
+      FROM outbox WHERE json_valid(payload_json) AND payload_json->>"$.flow" <> "egress")
+    SELECT log.run_id AS run, runs.flow, effect.key,
+           group_concat(DISTINCT CASE effect.run_id WHEN "" THEN "(not known)" ELSE effect.run_id END) AS recorded_for
+    FROM effect
+    JOIN journal.card_log log ON log.card_id = effect.card AND log.station = effect.station
+      AND log.attempt = effect.attempt AND log.kind = "entered_lane" AND log.reason_class IN ("forward", "rework")
+    LEFT JOIN runs ON runs.run_id = log.run_id
+    WHERE (runs.flow_version IS NULL OR runs.flow_version = CAST(effect.version AS INTEGER))
+      AND NOT EXISTS (SELECT 1 FROM effect own WHERE own.run_id = log.run_id
+        AND own.card = effect.card AND own.station = effect.station AND own.attempt = effect.attempt)
+    GROUP BY log.run_id, effect.key ORDER BY effect.key, log.run_id`).all());'
+```
+
+Where `recorded_for` names runs, the effect of `run` was skipped. The runs that are listed
+with `(not known)` for the same `key` share one record: one of them did have its effect, and
+the others did not. Two different flows with the same version, card id and station id are
+listed together, so look at `flow` as well. A card that was held at the station and went on
+later is not listed.
+Check the systems your flows publish to before you repeat anything.
+
 ### Backup and restore
 
 `conduit backup <folder>` copies both databases and the stored agent sessions while the

@@ -373,6 +373,6 @@ stations:
     // No dangling PENDING outbox row: the intent written before render/mount
     // was discarded rather than left for a future replay to escalate_hold on.
     const idempotencyKey = `1:entry:review_shard:0`;
-    expect(getIntentStatus(db!.getStateDb(), idempotencyKey)).toBe('none');
+    expect(getIntentStatus(db!.getStateDb(), idempotencyKey, 'default')).toBe('none');
   });
 });

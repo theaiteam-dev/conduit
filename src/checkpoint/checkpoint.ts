@@ -25,6 +25,7 @@ import { createHash } from 'node:crypto';
 import { Database } from 'bun:sqlite';
 import type { StationOutput } from '../types/kernel';
 import { DEFAULT_RUN_ID } from '../persistence/db';
+import { OUTBOX_UNRESOLVED_DDL } from '../persistence/outbox-owners';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -101,7 +102,9 @@ export type ResumeDecision =
 export type OutboxReconcile =
   | { action: 'fire' }
   | { action: 'skip' }
-  | { action: 'escalate_hold'; intent: Record<string, unknown> };
+  | { action: 'escalate_hold'; intent: Record<string, unknown> }
+  /** An older version recorded this effect without its run, so whose it is cannot be known (issue #9). */
+  | { action: 'escalate_hold'; intent: null };
 
 // ---------------------------------------------------------------------------
 // Internal row shapes (SQLite results)
@@ -258,6 +261,7 @@ export function ensureCheckpointSchema(db: Database): void {
       UNIQUE (run_id, idempotency_key)
     );
   `);
+  db.exec(OUTBOX_UNRESOLVED_DDL);
 
   // v5→v6 migration guard: detect old schema (missing run_id) and recreate.
   const tableExists = (name: string): boolean => {
@@ -648,6 +652,10 @@ export function getPendingIntentPayload(
  *     reconciler → 'not_landed'→ fire           (confirmed miss; safe to retry)
  *     reconciler → 'unknown'   → escalate_hold  (ambiguous; hold)
  *
+ * A key in `outbox_unresolved` comes before all of these: the upgrade to schema
+ * v21 could not tell whether this run had the effect (issue #9), so a person
+ * decides and nothing is sent.
+ *
  * The 'pending' path NEVER auto-commits and NEVER fires without reconciler
  * confirmation.  The database row is left unchanged so the next resume call
  * sees the same pending state and can try again with a different reconciler.
@@ -658,6 +666,10 @@ export function reconcileOnResume(
   run: string,
   reconciler?: Reconciler,
 ): OutboxReconcile {
+  if (db.prepare('SELECT 1 FROM outbox_unresolved WHERE run_id = ? AND idempotency_key = ?').get(run, idempotencyKey)) {
+    return { action: 'escalate_hold', intent: null };
+  }
+
   const row = db
     .prepare(
       `SELECT payload_json, delivered_at FROM outbox WHERE run_id = $run_id AND idempotency_key = $key`,

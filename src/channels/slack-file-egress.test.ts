@@ -64,7 +64,7 @@ import * as slackModule from './slack';
 type EgressSendFileFn = (
   db: ConduitDB,
   transport: SlackTransport,
-  req: { runId?: string; channel: string; filePath: string; keyPrefix: string; threadTs?: string; caption?: string },
+  req: { runId: string; channel: string; filePath: string; keyPrefix: string; threadTs?: string; caption?: string },
   reconciler?: Reconciler,
 ) => Promise<EgressResult>;
 
@@ -162,6 +162,7 @@ describe('egressSendFile — clean first delivery (AC1/FR-3)', () => {
     const { uploads, transport } = recordingFileTransport();
 
     const result = await egressSendFile(db!, transport, {
+      runId: 'default',
       channel: '#deliveries',
       filePath,
       keyPrefix: 'run1::c1::deliver::0::edited.jpg',
@@ -183,6 +184,7 @@ describe('egressSendFile — clean first delivery (AC1/FR-3)', () => {
     const { uploads, transport } = recordingFileTransport();
 
     await egressSendFile(db!, transport, {
+      runId: 'default',
       channel: '#deliveries',
       filePath,
       keyPrefix: 'run1::c1::deliver::0::edited.jpg',
@@ -205,12 +207,12 @@ describe('egressSendFile — committed intent skips on resume (AC2/FR-3)', () =>
     const keyPrefix = 'run1::c1::deliver::0::edited.jpg';
     const { uploads, transport } = recordingFileTransport();
 
-    const first = await egressSendFile(db!, transport, { channel: '#deliveries', filePath, keyPrefix });
+    const first = await egressSendFile(db!, transport, { runId: 'default', channel: '#deliveries', filePath, keyPrefix });
     expect(first.posted).toBe(true);
     expect(uploads).toHaveLength(1);
 
     // Simulated resume: identical prefix + unchanged bytes → same key → skip.
-    const second = await egressSendFile(db!, transport, { channel: '#deliveries', filePath, keyPrefix });
+    const second = await egressSendFile(db!, transport, { runId: 'default', channel: '#deliveries', filePath, keyPrefix });
     expect(second.posted).toBe(false);
     expect(uploads).toHaveLength(1); // NOT uploaded twice
   });
@@ -230,7 +232,7 @@ describe('egressSendFile — pending-on-resume reconciliation (AC3/FR-3)', () =>
     const { uploads, transport } = recordingFileTransport({ failFirst: true });
     let threw = false;
     try {
-      await egressSendFile(db!, transport, { channel: '#deliveries', filePath, keyPrefix });
+      await egressSendFile(db!, transport, { runId: 'default', channel: '#deliveries', filePath, keyPrefix });
     } catch {
       threw = true;
     }
@@ -247,7 +249,7 @@ describe('egressSendFile — pending-on-resume reconciliation (AC3/FR-3)', () =>
     const keyPrefix = 'run1::c1::deliver::0::edited.jpg';
     const { uploads, transport } = await crashLeavingPending(filePath, keyPrefix);
 
-    const result = await egressSendFile(db!, transport, { channel: '#deliveries', filePath, keyPrefix });
+    const result = await egressSendFile(db!, transport, { runId: 'default', channel: '#deliveries', filePath, keyPrefix });
 
     expect(result.posted).toBe(false);
     expect(result.escalatedToHold).toBe(true);
@@ -264,7 +266,7 @@ describe('egressSendFile — pending-on-resume reconciliation (AC3/FR-3)', () =>
     const result = await egressSendFile(
       db!,
       transport,
-      { channel: '#deliveries', filePath, keyPrefix },
+      { runId: 'default', channel: '#deliveries', filePath, keyPrefix },
       () => 'landed',
     );
 
@@ -280,7 +282,7 @@ describe('egressSendFile — pending-on-resume reconciliation (AC3/FR-3)', () =>
     const result = await egressSendFile(
       db!,
       transport,
-      { channel: '#deliveries', filePath, keyPrefix },
+      { runId: 'default', channel: '#deliveries', filePath, keyPrefix },
       () => 'not_landed',
     );
 
@@ -303,12 +305,12 @@ describe('egressSendFile — attempt+fingerprint idempotency key (AC4/FR-5)', ()
     const keyPrefix = 'run1::c1::deliver::0::edited.jpg';
     const { uploads, transport } = recordingFileTransport();
 
-    const first = await egressSendFile(db!, transport, { channel: '#deliveries', filePath, keyPrefix });
+    const first = await egressSendFile(db!, transport, { runId: 'default', channel: '#deliveries', filePath, keyPrefix });
     expect(first.posted).toBe(true);
 
     // Rework: the QC back-edge produced a NEW artifact at the same path, same prefix.
     writeFileSync(filePath, 'REWORKED-DIFFERENT-BYTES');
-    const second = await egressSendFile(db!, transport, { channel: '#deliveries', filePath, keyPrefix });
+    const second = await egressSendFile(db!, transport, { runId: 'default', channel: '#deliveries', filePath, keyPrefix });
 
     // Different content fingerprint → different key → a genuine re-delivery.
     expect(second.posted).toBe(true);
@@ -321,6 +323,7 @@ describe('egressSendFile — attempt+fingerprint idempotency key (AC4/FR-5)', ()
     const { uploads, transport } = recordingFileTransport();
 
     const attempt0 = await egressSendFile(db!, transport, {
+      runId: 'default',
       channel: '#deliveries',
       filePath,
       keyPrefix: 'run1::c1::deliver::0::edited.jpg',
@@ -329,6 +332,7 @@ describe('egressSendFile — attempt+fingerprint idempotency key (AC4/FR-5)', ()
 
     // A later execution attempt (rework) delivers the same bytes again.
     const attempt1 = await egressSendFile(db!, transport, {
+      runId: 'default',
       channel: '#deliveries',
       filePath,
       keyPrefix: 'run1::c1::deliver::1::edited.jpg',
@@ -403,6 +407,7 @@ describe('egressSendFile — missing/unreadable file (AC5/NFR-3)', () => {
     let caught: unknown;
     try {
       await egressSendFile(db!, transport, {
+        runId: 'default',
         channel: '#deliveries',
         filePath: missingPath,
         keyPrefix: 'run1::c1::deliver::0::missing.jpg',
@@ -432,6 +437,7 @@ describe('egressSendFile — missing/unreadable file (AC5/NFR-3)', () => {
     let caught: unknown;
     try {
       await egressSendFile(db!, transport, {
+        runId: 'default',
         channel: '#deliveries',
         filePath: emptyPath,
         keyPrefix: 'run1::c1::deliver::0::empty.jpg',
@@ -458,6 +464,7 @@ describe('egressSendFile — no file bytes in the outbox payload (AC6/NFR-2)', (
     const { transport } = recordingFileTransport();
 
     await egressSendFile(db!, transport, {
+      runId: 'default',
       channel: '#deliveries',
       filePath,
       keyPrefix: 'run1::c1::deliver::0::edited.jpg',
@@ -487,6 +494,7 @@ describe('egressSendFile — transport without uploadFile (WI-597 optional)', ()
     let caught: unknown;
     try {
       await egressSendFile(db!, textOnly, {
+        runId: 'default',
         channel: '#deliveries',
         filePath,
         keyPrefix: 'run1::c1::deliver::0::edited.jpg',
@@ -525,7 +533,7 @@ describe('egressSend — optional thread address rider (AC7/FR-7)', () => {
   it('forwards threadTs to transport.post when provided', async () => {
     const { posts, transport } = recordingPostTransport();
 
-    await egressSend(db!, transport, {
+    await egressSend(db!, transport, { runId: 'default',
       channel: '#content',
       text: 'delivered: edited.jpg',
       idempotencyKey: 'threaded-1',
@@ -539,7 +547,7 @@ describe('egressSend — optional thread address rider (AC7/FR-7)', () => {
   it('leaves threadTs undefined on transport.post for an unthreaded send (byte-identical no-regression)', async () => {
     const { posts, transport } = recordingPostTransport();
 
-    await egressSend(db!, transport, {
+    await egressSend(db!, transport, { runId: 'default',
       channel: '#content',
       text: 'delivered: edited.jpg',
       idempotencyKey: 'unthreaded-1',

@@ -13,6 +13,7 @@
 import { Database, type Statement } from 'bun:sqlite';
 import type { Card, Status } from '../types/kernel';
 import { withBusyRetry } from './busy-retry';
+import { assignOutboxOwners, OUTBOX_UNRESOLVED_DDL } from './outbox-owners';
 import { openReadOnly } from './read-only';
 import type { RateLimitWindow, UsageBreakdown } from '../worker/harness-adapter';
 import type { CardStopCause } from '../run/stop-cause';
@@ -84,7 +85,7 @@ export function parseColumn(cardId: string, column: string, raw: string): unknow
 // Schema version — stored as PRAGMA user_version on the state DB.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 20;
+export const SCHEMA_VERSION = 21;
 
 export const DEFAULT_RUN_ID = 'default';
 
@@ -2811,6 +2812,7 @@ class ConduitDBImpl implements ConduitDB {
       this.stateDb.prepare('DELETE FROM cards WHERE run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM station_outputs WHERE run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM outbox WHERE run_id = $r').run({ $r: runId });
+      this.stateDb.prepare('DELETE FROM outbox_unresolved WHERE run_id = $r').run({ $r: runId });
       // checkpoints lives in the state DB but is owned by the checkpoint layer
       // (ensureCheckpointSchema runs against stateDb), NOT by STATE_DDL — so a
       // state DB whose executor never ran has no checkpoints table yet. Guard
@@ -3485,11 +3487,19 @@ export function openConduitDB({
     );
   `);
 
+  // v21 (issue #9): the outbox keys of a run whose effects an older version did not record as its own.
+  stateDb.exec(OUTBOX_UNRESOLVED_DDL);
+
   if (user_version >= 2 && user_version < SCHEMA_VERSION) {
     // The only stamp on the migration ladder. Every migratable DB passes through this branch, and stamping in an
     // earlier branch would mark the DB current before the later migrations ran, so an interrupted upgrade would
-    // never be retried.
-    stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    // never be retried. The v21 rows change in the same transaction as the stamp, and the version is read again
+    // under the write lock: a second process must not take the rows this one has moved for old ones.
+    withBusyRetry(() => stateDb.transaction(() => {
+      const now = stateDb.query('PRAGMA user_version').get() as { user_version: number };
+      if (now.user_version < 21 && ['outbox', 'cards', 'runs'].every(tableExists)) assignOutboxOwners(stateDb);
+      stateDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    }).immediate());
   }
 
   // v14. Install these on both new and upgraded databases. A hold must

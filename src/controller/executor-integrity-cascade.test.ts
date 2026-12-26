@@ -312,11 +312,11 @@ describe('cascade invalidation — stale upstream stamp (SPEC §5)', () => {
     // a STALE binding stamp on A (e.g. its model/prompt changed since). B's
     // checkpoint consumes A's output (mid.json), so the cascade must drop it.
     const flowKey = String(flow.version);
-    writeCheckpoint(stateDb, { flow: flowKey, card: 'c', station: 'a', attempt: 0 }, {
+    writeCheckpoint(stateDb, { run: 'default', flow: flowKey, card: 'c', station: 'a', attempt: 0 }, {
       stamp: 'STALE-STAMP-A',
       output: { payload: { idea: 'old A' }, findings_hash: 'h', cost: { inputTokens: 0, outputTokens: 0, costUsd: 0 } } as never,
     });
-    writeCheckpoint(stateDb, { flow: flowKey, card: 'c', station: 'b', attempt: 0 }, {
+    writeCheckpoint(stateDb, { run: 'default', flow: flowKey, card: 'c', station: 'b', attempt: 0 }, {
       stamp: 'PRIOR-STAMP-B',
       output: { payload: { idea: 'old B' }, findings_hash: 'h', cost: { inputTokens: 0, outputTokens: 0, costUsd: 0 } } as never,
     });
