@@ -36,6 +36,8 @@ export interface DeterministicCommand {
 /** The positive allowlist config for the Law-lite hook. */
 export interface LawLiteConfig {
   allowlist: readonly string[];
+  /** The station the command belongs to. Only used to name it in a refusal. */
+  station?: string;
   cwd?: string;
   /**
    * Optional wall-clock timeout in MILLISECONDS (pre-launch punch-list #8).
@@ -102,7 +104,8 @@ export interface DeterministicResult {
  * Positive character-class allowlist (poka-yoke — same philosophy as the
  * executable allowlist). A token is safe ONLY if every character is inside this
  * conservative safe set; anything outside it is treated as a shell metacharacter
- * and refused.
+ * and refused. The flow loader applies the same set through
+ * unsafeCommandTokens, so a bad argument is refused before any station runs.
  *
  * Safe set: ASCII letters, digits, and  _ . / : = @ , + -
  *
@@ -113,11 +116,46 @@ export interface DeterministicResult {
  *
  * The empty string is safe (a zero-length token has no unsafe character).
  */
-const SAFE_ARG_RE = /^[A-Za-z0-9_./:=@,+-]*$/;
+const SAFE_CHAR_RE = /^[A-Za-z0-9_./:=@,+-]$/;
 
-function containsShellMetacharacter(s: string): boolean {
-  // Any token containing a character outside the safe set is rejected.
-  return !SAFE_ARG_RE.test(s);
+/** SAFE_CHAR_RE in words, for messages. */
+const SAFE_CHARS_TEXT = 'letters, digits and _ . / : = @ , + -';
+
+/** A command name or argument that holds characters outside the safe set. */
+export interface UnsafeCommandToken {
+  /** `command`, or `args[<index>]`. */
+  position: string;
+  value: string;
+  /** Each disallowed character once, in order of appearance. */
+  characters: string[];
+}
+
+/**
+ * The one character rule for a deterministic command: every token of the
+ * command that breaks it. The loader (UNSAFE_COMMAND_ARG) and
+ * checkCommandAllowed both call this, so they cannot disagree.
+ */
+export function unsafeCommandTokens(cmd: DeterministicCommand): UnsafeCommandToken[] {
+  return [cmd.command, ...cmd.args].flatMap((value, i) => {
+    const characters = [...new Set(value)].filter((c) => !SAFE_CHAR_RE.test(c));
+    return characters.length === 0 ? [] : [{ position: i === 0 ? 'command' : `args[${i - 1}]`, value, characters }];
+  });
+}
+
+/** JSON-quote a string, escaping every control, format and non-ASCII space character too. */
+function quoteVisible(s: string): string {
+  return JSON.stringify(s).replace(/(?! )[\p{C}\p{Z}]/gu, (c) =>
+    c.split('').map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''),
+  );
+}
+
+/** Name the token, its value and the characters it may not have. */
+export function describeUnsafeToken({ position, value, characters }: UnsafeCommandToken): string {
+  const shown = characters.map((c) => (c === '"' || c === '\\' ? `'${c}'` : `'${quoteVisible(c).slice(1, -1)}'`));
+  return (
+    `${position} ${quoteVisible(value)} contains characters a command argument may not have: ` +
+    `${shown.join(', ')}. Allowed: ${SAFE_CHARS_TEXT}`
+  );
 }
 
 /**
@@ -134,11 +172,8 @@ export function checkCommandAllowed(
   config: LawLiteConfig,
 ): LawLiteVerdict {
   // Guard 1 — metacharacter check (command name + every arg).
-  const tokensToScan = [cmd.command, ...cmd.args];
-  for (const token of tokensToScan) {
-    if (containsShellMetacharacter(token)) {
-      return { allowed: false, reason: 'shell_metacharacter' };
-    }
+  if (unsafeCommandTokens(cmd).length > 0) {
+    return { allowed: false, reason: 'shell_metacharacter' };
   }
 
   // Guard 2 — positive allowlist check.
@@ -218,9 +253,9 @@ export async function runDeterministic(
 ): Promise<DeterministicResult> {
   const verdict = checkCommandAllowed(cmd, config);
   if (!verdict.allowed) {
-    throw new Error(
-      `Law-lite: command refused (${verdict.reason}): ${JSON.stringify(cmd.command)}`,
-    );
+    const station = config.station !== undefined ? ` in station '${config.station}'` : '';
+    const unsafe = unsafeCommandTokens(cmd).map((token) => `; ${describeUnsafeToken(token)}`).join('');
+    throw new Error(`Law-lite: command refused (${verdict.reason})${station}: ${quoteVisible(cmd.command)}${unsafe}`);
   }
 
   // Punch-list #8: an optional wall-clock timeout. A timeout <= 0 or absent

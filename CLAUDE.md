@@ -85,7 +85,7 @@ Rework is bounded by **four independent guards**: per-card, **per-gate** rework 
 
 Because Conduit runs its own runtime with no provider safety net, the Law is the **only guardrail**:
 - Path ownership — writes ⊆ card's `owned_paths`, symlink-resolved
-- Bash positive allowlist: only listed executables. Deterministic stations allow no shell metacharacters; the harness per-call gate reads the command with a fail-closed shell lexer that also accepts literal quoting and `|` between allowlisted programs, and refuses separators, redirects and expansions
+- Bash positive allowlist: only listed executables. Deterministic stations allow no shell metacharacters, checked when the flow loads and again at the spawn by one function (`unsafeCommandTokens`); the harness per-call gate reads the command with a fail-closed shell lexer that also accepts literal quoting and `|` between allowlisted programs, and refuses separators, redirects and expansions
 - Default-deny network egress is required for content workers. Enforcement is pending (#173). Setting `security.network_egress: deny` only produces a warning.
 
 The Law applies to `harness` stations only (enforced pre-execution by the per-call gate on `canGatePerCall` adapters, except that on `agent-sdk` another `PreToolUse` hook's `updatedInput` can replace an approved input, which the adapter detects only after the call runs and holds as `input_rewritten`; egress denial, #173, and serial-call write confinement, #174, are not yet enforced). It is load-bearing; hooks must have unit tests. A disabled hook is how a flow learns to `rm -rf` the wrong directory.

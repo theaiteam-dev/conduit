@@ -20,6 +20,9 @@
  *   9.  UNKNOWN_NEXT_TARGET — next names a non-station, non-terminal
  *   10. MISSING_DETERMINISTIC_COMMAND — deterministic station has no command
  *   11. COMMAND_NOT_ALLOWLISTED — command absent from security.bash.allow
+ *   11a. UNSAFE_COMMAND_ARG — a deterministic command or argument has a character
+ *        the spawn check refuses; INVALID_COMMAND_ARG — it is not a string (#229).
+ *        Unlike 9-16, checked whether or not the station declares `next`.
  *   12. MISSING_PROMPT_TEMPLATE — model station has no prompt_file
  *   13. MISSING_PROMPT_VERSION — model station has no prompt_version
  *   14. Prompt file not on disk (worker and gate-critic), named in error
@@ -52,6 +55,7 @@ import { validateTokenWeights } from '../control/token-weights';
 import { FEEDBACK_INPUT } from './render';
 import { harnessOutputInputOverlap } from './resolve-output';
 import { SERVICE_NAME } from '../worker/harness-config';
+import { describeUnsafeToken, unsafeCommandTokens } from '../worker/deterministic';
 import { RUN_AS_NAME_RE, SWITCH_CAPS_KEEP } from '../worker/run-as';
 import { flowHarnesses } from './station-harnesses';
 import { resolveSkill, type ResolveSkillResult } from '../skills/resolve';
@@ -771,6 +775,39 @@ function keyHint(key: string, block: KeyBlock, stationPath?: string): string {
 
 function isMapping(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Issue #229: a deterministic station's command and arguments are fixed text,
+ * so what the spawn check would refuse is refused here, by the same function.
+ * A YAML number, boolean or null is an error rather than a conversion: the
+ * parsed value no longer has the author's text (`1.50` is 1.5, `007` is 7).
+ */
+function validateCommandArgs(station: RawStation): FlowValidationError[] {
+  const command: unknown = station.worker?.command;
+  const args: unknown = station.worker?.args ?? [];
+  const name = `station '${station.id}'`;
+  const errors: FlowValidationError[] = [];
+  const invalid = (what: string): void => {
+    errors.push({ code: 'INVALID_COMMAND_ARG', message: `${name} ${what}` });
+  };
+  // A stand-in for a token that is not text, so positions stay right and one
+  // bad entry does not hide the others. A missing command is reported elsewhere.
+  const text = (value: unknown, position: string): string => {
+    if (typeof value === 'string') return value;
+    const type = value === null ? 'null' : Array.isArray(value) ? 'a list' : typeof value === 'object' ? 'a mapping' : `a ${typeof value}`;
+    invalid(`${position} must be a string, but YAML reads it as ${type}. Put the value in quotes`);
+    return '';
+  };
+  if (!Array.isArray(args)) invalid('args must be a list of strings');
+  const cmd = {
+    command: command === undefined || command === null ? '' : text(command, 'command'),
+    args: Array.isArray(args) ? args.map((arg, i) => text(arg, `args[${i}]`)) : [],
+  };
+  for (const token of unsafeCommandTokens(cmd)) {
+    errors.push({ code: 'UNSAFE_COMMAND_ARG', message: `${name} ${describeUnsafeToken(token)}` });
+  }
+  return errors;
 }
 
 function validateKeys(yaml: RawYaml, errors: FlowValidationError[]): void {
@@ -1757,6 +1794,12 @@ function collectErrors(
   // and therefore skip these validations (preserves pre-WI-351 fixture compatibility).
   const bashAllowList = yaml.security?.bash?.allow;
 
+  // 11a. Runs for every deterministic station, with or without `next`: the
+  // spawn check refuses the same command on both.
+  for (const station of stations) {
+    if (resolveStationKind(station) === 'deterministic') errors.push(...validateCommandArgs(station));
+  }
+
   for (const station of stations) {
     if (station.next === undefined) continue;
 
@@ -1784,7 +1827,12 @@ function collectErrors(
             `Station '${station.id}' is kind=deterministic but has no worker.command ` +
             `(required before any spawn)`,
         });
-      } else if (bashAllowList !== undefined && !bashAllowList.includes(command)) {
+      } else if (
+        bashAllowList !== undefined &&
+        !bashAllowList.includes(command) &&
+        // Allowlisting a command that 11a refuses would not make it run.
+        validateCommandArgs({ ...station, worker: { command } }).length === 0
+      ) {
         // 11. COMMAND_NOT_ALLOWLISTED ────────────────────────────────────────
         errors.push({
           code: 'COMMAND_NOT_ALLOWLISTED',

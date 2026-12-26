@@ -149,6 +149,21 @@ describe('checkCommandAllowed — Law-lite hook (AC2)', () => {
   });
 });
 
+describe('runDeterministic refusal message (issue #229)', () => {
+  it('names the station and every bad argument', async () => {
+    const run = runDeterministic({ command: 'bun', args: ['ok', 'a b*', 'c\nd'] }, { allowlist: ['bun'], station: 'render' });
+    const error = await run.then(() => undefined, (e: Error) => e);
+    expect(error?.message).toStartWith("Law-lite: command refused (shell_metacharacter) in station 'render': \"bun\"; args[1] \"a b*\"");
+    expect(error?.message).toContain("' ', '*'");
+    expect(error?.message).toContain('args[2] "c\\nd"');
+  });
+
+  it('names the station when the command is not allowlisted', async () => {
+    await expect(runDeterministic({ command: 'rm', args: [] }, { allowlist: ['bun'], station: 'render' }))
+      .rejects.toThrow("Law-lite: command refused (not_allowlisted) in station 'render': \"rm\"");
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Pre-launch punch-list #8 — per-station timeout_seconds for deterministic
 // workers. A hung command is an *active* worker, so the liveness watchdog never

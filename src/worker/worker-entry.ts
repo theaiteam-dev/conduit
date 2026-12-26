@@ -95,6 +95,7 @@ function makeRunStation(
       { command: station.command, args: station.args ?? [] },
       {
         allowlist,
+        station: start.station,
         cwd: projectRoot,
         timeoutMs,
         env: deterministicCardEnv(start.reworkCount ?? 0, start.attempt),
