@@ -123,7 +123,7 @@ describe('conduit reply — valid reply records the selection (AC1)', () => {
 
     expect(code).toBe(0);
     // Durably recorded via applyHitlReply's journal-span store — resume reads this.
-    expect(getRecordedHitlSelection(db, 'card-1')).toBe('variant-b');
+    expect(getRecordedHitlSelection(db, 'card-1', DEFAULT_RUN_ID)).toBe('variant-b');
     // applyHitlReply was the mechanism: it transitions the held card held → ready.
     expect(db.getCard(DEFAULT_RUN_ID, 'card-1')?.status).toBe('ready');
   });
@@ -137,7 +137,7 @@ describe('conduit reply — valid reply records the selection (AC1)', () => {
     );
 
     expect(code).toBe(0);
-    expect(getRecordedHitlSelection(db, 'card-2')).toBe('option 3: the bold cut');
+    expect(getRecordedHitlSelection(db, 'card-2', DEFAULT_RUN_ID)).toBe('option 3: the bold cut');
   });
 });
 
@@ -156,7 +156,7 @@ describe('conduit reply — no matching held card (AC2)', () => {
     expect(code).not.toBe(0);
     expect(io.errors.join('\n')).toMatch(/no matching held card/i);
     // Records nothing.
-    expect(getRecordedHitlSelection(db, 'ghost')).toBeNull();
+    expect(getRecordedHitlSelection(db, 'ghost', DEFAULT_RUN_ID)).toBeNull();
   });
 
   it('refuses (no matching held card) when the card exists but is NOT held, leaving it untouched', async () => {
@@ -181,7 +181,7 @@ describe('conduit reply — no matching held card (AC2)', () => {
     expect(code).not.toBe(0);
     expect(io.errors.join('\n')).toMatch(/no matching held card/i);
     // Nothing recorded and the card's status is unchanged (no partial mutation).
-    expect(getRecordedHitlSelection(db, 'ready-card')).toBeNull();
+    expect(getRecordedHitlSelection(db, 'ready-card', DEFAULT_RUN_ID)).toBeNull();
     expect(db.getCard(DEFAULT_RUN_ID, 'ready-card')?.status).toBe('ready');
   });
 });
@@ -210,7 +210,7 @@ describe('conduit reply — unparseable correlation id (AC3)', () => {
     expect(errText).toMatch(/invalid|validation|malformed|unparseable|correlation/i);
     expect(errText).not.toMatch(/no matching held card/i);
     // Records nothing anywhere; the unrelated held card is untouched.
-    expect(getRecordedHitlSelection(db, 'card-1')).toBeNull();
+    expect(getRecordedHitlSelection(db, 'card-1', DEFAULT_RUN_ID)).toBeNull();
     expect(db.getCard(DEFAULT_RUN_ID, 'card-1')?.status).toBe('held');
   });
 });
@@ -231,7 +231,7 @@ describe('conduit reply — selection / flag validation (AC4)', () => {
     expect(code).not.toBe(0);
     expect(io.errors.join('\n')).toMatch(/selection/i);
     // Validation happens BEFORE any side effect: nothing recorded, card still held.
-    expect(getRecordedHitlSelection(db, 'card-1')).toBeNull();
+    expect(getRecordedHitlSelection(db, 'card-1', DEFAULT_RUN_ID)).toBeNull();
     expect(db.getCard(DEFAULT_RUN_ID, 'card-1')?.status).toBe('held');
   });
 
@@ -244,7 +244,7 @@ describe('conduit reply — selection / flag validation (AC4)', () => {
     const code = await cmdReply(argv, makeDeps(db, io));
 
     expect(code).not.toBe(0);
-    expect(getRecordedHitlSelection(db, 'card-1')).toBeNull();
+    expect(getRecordedHitlSelection(db, 'card-1', DEFAULT_RUN_ID)).toBeNull();
     expect(db.getCard(DEFAULT_RUN_ID, 'card-1')?.status).toBe('held');
   });
 });
@@ -278,7 +278,7 @@ describe('conduit reply — recorded selection is durable across process exit (A
       // ── "Process B": a brand-new DB connection on the same files reads it back. ──
       const dbB = openConduitDB({ stateDbPath, journalDbPath });
       try {
-        expect(getRecordedHitlSelection(dbB, 'card-1')).toBe('variant-b');
+        expect(getRecordedHitlSelection(dbB, 'card-1', DEFAULT_RUN_ID)).toBe('variant-b');
       } finally {
         dbB.close();
       }
@@ -363,7 +363,7 @@ describe('conduit reply — wired into the main() command switch (AC6)', () => {
     // The switch recognised 'reply' — it did NOT fall through to the default arm.
     expect(io.errors.join('\n')).not.toMatch(/unknown command/i);
     // And the full path actually recorded the selection.
-    expect(getRecordedHitlSelection(db, 'card-1')).toBe('variant-b');
+    expect(getRecordedHitlSelection(db, 'card-1', DEFAULT_RUN_ID)).toBe('variant-b');
   });
 
   it('returns the refusal exit code through main() for an unknown correlation id', async () => {

@@ -1002,6 +1002,14 @@ Replies arrive over the channel: Socket Mode `interactive` envelopes
 shortlist index, an exact label, or `= Free Form Name` as an explicit human
 override); a confirmed reply spawns `conduit resume` for the parked run.
 
+**An answer counts only for the question it answers.** A question is named by run, card,
+station and attempt: its correlation ID is `hitl::<run>::<card>::<station>::<attempt>`. A
+card with two rank stations is asked at each one, and a card that rework brings back to a
+rank station is asked again. An answer to another question changes nothing: the card goes
+on waiting, with no new message and the same deadline. An answer or a timeout moves only a
+card that is held for its question (stop cause `awaiting_human`). A card held at a rank
+station for another cause stays held.
+
 **HITL over a channel = the `hold` lane wired to a channel.** The outbound message carries
 a **correlation ID** (card/asset id). The human's reaction (emoji, button, reply) arrives
 asynchronously, is mapped back to the card, and is injected as the selection / managerial

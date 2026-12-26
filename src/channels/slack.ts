@@ -472,8 +472,7 @@ function extractCardId(correlationId: string): string | null {
  *
  * The postHitlHold correlation id (`hitl::<cardId>::<nonce>`) carries NO run id,
  * so the run must be supplied explicitly. `runId` defaults to DEFAULT_RUN_ID for
- * back-compat with any caller that predates run namespacing, matching the
- * optional-runId pattern of getRecordedHitlSelection. (The executor's rank/HITL
+ * back-compat with any caller that predates run namespacing. (The executor's rank/HITL
  * form leads with runId — `hitl::<runId>::<cardId>::<stationId>::<attempt>` — so
  * its id is already run-unique; the run is still passed here explicitly.) EVERY
  * card read, UPDATE, and journal span
@@ -519,53 +518,15 @@ export function applyHitlReply(
 }
 
 /**
- * Read back the most recent HITL selection durably recorded for a card (durable HITL-selection work).
- * Returns null when no selection has been recorded.
- *
- * When `runId` is provided, the query is scoped to that run so cross-run
- * selections from a previous run of the same card do not bleed through.
- * Callers that predate run namespacing may omit `runId`; the unscoped
- * `getJournalSpans` is used as a backward-compatible fallback.
+ * Read back the most recent HITL selection a run recorded for a card, whatever
+ * question it answered. Returns null when there is none. The executor asks
+ * `currentAnswer` (controller/rank-question.ts) instead: an answer moves a card
+ * only when it answers the card's current question (issue #261).
  */
-export function getRecordedHitlSelection(db: ConduitDB, cardId: string, runId?: string): string | null {
-  const spans = runId !== undefined
-    ? db.getJournalSpansForRun(runId, cardId)
-    : db.getJournalSpans(cardId);
-  for (let i = spans.length - 1; i >= 0; i--) {
-    const span = spans[i]!;
-    if (span.name === 'hitl.selection' && typeof span.attributes.selection === 'string') {
-      return span.attributes.selection as string;
-    }
-  }
-  return null;
-}
-
-/**
- * Like getRecordedHitlSelection, but returns the full recorded detail —
- * the selection plus the correlation id it answered (the original HITL reply-and-resume work). The rank
- * station's resume path writes this into the flow-facing `selection_out`
- * artifact so downstream stations can consume the pick without touching the
- * journal. Returns null when no selection has been recorded.
- */
-export function getRecordedHitlSelectionDetail(
-  db: ConduitDB,
-  cardId: string,
-  runId?: string,
-): { selection: string; correlationId: string | null } | null {
-  const spans = runId !== undefined
-    ? db.getJournalSpansForRun(runId, cardId)
-    : db.getJournalSpans(cardId);
-  for (let i = spans.length - 1; i >= 0; i--) {
-    const span = spans[i]!;
-    if (span.name === 'hitl.selection' && typeof span.attributes.selection === 'string') {
-      const correlation = span.attributes.correlation_id;
-      return {
-        selection: span.attributes.selection as string,
-        correlationId: typeof correlation === 'string' ? correlation : null,
-      };
-    }
-  }
-  return null;
+export function getRecordedHitlSelection(db: ConduitDB, cardId: string, runId: string): string | null {
+  const span = db.getJournalSpansForRun(runId, cardId).findLast((s) =>
+    s.name === 'hitl.selection' && typeof s.attributes.selection === 'string');
+  return span ? (span.attributes.selection as string) : null;
 }
 
 // ---------------------------------------------------------------------------

@@ -33,8 +33,8 @@
  *
  * TEST SEAMS (same as WI-398): the model boundary is a deterministic stub
  * adapter; the Slack network is observed via a mocked createSlackTransport
- * (postSpy = the real .post); getRecordedHitlSelection is mocked to inject the
- * human pick on resume. The loader, FSM, fan-out/fan-in, rank check, and outbox
+ * (postSpy = the real .post); the human pick goes in through the real
+ * applyHitlReply. The loader, FSM, fan-out/fan-in, rank check, and outbox
  * all run for REAL.
  */
 import { describe, it, expect, beforeEach, afterEach, afterAll, mock } from 'bun:test';
@@ -50,19 +50,17 @@ import { ensureCheckpointSchema } from '../checkpoint/checkpoint';
 import { loadFlow, type LoadFlowResult } from '../flow/load';
 import { runExecutor } from '../controller/executor';
 
-// ── slack.ts seam: observe transport.post; control the recorded selection ──
+// ── slack.ts seam: observe transport.post ──
 import * as slackNs from '../channels/slack';
+import { applyHitlReply } from '../channels/slack';
 const realSlack: Record<string, unknown> = { ...slackNs };
 const postSpy = mock(async (_req: { channel: string; text: string; correlationId?: string }) => ({
   ts: 'ts-branching-1',
 }));
 const createSlackTransportMock = mock((_config: { botToken: string }) => ({ post: postSpy }));
-let recordedSelection: string | null = null;
-const getRecordedHitlSelectionMock = mock((_db: unknown, _cardId: string) => recordedSelection);
 mock.module('../channels/slack', () => ({
   ...realSlack,
   createSlackTransport: createSlackTransportMock,
-  getRecordedHitlSelection: getRecordedHitlSelectionMock,
 }));
 afterAll(() => {
   mock.module('../channels/slack', () => realSlack);
@@ -178,10 +176,8 @@ let db: ConduitDB | null;
 beforeEach(() => {
   workspace = mkdtempSync(join(tmpdir(), 'conduit-branching-'));
   db = null;
-  recordedSelection = null;
   postSpy.mockClear();
   createSlackTransportMock.mockClear();
-  getRecordedHitlSelectionMock.mockClear();
 });
 
 afterEach(() => {
@@ -208,6 +204,12 @@ async function drive(flow: FlowConfig): Promise<void> {
     io: { out: () => {}, err: () => {} },
     projectRoot: workspace,
   } as RunEngineArgs);
+}
+
+/** A person answers the parent's question, as `conduit reply` does. */
+function answer(flow: FlowConfig, selection: string): void {
+  const question = `hitl::${DEFAULT_RUN_ID}::${PARENT_ID}::${rankStationId(flow)}::0`;
+  expect(applyHitlReply(db!, question, selection).resumed).toBe(true);
 }
 
 function childCards(database: ConduitDB, parentId: string): Array<{ id: string; owned_paths: string[] }> {
@@ -298,7 +300,6 @@ describe('branching example — fans out and holds at the rank station (WI-399 A
       rework_count: 0,
     });
 
-    recordedSelection = null; // no human pick yet
     await drive(flow);
 
     // Fanned out into exactly the declared number of child cards…
@@ -322,8 +323,7 @@ describe('branching example — fans out and holds at the rank station (WI-399 A
 });
 
 // ===========================================================================
-// AC4 — after a human selection is injected (conduit reply / getRecordedHitl-
-//        Selection), resuming delivers the selected variant to the post-rank
+// AC4 — after a human selection is injected (conduit reply), resuming delivers the selected variant to the post-rank
 //        terminal.
 // ===========================================================================
 
@@ -346,16 +346,13 @@ describe('branching example — resume after selection delivers to terminal (WI-
     });
 
     // Run to the HITL hold.
-    recordedSelection = null;
     await drive(flow);
     expect(db.getCard(DEFAULT_RUN_ID, PARENT_ID)?.status).toBe('held'); // precondition
 
     // A human records a selection (via conduit reply / WI-394), then resume.
-    recordedSelection = 'v2';
+    answer(flow, 'v2');
     await drive(flow);
 
-    // The recorded selection was consulted and the card reached a terminal lane.
-    expect(getRecordedHitlSelectionMock).toHaveBeenCalled();
     const parent = db.getCard(DEFAULT_RUN_ID, PARENT_ID);
     expect(parent?.status).not.toBe('held');
     expect(parent?.lane).toBe('done');
@@ -386,8 +383,8 @@ describe('branching example — running it modifies no kernel source (WI-399 AC5
       owned_paths: ['plan.json'],
       rework_count: 0,
     });
-    recordedSelection = 'v2';
     await drive(flow); // hold
+    answer(flow, 'v2');
     await drive(flow); // resume → deliver
 
     const after = recursiveFileSizes(SRC_DIR);

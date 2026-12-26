@@ -278,6 +278,21 @@ historical context, not public releases or public repository history.
 
 ### Fixed
 
+- **A second approval in one card could be skipped**
+  ([#261](https://github.com/theaiteam-dev/conduit/issues/261)). A rank station took
+  the last answer its card had received, even when it answered another question. A
+  card with a second rank station, or one that rework sent back to its rank station,
+  passed with the first answer, and nobody was asked. An answer now counts only for
+  the run, card, station and attempt that asked. In a past case, the answer the
+  station used (`selection_out`, or the journal's `hitl.selection`) has a
+  `correlation_id` that names another station or attempt. The
+  [installation notes](./docs/installation.md#approvals-that-an-older-version-skipped)
+  have a read-only query that finds them.
+- A run that waited at a rank station could release a held card with the same id in
+  the run `default`, and a card held at a rank station for another cause, such as
+  `effect_unresolved`, could be released by an old answer or ended by the timeout. A
+  second question's timeout now runs, from its own start
+  ([#261](https://github.com/theaiteam-dev/conduit/issues/261)).
 - Two runs in one state database no longer share the outbox record of an
   effectful station ([#9](https://github.com/theaiteam-dev/conduit/issues/9)).
   When both had a card with the same id at the same station and attempt, as the

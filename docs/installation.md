@@ -299,6 +299,39 @@ listed together, so look at `flow` as well. A card that was held at the station 
 later is not listed.
 Check the systems your flows publish to before you repeat anything.
 
+### Approvals that an older version skipped
+
+In older versions a [rank station](../SPEC.md#4a-channels--the-flows-edges-triggers-hitl-delivery)
+took the last answer its card had received in the run, even one to a different question
+([#261](https://github.com/theaiteam-dev/conduit/issues/261)). A card with two rank
+stations, or one that rework sent back to its rank station, could pass the second question
+with the first answer, and nobody was asked. If your flows do this, look for past cases. The
+query below only reads. Put the ids of your rank stations in its `IN` list. It lists each
+time an answered card passed one of them with no answer to that station's question and no
+timeout:
+
+<!-- skipped-questions-query: blackbox/rank-answers.test.ts runs this block -->
+```sh
+bun -e '
+  const { Database } = require("bun:sqlite");
+  const db = new Database("/data/conduit.journal.sqlite", { readonly: true });
+  console.table(db.query(`
+    SELECT log.run_id AS run, log.card_id AS card, log.station, log.attempt
+    FROM card_log log
+    WHERE log.kind = "entered_lane" AND log.reason_class = "forward" AND log.station IN ("pick", "pick2")
+      AND EXISTS (SELECT 1 FROM journal any_answer WHERE any_answer.run_id = log.run_id
+        AND any_answer.card_id = log.card_id AND any_answer.name = "hitl.selection")
+      AND NOT EXISTS (SELECT 1 FROM journal own WHERE own.run_id = log.run_id AND own.card_id = log.card_id AND (
+        (own.name = "hitl.timeout" AND own.station = log.station AND own.attempt = log.attempt)
+        OR (own.name = "hitl.selection" AND own.attributes_json->>"$.correlation_id" IN (
+          "hitl::" || log.run_id || "::" || log.card_id || "::" || log.station || "::" || log.attempt,
+          "hitl::" || log.card_id || "::" || log.station || "::" || log.attempt))))
+    ORDER BY log.id`).all());'
+```
+
+A row means that nobody approved that step. The file named in the station's
+`selection_out` then holds a `correlation_id` that names the other question.
+
 ### Backup and restore
 
 `conduit backup <folder>` copies both databases and the stored agent sessions while the

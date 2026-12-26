@@ -45,6 +45,10 @@ user or CI consumer actually sees, not internal implementation details.
   history and usage stay the same, a resume is refused and a new pass works,
   `confirm` decides per run, links are not followed, and the listener cleans once
   a day and alerts once when the folders stay over `max_size_gb`.
+- `rank-answers.test.ts` answers rank stations with `conduit reply` against a
+  local Slack stand-in (#261): two questions in one card are both asked and each
+  gets its own answer, a waiting run leaves an answered card of another run held,
+  and the query of the installation notes names an approval that was skipped.
 - `outbox-two-runs.test.ts` runs a fan-out twice against one state database
   (#9): each run publishes once, a resume repeats nothing, and a deleted run
   can start again. A database from before the fix is upgraded without a second
