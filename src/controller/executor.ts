@@ -1863,9 +1863,8 @@ function awaitingHumanCards(stateDb: Database, runId: string): string[] | null {
   const accounted = new Set(held.map((c) => c.id));
   for (let size = 0; size !== accounted.size; ) {
     size = accounted.size;
-    for (const parent of open) {
-      if (parent.status === 'awaiting_children' && open.some((c) => c.parent_id === parent.id && accounted.has(c.id))) accounted.add(parent.id);
-    }
+    const parents = new Set(open.filter((c) => accounted.has(c.id)).map((c) => c.parent_id));
+    for (const c of open) if (c.status === 'awaiting_children' && parents.has(c.id)) accounted.add(c.id);
   }
   return accounted.size === open.length ? held.map((c) => c.id) : null;
 }
@@ -5015,7 +5014,6 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
               ...overlapAttrs,
               rate_limit_release_at: releaseAt,
               rate_limit_reset_reported: resetAtMs ?? null,
-              cause: harnessStopCause(invokeErr, harnessAdapter.name, timeoutMs, idleTimeoutMs),
               ...rateLimitAttributes((invokeErr as { rateLimit?: RateLimitSnapshot }).rateLimit),
             },
           });

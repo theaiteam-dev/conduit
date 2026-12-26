@@ -313,7 +313,8 @@ const CASES: { [C in Exclude<CardStopCode, 'service_binding_exposed'>]: () => Pr
     });
     // Every parked attempt keeps its own cause, though none of them scrapped the card.
     expect(spanCauses('work.harness')).toHaveLength(12);
-    expect(spanCauses('work.harness')[0]).toMatchObject({ code: 'invoke_failed', detail: { adapter_code: 'harness-rate-limited' } });
+    // A park is not a failed attempt, so its span carries no cause.
+    expect(spanCauses('work.harness')[0]).toBeUndefined();
     return { parks: 12 };
   },
   effect_unresolved: async () => {

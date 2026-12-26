@@ -2239,9 +2239,14 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
         // Taking the lease cleared the last cause, and this is why the run goes no further.
         const spent = `earlier work has spent the run token budget (${runMaxTokens})`;
         const stop = runStop('budget_exceeded', { budget: 'tokens', limit: runMaxTokens, used: runMaxTokens - passBudgetMaxTokens }, spent);
-        withBusyRetry(() => deps.db.getStateDb()
-          .query('UPDATE runs SET stop_cause_json = ? WHERE run_id = ? AND holder_pid = ?')
-          .run(JSON.stringify(stop), runId, process.pid));
+        try {
+          withBusyRetry(() => deps.db.getStateDb()
+            .query('UPDATE runs SET stop_cause_json = ? WHERE run_id = ? AND holder_pid = ?')
+            .run(JSON.stringify(stop), runId, process.pid));
+        } catch (recordErr) {
+          // The refusal and the lease release must not depend on this write.
+          deps.io.err(`resume: could not record why run ${JSON.stringify(runId)} stopped: ${String(recordErr)}`);
+        }
         releaseRunLease(deps.db, runId, process.pid);
         refuse(deps, 'pass_refused', `error: refusing to resume run ${JSON.stringify(runId)}: ${spent}`);
         if (scopedRunId !== undefined) return 1;

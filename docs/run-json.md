@@ -126,7 +126,7 @@ as stored and are outside this promise.
 | `stopped_cards[].lane` | string | Its lane now, `scrap` or `hold` for most. |
 | `stopped_cards[].status` | string | Its execution status. |
 | `stopped_cards[].station` | string | The station it was at when it stopped. |
-| `stopped_cards[].attempt` | number | The execution attempt it was on. |
+| `stopped_cards[].attempt` | number | The execution attempt it was on, counted from 0. |
 | `stopped_cards[].reason` | string or null | The recorded reason. This is text for people and its wording can change. |
 | `stopped_cards[].cause` | object or null | Why this card stopped, as a [stop cause](#stop-causes). Null when it was not recorded. |
 | `passes` | object | Whether the run can take another [pass](./installation.md#step-5--run-the-flow-with-conduit-run). |
