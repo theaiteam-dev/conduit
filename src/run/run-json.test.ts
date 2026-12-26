@@ -532,7 +532,7 @@ describe('buildRunUsage', () => {
 
   describe('subflows', () => {
     const child = 'job-1-sub';
-    const rollUp = (tokens: number, costUsd: number) =>
+    const rollUp = (tokens: number, costUsd: number | null) =>
       span('sub.subflow', {
         adapter: 'subflow:/flows/child.yaml', durationMs: 900, attributes: { child_run_id: child },
         usage: { model: '', inputTokens: tokens, outputTokens: 0, costUsd },
@@ -572,7 +572,7 @@ describe('buildRunUsage', () => {
       expect(buildRunUsage(db, RUN).rows).toEqual([
         expect.objectContaining({ run_id: RUN, span: 'subflow', adapter: 'subflow:/flows/child.yaml', input_tokens_total: 150 }),
       ]);
-      rollUp(0, 0);
+      rollUp(0, null);
       expect(buildRunUsage(db, RUN).rows).toEqual([]);
     });
   });

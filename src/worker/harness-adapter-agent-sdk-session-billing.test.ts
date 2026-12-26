@@ -39,6 +39,8 @@ interface FakeCall {
   noResult?: boolean;
   /** Report the result without a `modelUsage` object. */
   noModelUsage?: boolean;
+  /** Report the result with no cost, in total or per model (issue #235). */
+  noCost?: boolean;
 }
 
 const PRICE = 0.000001;
@@ -87,14 +89,14 @@ function fakeCli(calls: FakeCall[]): { query: AgentSdkQueryFn; seen: Options[]; 
       for (const [model, t] of Object.entries(totals)) {
         modelUsage[model] = {
           inputTokens: t.input, outputTokens: t.output, cacheReadInputTokens: t.read, cacheCreationInputTokens: t.create,
-          costUSD: sum(t) * PRICE, contextWindow: 200000,
+          ...(spec.noCost === true ? {} : { costUSD: sum(t) * PRICE }), contextWindow: 200000,
         };
         cost += sum(t) * PRICE;
       }
       const last = spec.requests[spec.requests.length - 1]!.tokens;
       yield {
         type: 'result', subtype: 'success', is_error: false, session_id: id, result: 'ok', num_turns: 1,
-        permission_denials: [], total_cost_usd: cost, ...(spec.noModelUsage === true ? {} : { modelUsage }),
+        permission_denials: [], ...(spec.noCost === true ? {} : { total_cost_usd: cost }), ...(spec.noModelUsage === true ? {} : { modelUsage }),
         usage: { input_tokens: last.input, output_tokens: last.output, cache_read_input_tokens: last.read, cache_creation_input_tokens: last.create },
       };
     }
@@ -233,6 +235,29 @@ describe('a resumed session is billed for what the call added (issue #180)', () 
     // are billed (10 tokens), not the session's 120.
     expect(phases(second.events)).toEqual(['session-baseline-missing', 'start', 'end']);
     expect(second.usage!.tokens).toBe(10);
+  });
+
+  it('a call that reported no cost still sets the token baseline, and the next cost is unknown (issue #235)', async () => {
+    const cli = fakeCli([
+      { requests: [req(100, 10)], noCost: true },
+      { requests: [req(5, 5)], side: req(300, 7, 0, 0, 'claude-side') },
+      { requests: [req(2, 1)] },
+      { requests: [req(3, 1)], noCost: true },
+    ]);
+    const first = await invoke(cli, undefined);
+    expect(first.usage).toMatchObject({ tokens: 110, cost: null });
+    const id = first.reported[0]!;
+    // The side model's tokens are only in modelUsage, so the call was billed by difference.
+    const second = await invoke(cli, id);
+    expect(phases(second.events)).toEqual(['start', 'end']);
+    expect(second.usage).toMatchObject({ tokens: 317, cost: null });
+    // The second result reported a cost, so the third call's is known again.
+    const third = await invoke(cli, id);
+    expect(third.usage!.tokens).toBe(3);
+    expect(third.usage!.cost).toBeCloseTo(3 * PRICE, 12);
+    const fourth = await invoke(cli, id);
+    expect(phases(fourth.events)).toEqual(['start', 'end']);
+    expect(fourth.usage).toMatchObject({ tokens: 4, cost: null });
   });
 
   it('bills a resumed call its own requests, deduplicated, when the baseline is missing, and says so', async () => {

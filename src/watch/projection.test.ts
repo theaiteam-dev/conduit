@@ -193,3 +193,23 @@ test('issue #235: costs add up per card and per run, with the calls that reporte
   expect(cost('b')).toEqual({ usd: 0.25, callsWithoutCost: 2 });
   expect(state.runCost).toEqual({ usd: 0.75, callsWithoutCost: 4 });
 });
+
+test('a newer span for the same subflow child replaces the earlier one; another child adds', () => {
+  let id = 0;
+  const sub = (child: string, tokens: number, costUsd: number, missing: number): JournalSpanEvent => ({
+    source: 'journal', id: ++id, cardId: 'a', station: 's', attempt: 0, name: 's.subflow', createdAt: 1, tokens, costUsd,
+    usageUnknown: false, durationMs: null, attributes: { child_run_id: child, calls_without_cost: missing },
+  });
+  const events = [sub('one', 100, 0.5, 2), sub('two', 10, 0.25, 0), sub('one', 160, 0.75, 3)];
+  const first = foldEvents(emptyFold(), events.slice(0, 2));
+  const state = foldEvents(first, events.slice(2));
+  for (const fold of [state, foldEvents(emptyFold(), events)]) {
+    expect(fold.runTokens).toBe(170);
+    expect(fold.runCost).toEqual({ usd: 1, callsWithoutCost: 3 });
+    const row = deriveView(fold, { ...live, snapshot: { ...scenarioSnapshot, cards: [] } }).rows.find((r) => r.id === 'a');
+    expect(row).toMatchObject({ tokens: 170, cost: { usd: 1, callsWithoutCost: 3 } });
+  }
+  // The input fold is untouched.
+  expect(first.runTokens).toBe(110);
+  expect(first.runCost).toEqual({ usd: 0.75, callsWithoutCost: 2 });
+});

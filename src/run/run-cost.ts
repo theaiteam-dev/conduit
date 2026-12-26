@@ -39,11 +39,11 @@ export interface CostSpan {
 
 /**
  * Is this span a model call? One with neither usage nor the unknown-usage mark
- * is not (a delivery, a HITL ask), and neither is a subflow span that spent
- * nothing: its child made no call.
+ * is not (a delivery, a HITL ask), and neither is a subflow span with no
+ * tokens, no cost and no call missing one: its child made no call.
  */
 export function isModelCall(span: CostSpan): boolean {
-  if (span.subflow && span.hasUsage) return span.tokens > 0 || (span.costUsd ?? 0) > 0 || span.carried > 0;
+  if (span.subflow && span.hasUsage) return span.tokens > 0 || span.costUsd !== null || span.carried > 0;
   return span.hasUsage || span.usageUnknown;
 }
 
@@ -57,6 +57,18 @@ export function addCost(a: CostTotal, b: CostTotal): CostTotal {
   return {
     usd: a.usd === null ? b.usd : a.usd + (b.usd ?? 0),
     callsWithoutCost: a.callsWithoutCost + b.callsWithoutCost,
+  };
+}
+
+/**
+ * `total` without `part`, which was added to it before. For a subflow span
+ * whose child reported again: its figures are running totals, so the newer
+ * span replaces the earlier one.
+ */
+export function subtractCost(total: CostTotal, part: CostTotal): CostTotal {
+  return {
+    usd: total.usd === null ? null : total.usd - (part.usd ?? 0),
+    callsWithoutCost: total.callsWithoutCost - part.callsWithoutCost,
   };
 }
 

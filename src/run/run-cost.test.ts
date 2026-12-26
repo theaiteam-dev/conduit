@@ -28,6 +28,32 @@ function subflow(runId: string, child: string, tokens: number): void {
   });
 }
 
+describe('a subflow span with no tokens', () => {
+  it.each([
+    ['a reported 0 is a figure', 0, 0, { usd: 0, callsWithoutCost: 0 }],
+    ['no cost and no call: the child made none', null, 0, { usd: null, callsWithoutCost: 0 }],
+    ['no cost and two calls missing one', null, 2, { usd: null, callsWithoutCost: 2 }],
+  ] as const)('%s', (_label, costUsd, missing, total) => {
+    db.appendJournalSpan({
+      runId: 'p', cardId: 'c', station: 'sub', attempt: 0, name: 'sub.subflow', adapter: 'subflow:/child.yaml',
+      usage: { model: '', inputTokens: 0, outputTokens: 0, costUsd },
+      attributes: { child_run_id: 'gone', ...(missing > 0 && { calls_without_cost: missing }) },
+    });
+    expect(runCost(db, 'p')).toEqual(total);
+  });
+});
+
+describe('getStationUsage counts the calls a subflow span carries', () => {
+  it.each([[0.01, 2, 2], [null, 3, 3], [null, 0, 1], [0.01, 0, 0]] as const)('cost %p with %p carried is %p', (costUsd, carried, want) => {
+    db.appendJournalSpan({
+      runId: 'default', cardId: 'c', station: 'sub', attempt: 0, name: 'sub.subflow', adapter: 'subflow:/child.yaml',
+      usage: { model: '', inputTokens: 5, outputTokens: 0, costUsd },
+      attributes: { child_run_id: 'gone', ...(carried > 0 && { calls_without_cost: carried }) },
+    });
+    expect(db.getStationUsage('c', 'sub', 0)).toMatchObject({ cost_usd: costUsd, calls_without_cost: want });
+  });
+});
+
 describe('runCost and its text', () => {
   it.each([
     ['all known', [1, 0.25], { usd: 1.25, callsWithoutCost: 0 }, 'cost: $1.25'],

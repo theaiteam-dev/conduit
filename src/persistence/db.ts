@@ -1988,7 +1988,8 @@ class ConduitDBImpl implements ConduitDB {
            SUM(cache_read_input_tokens)     AS cache_read_input_tokens,
            SUM(cache_creation_input_tokens) AS cache_creation_input_tokens,
            SUM(cost_usd)        AS cost_usd,
-           COUNT(*) - COUNT(cost_usd) AS calls_without_cost
+           -- A subflow row stands for its child's calls and carries how many of them have no cost.
+           SUM(MAX(COALESCE(json_extract(attributes_json, '$.calls_without_cost'), 0), cost_usd IS NULL)) AS calls_without_cost
          FROM journal
          WHERE card_id = $card_id
            AND station = $station

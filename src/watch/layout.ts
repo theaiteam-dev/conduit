@@ -147,7 +147,7 @@ function legendLine(view: WatchView): Line {
 }
 
 // Column widths for a card row, inside the side borders.
-const COL = { marker: 1, name: 26, lane: 14, tokens: 9, cost: 11, attempt: 7, rework: 8, state: 15 };
+const COL = { marker: 1, name: 26, lane: 14, tokens: 9, cost: 13, attempt: 7, rework: 8, state: 15 };
 const FIXED = COL.marker + COL.name + COL.lane + COL.tokens + COL.cost + COL.attempt + COL.rework + COL.state + 2;
 
 function columnHeader(inner: number): Line {
@@ -226,10 +226,10 @@ function stateSegment(row: RowView): Segment {
   }
 }
 
-/** `$1.24`, `$1.24+?` when some calls reported no cost, `?` when none did, `·` when there was no call. */
+/** `$1.24`, `$1.24+3?` when 3 calls reported no cost, `3?` when no call did, `·` when there was no call. */
 function costCell({ usd, callsWithoutCost }: CostTotal): string {
-  if (usd === null) return callsWithoutCost > 0 ? '?' : '·';
-  return `${dollars(usd)}${callsWithoutCost > 0 ? '+?' : ''}`;
+  if (usd === null) return callsWithoutCost > 0 ? `${callsWithoutCost}?` : '·';
+  return `${dollars(usd)}${callsWithoutCost > 0 ? `+${callsWithoutCost}?` : ''}`;
 }
 
 function cardLine(row: RowView, inner: number, selected: boolean): Line {

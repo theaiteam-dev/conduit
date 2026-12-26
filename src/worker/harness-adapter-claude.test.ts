@@ -351,6 +351,8 @@ describe('claude-headless adapter: cost (issue #235)', () => {
 
   it('a crashed call with no cost keeps its tokens', async () => {
     const err = await makeAdapter({ run: makeRun({ stdout: payload(undefined), exitCode: 1 }).run }).invoke(invocation()).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as { code?: string }).code).toBe('harness-nonzero-exit');
     expect(usageFromThrow(err)).toMatchObject({ tokens: 7, cost: null });
   });
 

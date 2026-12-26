@@ -828,6 +828,9 @@ model you host yourself that would make every total incomplete, so name it:
 export CONDUIT_FREE_MODELS="ollama/llama3.2,qwen2.5-coder"
 ```
 
+The engine reads it, so with `docker run` pass it in with `-e CONDUIT_FREE_MODELS`.
+The two Compose files pass it from your shell or `.env` file.
+
 - A call to a listed model costs 0 when the provider reports no cost. When it
   does report one, that figure is kept.
 - The list applies to transform stations, critics and every harness adapter.
