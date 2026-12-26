@@ -80,6 +80,7 @@ import { buildHarnessChildEnv } from './harness-runner';
 import { applyRunAsEnv } from './run-as';
 import { isContainedIn, resolveOwnedPath } from './integrity';
 import { resolveContainment, type Containment } from './cgroup-containment';
+import { exitFailureCode } from './harness-failure';
 import { callTempDirEnv, createCallTempDir, removeCallTempDir, requireSpawnConfinement, type CallTempDir } from './landlock-confinement';
 
 export interface CodexAppServerHarnessAdapterConfig {
@@ -1144,7 +1145,7 @@ export function createCodexAppServerHarnessAdapter(config: CodexAppServerHarness
           authFailed
             ? `authentication failed: ${finalError?.message ?? detailText}`
             : `${detailText}${outcome.kind !== 'turn' && tail !== '' ? `: ${tail.slice(-300)}` : ''}`,
-          'harness-nonzero-exit',
+          exitFailureCode(st.stderrTail),
           { ...withUsage, ...(exitCode !== undefined ? { exitCode } : {}) },
         );
       } finally {

@@ -618,6 +618,72 @@ across runs, flows, state databases and containers
   being taken as a `<station>.host-lock` span with `waited_seconds`. `conduit run status` names
   the waiting cards while a process drives the run.
 
+### A default output for an optional agent (`worker.fallback`)
+
+A harness station may name a file that stands in for its output once enough attempts have
+failed, so an agent the flow can do without does not scrap the card
+([#234](https://github.com/theaiteam-dev/conduit/issues/234)):
+
+```yaml
+  - id: reviewer
+    worker:
+      kind: harness
+      harness: claude-headless
+      tools: [Read, Write]
+      prompt_file: prompts/review.md
+      prompt_version: "1"
+      fallback: { file: fallbacks/review.json, after_attempts: 2 }
+      output_schema:
+        fields: [{ name: problems, type: array, items: object, required: true }]
+    inputs: [draft.md]
+    outputs: [review.json]
+    next: edit
+```
+
+The kernel decides by the failed attempt's stop cause (§3), from a list of the causes that
+allow a fallback (`src/controller/harness-fallback.ts`). A cause that is not on the list,
+and any cause added later, gets none.
+
+| What happened | Result |
+|---|---|
+| The call exited nonzero, timed out or was killed for being idle, or the adapter reports that it ended with no usable result | Counts. The fallback is used after `after_attempts` of these. |
+| The declared output is missing, is not JSON or breaks `output_schema` | Counts, as above. |
+| Provider rate limit | The card waits (§3). It counts as nothing and does not reset the count. |
+| A run or wave budget is spent, also by the failed attempts themselves | The run stops or the subtree is scrapped (§8). The fallback is not used. |
+| A write outside the owned paths, also by an attempt that then failed | Held (`integrity_violation`). |
+| A tool gate `hold` | Held (`tool_gate_hold`). |
+| The station cannot start as configured: a missing file, agent, login, capability or service, or a CLI that could not be started | As without a fallback: held, or scrapped after the last attempt. |
+
+- **The count is per visit.** A visit is one arrival at the station: a rework that brings the
+  card back starts a new one with its full number of attempts. A wait for a rate limit or a
+  restart of the kernel does not start the count again, since it is read from the journal.
+  One failure in a visit that does not count turns the fallback off for that visit.
+- **Failed attempts are paid for.** Their tokens and cost are in every budget. A budget is
+  checked before the fallback is used. When it stops the run there, a resume with a new
+  allowance uses the fallback without another call.
+- **The write replaces the output whole**, through a temporary file and a rename, so nothing a
+  failed attempt left survives. It lands only inside the card's owned paths, and under
+  `run_as` it is made as the station's login. A write that fails holds the card
+  (`setup_failed`, `what: fallback`).
+- **Writes of failed attempts are checked.** On a station with a fallback the owned-paths
+  integrity check runs after a failed or rate limited call as well, because the card may go on.
+- **The file is read at dispatch**, checked by the load rules again, and its SHA-256 is part of the
+  binding stamp (§5). A file that no longer passes holds the card before any call. Once the
+  fallback is checkpointed, a resume skips the station. A kernel killed while it uses the
+  fallback uses it again on resume, with no new call and one record.
+- **It is visible.** The run completes, and `conduit run status`, its `--json` object
+  (`fallbacks`), the summary of a stopped run, `conduit journal inspect`, a `fallback`
+  card_log entry and a `<station>.fallback` span name the card, the station and the last failure's cause.
+
+The loader accepts it only on a `kind: harness` station (`FALLBACK_REQUIRES_HARNESS`) with
+exactly one declared output and no `check:`, `effectful: true`, `deliver:` or fan-out.
+`after_attempts` is a whole number from 1 to `per_card.max_execution_attempts`
+(`INVALID_FALLBACK`). `file` is a path relative to the flow's folder that stays inside it
+with symlinks resolved, is not the station's own output, and holds JSON that passes
+`output_schema`, list rules included (`INVALID_FALLBACK_FILE`). `conduit build` copies the
+flow's folder, so the image has the file. A fallback works on `overlap: true` stations and
+on the stations of fan-out children, each card on its own count.
+
 ### Run settings (`settings`)
 
 A flow can declare values that each run chooses, so one file serves several models or
@@ -1126,6 +1192,10 @@ agent folds in the agent's name and the SHA-256 of its definition file, which th
 locates in the adapter's configured plugin dirs. A station whose agent definition cannot be
 located holds rather than stamping on the name alone. A gate critic writes no checkpoint and
 is never skipped, so each check renders the critic's current `prompt_file`.
+
+A harness station with a `worker.fallback` (§4) adds the SHA-256 of the fallback file to
+the input hashes, so editing the file runs the station again. A station without one keeps
+its stamp.
 
 **Bump `flow_version` whenever you edit the flow definition.** The stamp
 includes this version. It does not hash the whole YAML file, so a change such

@@ -44,9 +44,11 @@ import { parseWorkerMessage, sanitizeStderrTail, serializeWorkerMessage } from '
 import type { ModelAdapter } from '../worker/adapter';
 import { sweepStaleRunScopedDirsOnce } from '../worker/stale-temp-dirs';
 import { DEFAULT_RUN_ID, parseColumn, type ConduitDB, type JournalSpanInput, type JournalProvenance } from '../persistence/db';
+import { DEFAULT_MAX_EXECUTION_ATTEMPTS } from '../types/kernel';
 import type { FlowConfig, StationConfig, FanInPolicyConfig, StationOutput, Card } from '../types/kernel';
 import { planTick } from './tick';
 import { evaluateSkipWhen, describeSkipWhen } from './skip-when';
+import { addFailure, fallbackDestination, visitFailures, writeFallback, type VisitFailures } from './harness-fallback';
 import {
   OverlapWindows,
   canonicalOwnedPaths,
@@ -92,6 +94,7 @@ import {
   type ResolvedOutput,
 } from '../flow/resolve-output';
 import { buildOutputSchema } from '../flow/schema';
+import { readFallbackFile, type FallbackFile } from '../flow/fallback-file';
 import { runGateRework } from './gate-rework';
 import {
   computeBindingStamp,
@@ -482,7 +485,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
     args.budgetMaxCostUsd ?? Infinity,
   );
   const noProgressSeconds = (flow.budgets?.liveness?.no_progress_minutes ?? 3) * 60;
-  const maxExecutionAttempts = flow.budgets?.per_card?.max_execution_attempts ?? 4;
+  const maxExecutionAttempts = flow.budgets?.per_card?.max_execution_attempts ?? DEFAULT_MAX_EXECUTION_ATTEMPTS;
 
   // Per-wave (parent_id subtree) budget caps — guard #4's wave scope (SPEC §6/§8).
   // A missing cap means "unbounded"; the gate is active only when at least one
@@ -554,6 +557,13 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
       costUsd: costLeft(maxCostUsd, costSpent),
     }),
     foldCost,
+    waveExceeded: cardId => {
+      if (!waveBudgetActive) return false;
+      const usages = buildWaveUsages(stateDb, runId, cardTokens, cardDispatches);
+      const parentId = usages.find(u => u.cardId === cardId)?.parentId;
+      const usage = parentId === undefined ? undefined : aggregateByWave(usages).get(parentId);
+      return usage !== undefined && checkWaveBudget(parentId!, usage, waveCaps).action === 'scrap_subtree';
+    },
   };
   let lastLaneChangeAt = runStartedAt;
   // WI-33: last time a synchronous adapter call (transform/gate/rank) COMPLETED,
@@ -2115,6 +2125,8 @@ interface BudgetGate {
    * subflow's report, and with null for a call whose usage is unknown.
    */
   foldCost(usd: number | null, callsWithoutCost?: number): void;
+  /** Has the card's subtree spent more than `budgets.per_wave`? The tick then scraps it. */
+  waveExceeded(cardId: string): boolean;
 }
 
 interface ExecuteStationArgs {
@@ -4680,6 +4692,26 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     inputHashes.push(createHash('sha256').update(feedbackString).digest('hex'));
   }
 
+  // Issue #234: the fallback file is read once here, like the prompt. Its hash
+  // goes into the stamp, and the bytes that were hashed and checked are the
+  // ones written if the fallback is used. A file that no longer passes the
+  // checks it passed at load holds the card before any call is made.
+  const fallbackConfig = stationConfig.fallback;
+  let fallback: Extract<FallbackFile, { ok: true }> | undefined;
+  if (fallbackConfig !== undefined) {
+    const read = readFallbackFile(fallbackConfig.flow_dir, fallbackConfig.file, stationConfig.output_schema?.fields ?? []);
+    if (!read.ok) {
+      escalateToHold(
+        stateDb, db, cardId, stationId, card,
+        cardStop('setup_failed', { what: 'fallback' }, `harness station '${stationId}' cannot use its ${read.error}`),
+        err, runId, true,
+      );
+      return false;
+    }
+    fallback = read;
+    inputHashes.push(`fallback:${read.sha256}`);
+  }
+
   const bindingStamp = computeBindingStamp({
     modelId: effectiveModel ?? '',
     // prompt_version, skills and template content, with the effective agent
@@ -4860,6 +4892,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       return false;
     }
     const outputsCardScoped = isOutputCardScoped(stationConfig);
+    const ownedPaths = card.owned_paths ?? [];
     // A card-scoped station's prompt names each destination, so the flow's
     // template need not know the card's directory. The default scope adds
     // nothing, which keeps every existing prompt byte-identical.
@@ -4961,8 +4994,16 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     // Project-scoped output files may survive a failed attempt. Check their contents
     // against every binding from this dispatch, even if a later retry succeeds.
     const serviceGuards: Array<(value: unknown) => boolean> = [];
+    // Issue #234: the attempts that failed at this visit, earlier dispatches of
+    // it included. Once enough have failed, the fallback ends the loop.
+    const failures: VisitFailures =
+      fallback !== undefined
+        ? visitFailures(db.getJournalSpansForRun(runId, cardId), stationId, card.attempt, bindingStamp)
+        : { count: 0, blocked: false, last: null };
+    const useFallback = (): boolean =>
+      fallbackConfig !== undefined && !failures.blocked && failures.count >= fallbackConfig.after_attempts;
 
-    while (callsMade < maxExecutionAttempts) {
+    while (callsMade < maxExecutionAttempts && !useFallback()) {
       // WI-567: attemptIndex is the PRE-increment call count (mirrors
       // transform.ts's `attemptIndex = ctx.attempt + callsMade`), so per-attempt
       // journal rows land at card.attempt, card.attempt+1, ... in dispatch order.
@@ -5031,11 +5072,51 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           : overlapFallback !== undefined
             ? { overlap_fallback: overlapFallback }
             : {};
+      // Issue #234: which visit the attempt belongs to, for visitFailures.
+      if (fallback !== undefined) overlapAttrs['visit'] = card.attempt;
 
       // Issue #71: one invocation id per invoke(), stamped on every event row
       // it produces and on every `<station>.harness` span below that reports
       // on it, so the rows join to their span.
       const { invocationId, onEvent } = stampHarnessEvents(harnessEventSink, attemptIndex);
+
+      // What this attempt changed under the project root, checked against the
+      // card's owned paths. Call it once, after invoke() settled: it ends the
+      // attempt's overlap window.
+      const checkWrites = async (): Promise<IntegrityResult | null> => {
+        let { touched: touchedPaths, deleted: deletedPaths } = diffTouched(
+          integrityBaseline,
+          overlap !== undefined ? await snapshotTreeAsync(projectRoot) : snapshotTree(projectRoot),
+        );
+        if (overlap !== undefined) {
+          overlap.windows.close(overlapWindow);
+          // Created, modified and deleted paths are disjoint (a deleted path is
+          // absent from the after-snapshot), so one classification serves both.
+          const classified = classifyOverlapTouched(
+            projectRoot, overlap.ownedCanonical, [...touchedPaths, ...deletedPaths], overlap.windows.intersecting(overlapWindow),
+          );
+          const deletedSet = new Set(deletedPaths);
+          touchedPaths = classified.remaining.filter((p) => !deletedSet.has(p));
+          deletedPaths = classified.remaining.filter((p) => deletedSet.has(p));
+          // An array of {card, paths, sample}: the journal's secret-key filter
+          // would drop an object keyed by a name containing "token" or "auth".
+          if (classified.attributed.length > 0) overlapAttrs['overlap_attributed'] = classified.attributed;
+        }
+        return ownedPaths.length === 0
+          ? touchedPaths.length + deletedPaths.length > 0
+            ? { ok: false, failures: [...touchedPaths, ...deletedPaths].map((p) => ({ code: 'path_escape' as const, path: p })) }
+            : null
+          : runOwnedPathsIntegrity(projectRoot, ownedPaths, touchedPaths, deletedPaths);
+      };
+      const holdForWrites = (violation: IntegrityResult): false => {
+        escalateToHold(
+          stateDb, db, cardId, stationId, card,
+          cardStop('integrity_violation', { paths: integrityPaths(violation) },
+            `integrity violation (owned_paths): project root modified during harness station '${stationId}' by an undeclared write — either the station escaped its owned_paths, or another process wrote to the project root while it ran: ${describeIntegrity(violation)}`),
+          err, runId, true,
+        );
+        return false;
+      };
 
       let invokeResult: HarnessResult;
       try {
@@ -5089,6 +5170,11 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
             : {}),
         });
       } catch (invokeErr) {
+        // Issue #234: a station that scraps after a failed call leaves its stray
+        // writes behind a stopped card. A fallback would let the card go on, so
+        // with one a failed call's writes are checked like a finished one's.
+        const code = (invokeErr as { code?: string }).code;
+        const strayWrites = fallback !== undefined && code !== HARNESS_GATE_HOLD_CODE ? await checkWrites() : null;
         // Issue #30: the adapter has ended the call's process tree, so this
         // member writes nothing more in this attempt.
         if (overlap !== undefined) overlap.windows.close(overlapWindow);
@@ -5110,7 +5196,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
         // gate or the wall-clock deadline, whichever is first, with the
         // consumption andon checked before and after. A cap that outlasts the
         // run's wall-clock budget parks the run at once rather than idling.
-        if ((invokeErr as { code?: string }).code === 'harness-rate-limited') {
+        if (code === 'harness-rate-limited') {
           const resetAtMs = (invokeErr as { resetAtMs?: number }).resetAtMs;
           const releaseAt = releaseAtForRateLimit(currentNow, resetAtMs, Date.now());
           // issue #26 AC5: a rate limit does not refund tokens already spent —
@@ -5147,6 +5233,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
               ...rateLimitAttributes((invokeErr as { rateLimit?: RateLimitSnapshot }).rateLimit),
             },
           });
+          if (strayWrites?.ok === false) return holdForWrites(strayWrites);
           // WI-571 follow-up: an EFFECTFUL station cannot park through a cap.
           // `pendingIntentKey !== null` means this dispatch already wrote a
           // PENDING outbox intent before the invoke (the 'fire' path above) —
@@ -5196,7 +5283,6 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
 
         // Issue #21: a gate `hold` asks a human. It is not a failed attempt, so it spends none
         // (callsMade stays put), and the card leaves the station below, after its spend is billed.
-        const code = (invokeErr as { code?: string }).code;
         const gateHeld = code === HARNESS_GATE_HOLD_CODE;
         if (!gateHeld) callsMade++;
         // Adapter-throw classification follows the transform/openai-adapter
@@ -5245,8 +5331,15 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.harness`, ...provenance, invocationId,
           adapter: harnessAdapter.name, durationMs: Date.now() - invokeStartedAt,
           usageUnknown: !thrownUsageKnown, usage: thrownJournalUsage,
-          attributes: { outcome: scrapReason, cause: scrapCause, ready_waiting: readyWaiting, ...overlapAttrs },
+          attributes: {
+            // Without a cause, visitFailures reads it as a failure no fallback covers.
+            ...(strayWrites?.ok === false
+              ? { outcome: `integrity_violation: ${describeIntegrity(strayWrites)}` }
+              : { outcome: scrapReason, cause: scrapCause }),
+            ready_waiting: readyWaiting, ...overlapAttrs,
+          },
         });
+        if (strayWrites?.ok === false) return holdForWrites(strayWrites);
         if (gateHeld) {
           // The pending outbox intent of an effectful station is left as it is: the call was ended
           // mid-run, so its side effects are unknown, and a human resolves it (as on a rate-limit hold).
@@ -5262,7 +5355,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
         // persistent-but-temporary fault burned the whole budget in seconds.
         // Skipped once the cap is spent — nothing follows, so waiting only
         // delays the scrap.
-        if (callsMade < maxExecutionAttempts) {
+        addFailure(failures, scrapCause);
+        if (callsMade < maxExecutionAttempts && !useFallback()) {
           await sleep(harnessRetryDelayMs(callsMade));
         }
         continue;
@@ -5332,44 +5426,14 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // whose window intersected this one is attributed to that member and
       // left out of the check; the count per member is journaled on this
       // attempt's span. Every other path is checked exactly as above.
-      const ownedPaths = card.owned_paths ?? [];
-      let { touched: touchedPaths, deleted: deletedPaths } = diffTouched(
-        integrityBaseline,
-        overlap !== undefined ? await snapshotTreeAsync(projectRoot) : snapshotTree(projectRoot),
-      );
-      if (overlap !== undefined) {
-        overlap.windows.close(overlapWindow);
-        // Created, modified and deleted paths are disjoint (a deleted path is
-        // absent from the after-snapshot), so one classification serves both.
-        const classified = classifyOverlapTouched(
-          projectRoot, overlap.ownedCanonical, [...touchedPaths, ...deletedPaths], overlap.windows.intersecting(overlapWindow),
-        );
-        const deletedSet = new Set(deletedPaths);
-        touchedPaths = classified.remaining.filter((p) => !deletedSet.has(p));
-        deletedPaths = classified.remaining.filter((p) => deletedSet.has(p));
-        // An array of {card, paths, sample}: the journal's secret-key filter
-        // would drop an object keyed by a name containing "token" or "auth".
-        if (classified.attributed.length > 0) overlapAttrs['overlap_attributed'] = classified.attributed;
-      }
-      const integrityViolation: IntegrityResult | null =
-        ownedPaths.length === 0
-          ? touchedPaths.length + deletedPaths.length > 0
-            ? { ok: false, failures: [...touchedPaths, ...deletedPaths].map((p) => ({ code: 'path_escape' as const, path: p })) }
-            : null
-          : runOwnedPathsIntegrity(projectRoot, ownedPaths, touchedPaths, deletedPaths);
+      const integrityViolation = await checkWrites();
       if (integrityViolation && !integrityViolation.ok) {
         db.appendJournalSpan({
           runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.harness`, ...provenance, invocationId,
           adapter: harnessAdapter.name, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
           attributes: { outcome: `integrity_violation: ${describeIntegrity(integrityViolation)}`, ready_waiting: readyWaiting, ...overlapAttrs },
         });
-        escalateToHold(
-          stateDb, db, cardId, stationId, card,
-          cardStop('integrity_violation', { paths: integrityPaths(integrityViolation) },
-            `integrity violation (owned_paths): project root modified during harness station '${stationId}' by an undeclared write — either the station escaped its owned_paths, or another process wrote to the project root while it ran: ${describeIntegrity(integrityViolation)}`),
-          err, runId, true,
-        );
-        return false;
+        return holdForWrites(integrityViolation);
       }
 
       // ── Collect declared outputs FROM DISK (hybrid: like deterministic) ────
@@ -5455,6 +5519,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           adapter: harnessAdapter.name, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
           attributes: { outcome: scrapReason, cause: scrapCause, ready_waiting: readyWaiting, ...overlapAttrs },
         });
+        addFailure(failures, scrapCause);
         continue;
       }
 
@@ -5467,6 +5532,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           adapter: harnessAdapter.name, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
           attributes: { outcome: scrapReason, cause: scrapCause, ready_waiting: readyWaiting, ...overlapAttrs },
         });
+        addFailure(failures, scrapCause);
         continue;
       }
       const validated = schema.validate(payload);
@@ -5479,6 +5545,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           adapter: harnessAdapter.name, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
           attributes: { outcome: scrapReason, cause: scrapCause, ready_waiting: readyWaiting, ...overlapAttrs },
         });
+        addFailure(failures, scrapCause);
         continue;
       }
 
@@ -5535,6 +5602,68 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
         commitIntent(stateDb, idempotencyKey);
       }
       break;
+    }
+
+    if (stationOutput === null && fallbackConfig !== undefined && fallback !== undefined && failures.last !== null && useFallback()) {
+      // Issue #234. The failed attempts are paid for, so a limit they reached
+      // comes first: the card stays here, and the tick halts the run or scraps
+      // the subtree. A resumed run finds the count in the journal and applies
+      // the fallback then, without another call.
+      const overBudget = budget.check(currentNow).tripped;
+      if (overBudget) onAndonTrip();
+      if (overBudget || budget.check(now()).tripped || budget.waveExceeded(cardId)) {
+        releaseSlot(stateDb, cardId, stationId, runId);
+        return false;
+      }
+
+      const cause = afterAttempts(failures.last, failures.count);
+      const { name, path } = declaredOutputs[0]!;
+      try {
+        // Resolved again, since the failed attempts ran in between.
+        resolveDeclaredOutputs(stationConfig, projectRoot, card.owned_paths, { requireWithinProjectRoot: true });
+        const destination = fallbackDestination(projectRoot, path, ownedPaths);
+        if (destination === null) throw new Error("it is not inside the card's owned paths");
+        // Overlapping calls see this write in their snapshots. The window tells them whose it is.
+        const window = overlap?.windows.open(cardId, overlap.ownedCanonical);
+        try {
+          writeFallback(projectRoot, destination, fallback.bytes, runAs);
+        } finally {
+          if (window !== undefined) overlap!.windows.close(window);
+        }
+      } catch (writeErr) {
+        escalateToHold(
+          stateDb, db, cardId, stationId, card,
+          cardStop('setup_failed', { what: 'fallback' },
+            `harness station '${stationId}' could not write its fallback to '${name}': ${(writeErr as Error).message}`),
+          err, runId, true,
+        );
+        return false;
+      }
+
+      // Recorded before the checkpoint. An engine killed anywhere in here
+      // applies the fallback again on resume, and each record is written once
+      // per visit, so the run still ends with one fallback.
+      const { file } = fallbackConfig;
+      const spanName = `${stationId}.fallback`;
+      if (!db.getJournalSpansForRun(runId, cardId).some((s) => s.name === spanName && s.attempt === card.attempt)) {
+        db.appendJournalSpan({
+          runId, cardId, station: stationId, attempt: card.attempt, name: spanName, ...provenance,
+          attributes: { file, cause, artifact_hashes: { [name]: fallback.sha256 } },
+        });
+      }
+      db.appendCardLog({
+        runId, kind: 'fallback', cardId, station: stationId, attempt: card.attempt,
+        reason: `used '${file}' as '${name}' after ${failures.count} failed attempt${failures.count === 1 ? '' : 's'}: ${cause.message}`, cause,
+      });
+      const output: StationOutput<unknown> = {
+        payload: fallback.value, findings_hash: computeFindingsHash(fallback.value), return_to: null,
+        // No call made this output. The failed ones are in the journal and the budgets.
+        usage: { tokens: 0, cost: 0 },
+      };
+      writeCheckpoint(stateDb, { run: runId, flow: String(flow.version), card: cardId, station: stationId, attempt: card.attempt }, {
+        stamp: bindingStamp, output,
+      });
+      stationOutput = output;
     }
 
     if (stationOutput === null) {

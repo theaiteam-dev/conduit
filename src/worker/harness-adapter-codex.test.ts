@@ -135,6 +135,15 @@ function invocation(over: Partial<HarnessInvocation> = {}): HarnessInvocation {
 // Identity + static capabilities — a DIFFERENT capability profile.
 // ---------------------------------------------------------------------------
 
+describe('codex-exec adapter: a CLI that never ran (issue #234)', () => {
+  it('is told from a crash by what setpriv and llexec print', async () => {
+    const code = async (stderr: string) =>
+      ((await makeAdapter({ run: makeRun({ stdout: '', exitCode: 1, stderr }).run }).invoke(invocation()).catch((e: unknown) => e)) as { code?: string }).code;
+    expect(await code('setpriv: setresuid failed')).toBe('harness-launch-failed');
+    expect(await code('boom')).toBe('harness-nonzero-exit');
+  });
+});
+
 describe('codex-exec adapter: identity + static capabilities', () => {
   it('is named codex-exec, reports usage, and CANNOT restrict tools', () => {
     const adapter = makeAdapter({ run: makeRun({ stdout: RECORDED_SUCCESS }).run });

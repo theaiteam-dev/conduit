@@ -25,6 +25,7 @@ import type {
   HarnessAdapter, HarnessInvocation, HarnessResult, BinaryProbe,
   RateLimitSnapshot, RateLimitWindow, KnownUsage,
 } from './harness-adapter';
+import { exitFailureCode, HARNESS_BAD_RESULT_CODE } from './harness-failure';
 import { callCost, parseCost } from './call-cost';
 import { runHarnessProcess } from './harness-runner';
 import { createHarnessEventEmitter } from './harness-events';
@@ -673,20 +674,20 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
         const crashUsage = buildKnownUsage(payload, rateLimit, pricing);
         fail(
           `exited with code ${spawnResult.exitCode}: ${detail}`,
-          'harness-nonzero-exit',
+          payload === null ? exitFailureCode(spawnResult.stderr) : 'harness-nonzero-exit',
           { exitCode: spawnResult.exitCode, ...(crashUsage !== undefined ? { usage: crashUsage } : {}) },
         );
       }
 
       if (payload === null) {
-        fail('stdout carried no result event');
+        fail('stdout carried no result event', HARNESS_BAD_RESULT_CODE);
       }
 
       if (payload.is_error === true || (payload.subtype !== undefined && payload.subtype !== 'success')) {
-        fail(`reported a non-success result (subtype=${String(payload.subtype)})`);
+        fail(`reported a non-success result (subtype=${String(payload.subtype)})`, HARNESS_BAD_RESULT_CODE);
       }
       if (typeof payload.usage !== 'object' || payload.usage === null || Array.isArray(payload.usage)) {
-        fail('response payload had a missing or malformed usage object');
+        fail('response payload had a missing or malformed usage object', HARNESS_BAD_RESULT_CODE);
       }
 
       // A successful call with a missing/malformed usage object already
@@ -696,7 +697,7 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
       // clause above is what keeps it that way.
       const knownUsage = buildKnownUsage(payload, rateLimit, pricing);
       if (knownUsage === undefined) {
-        fail('response payload had a missing or malformed usage object');
+        fail('response payload had a missing or malformed usage object', HARNESS_BAD_RESULT_CODE);
       }
 
       return {

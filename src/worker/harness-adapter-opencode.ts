@@ -117,6 +117,7 @@ import { HARNESS_GATE_HOLD_CODE, callGateFailClosed, type GateDecision, type Gat
 import { buildHarnessChildEnv } from './harness-runner';
 import { isContainedIn, resolveOwnedPath } from './integrity';
 import { resolveContainment, type Containment } from './cgroup-containment';
+import { exitFailureCode } from './harness-failure';
 import { callTempDirEnv, createCallTempDir, removeCallTempDir, requireSpawnConfinement, type CallTempDir } from './landlock-confinement';
 import {
   buildProviderAuthContent,
@@ -1233,7 +1234,7 @@ export function createOpenCodeHarnessAdapter(config: OpenCodeHarnessAdapterConfi
           finalError !== undefined && isAuthError(finalError)
             ? `authentication failed: ${finalError.message || finalError.name}`
             : `${detail}${outcome.kind === 'exit' && tail !== '' ? `: ${tail.slice(-300)}` : ''}`,
-          'harness-nonzero-exit',
+          exitFailureCode(st.outputTail),
           { ...withUsage, ...(exitCode !== undefined ? { exitCode } : {}) },
         );
       } finally {

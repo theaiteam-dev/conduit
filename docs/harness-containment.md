@@ -454,6 +454,16 @@ hold it together:
   that applies (`timeout_seconds`, or the 300-second default). An idle kill fails as
   `harness-idle-timeout` rather than `harness-timeout`, and is retried the same way: it
   spends an execution attempt, bounded by `max_execution_attempts`, and is never parked.
+- **A fallback never covers a safety stop.** `worker.fallback`
+  ([#234](https://github.com/theaiteam-dev/conduit/issues/234)) lets a card go on with a
+  default output after its agent failed `after_attempts` times. Only failures of the agent
+  count: a nonzero exit, a timeout, an idle kill, no usable result, or an output that is
+  missing or invalid. A write outside the owned paths and a tool gate `hold` still hold the
+  card, a rate limit still waits, and a spent budget still stops the run. On such a station
+  the owned-paths check also runs after a call that failed, because the card may continue. A
+  provider that refuses the login makes the CLI exit nonzero, so that does lead to the
+  fallback: read `fallbacks` in `conduit run status --json`. See
+  [SPEC §4](../SPEC.md#a-default-output-for-an-optional-agent-workerfallback).
 - **The ADR-0003 container wall.** [ADR-0003](../adr/0003-packaging-and-distribution.md)'s
   Docker packaging is the outer containment boundary for what a harness does inside its
   loop — the container, not the kernel, bounds the blast radius. Network-policy

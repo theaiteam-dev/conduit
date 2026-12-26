@@ -90,6 +90,7 @@ export type SetupStep =
   | 'containment'
   | 'host_lock'
   | 'session'
+  | 'fallback'
   | 'rank'
   | 'delivery'
   | 'gate'
