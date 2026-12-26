@@ -84,7 +84,7 @@ export function parseColumn(cardId: string, column: string, raw: string): unknow
 // Schema version — stored as PRAGMA user_version on the state DB.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 18;
+export const SCHEMA_VERSION = 20;
 
 export const DEFAULT_RUN_ID = 'default';
 
@@ -254,7 +254,10 @@ CREATE TABLE IF NOT EXISTS runs (
   driven_seconds INTEGER NOT NULL DEFAULT 0,
   tokens_before_allowance REAL NOT NULL DEFAULT 0,
   -- v18 (issue #236): the same for the reported cost, in dollars. Calls that reported none are not in it.
-  cost_before_allowance REAL NOT NULL DEFAULT 0
+  cost_before_allowance REAL NOT NULL DEFAULT 0,
+  -- v20 (issue #222): when a process last drove the run, in epoch seconds. NULL
+  -- on a run last driven before v20.
+  last_active_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS ingress_events (
@@ -2793,6 +2796,7 @@ class ConduitDBImpl implements ConduitDB {
       this.stateDb.prepare('DELETE FROM pending_hitl_resumes WHERE run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM resume_notices WHERE run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM run_settings WHERE run_id = $r').run({ $r: runId });
+      this.stateDb.prepare('DELETE FROM run_cleanups WHERE run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM subflow_holds WHERE run_id = $r OR child_run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM runs WHERE run_id = $r').run({ $r: runId });
     })();
@@ -3039,7 +3043,7 @@ export function openConduitDB({
     needsV12ToV13Migration = true;
   } else if (user_version === 12) {
     needsV12ToV13Migration = true;
-  } else if (user_version !== 13 && user_version !== 14 && user_version !== 15 && user_version !== 16 && user_version !== 17 && user_version !== SCHEMA_VERSION) {
+  } else if (user_version !== 13 && user_version !== 14 && user_version !== 15 && user_version !== 16 && user_version !== 17 && user_version !== 18 && user_version !== 19 && user_version !== SCHEMA_VERSION) {
     stateDb.close();
     throw new SchemaMismatchError(stateSchemaMismatchMessage(stateDbPath, user_version));
   }
@@ -3413,6 +3417,34 @@ export function openConduitDB({
       run_id TEXT NOT NULL, pass INTEGER NOT NULL, settings_json TEXT NOT NULL,
       PRIMARY KEY (run_id, pass)
     )
+  `);
+
+  if (user_version >= 2 && user_version < 20) {
+    // v20 (issue #222). No backfill: src/run/retention.ts reads the journal's times for an older run.
+    try {
+      stateDb.exec('ALTER TABLE runs ADD COLUMN last_active_at INTEGER');
+    } catch (err) {
+      if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
+    }
+  }
+
+  // v20 (issue #222), on new and upgraded databases alike.
+  // run_cleanups: a run whose folder was cleaned. The row is written before the
+  // first file goes. folder_run_id is the run the folder is named after, which
+  // differs for a subflow child, whose files are in its parent's folder.
+  // finished_at is NULL while files that should go are left.
+  // prior_lease_json is the lease the run had before the cleanup took it.
+  // retention_passes: one row per flow, with when the listener last started a
+  // pass and the lease of the process cleaning that flow now.
+  stateDb.exec(`
+    CREATE TABLE IF NOT EXISTS run_cleanups (
+      run_id TEXT PRIMARY KEY, folder_run_id TEXT NOT NULL, started_at INTEGER NOT NULL,
+      finished_at INTEGER, keep_json TEXT NOT NULL, prior_lease_json TEXT
+    );
+    CREATE TABLE IF NOT EXISTS retention_passes (
+      flow TEXT PRIMARY KEY, last_pass_at INTEGER,
+      holder_pid INTEGER, holder_start_time INTEGER, holder_clock TEXT
+    );
   `);
 
   if (user_version >= 2 && user_version < SCHEMA_VERSION) {

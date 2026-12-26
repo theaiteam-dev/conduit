@@ -23,6 +23,8 @@
  *   11a. UNSAFE_COMMAND_ARG — a deterministic command or argument has a character
  *        the spawn check refuses; INVALID_COMMAND_ARG — it is not a string (#229).
  *        Unlike 9-16, checked whether or not the station declares `next`.
+ *   11b. INVALID_RETENTION — the retention block (#222). Its confirm command
+ *        follows 11 and 11a.
  *   12. MISSING_PROMPT_TEMPLATE — model station has no prompt_file
  *   13. MISSING_PROMPT_VERSION — model station has no prompt_version
  *   14. Prompt file not on disk (worker and gate-critic), named in error
@@ -40,6 +42,7 @@ import type {
   FlowConfig,
   FlowDefaults,
   FlowBudgets,
+  FlowRetention,
   FlowChannels,
   FlowEgressChannel,
   StationConfig,
@@ -53,6 +56,7 @@ import type {
   HarnessSessionConfig,
   SettingType,
 } from '../types/kernel';
+import { normalizeKeepPattern } from '../run/run-folder';
 import { findCycleNodes } from './dag-utils';
 import { resolveSettings, substituteSettings, unknownSetting, SETTING_KEYS, typeText, type SettingsInput } from './settings';
 import { validateTokenWeights } from '../control/token-weights';
@@ -319,6 +323,8 @@ interface RawYaml {
     /** Per-run filesystem workspace (the original ingress-attribution work step 2): 'per_run' | 'shared'. */
     workspace?: unknown;
   };
+  /** Validated in validateRetention (issue #222). */
+  retention?: RawRetention;
   terminal_lanes?: string[];
   stations?: RawStation[];
   channels?: Omit<FlowChannels, 'ingress'> & { ingress?: RawIngress };
@@ -326,6 +332,13 @@ interface RawYaml {
   prerequisites?: unknown;
 }
 
+interface RawRetention {
+  completed_days?: unknown;
+  failed_days?: unknown;
+  max_size_gb?: unknown;
+  keep?: unknown;
+  confirm?: { command?: unknown; args?: unknown; timeout_seconds?: unknown };
+}
 interface RawSession { key?: unknown }
 interface RawInputScope { owned_dir?: unknown }
 interface RawImageInput { path?: unknown }
@@ -367,6 +380,10 @@ export const FLOW_KEYS = {
     per_card: { max_execution_attempts: true },
     liveness: { no_progress_minutes: true },
     token_weights: { cache_read: true, cache_creation: true },
+  },
+  retention: {
+    completed_days: true, failed_days: true, max_size_gb: true, keep: true,
+    confirm: { command: true, args: true, timeout_seconds: true },
   },
   security: { bash: { allow: true, deny_shell_metachars: true }, network_egress: true },
   channels: {
@@ -812,10 +829,8 @@ function isMapping(value: unknown): value is Record<string, unknown> {
  * A YAML number, boolean or null is an error rather than a conversion: the
  * parsed value no longer has the author's text (`1.50` is 1.5, `007` is 7).
  */
-function validateCommandArgs(station: RawStation): FlowValidationError[] {
-  const command: unknown = station.worker?.command;
-  const args: unknown = station.worker?.args ?? [];
-  const name = `station '${station.id}'`;
+function validateCommandArgs(name: string, command: unknown, givenArgs?: unknown): FlowValidationError[] {
+  const args = givenArgs ?? [];
   const errors: FlowValidationError[] = [];
   const invalid = (what: string): void => {
     errors.push({ code: 'INVALID_COMMAND_ARG', message: `${name} ${what}` });
@@ -1648,6 +1663,8 @@ function collectErrors(
     });
   }
 
+  if (yaml.retention !== undefined) errors.push(...validateRetention(yaml));
+
   // ── 8b. prerequisites — fail-closed type check ───────────────────────────────
   // A present `prerequisites` must be an array of strings. Any other shape
   // (bare string, number, mapping) is rejected at load so the executor and
@@ -1842,7 +1859,9 @@ function collectErrors(
   // 11a. Runs for every deterministic station, with or without `next`: the
   // spawn check refuses the same command on both.
   for (const station of stations) {
-    if (resolveStationKind(station) === 'deterministic') errors.push(...validateCommandArgs(station));
+    if (resolveStationKind(station) === 'deterministic') {
+      errors.push(...validateCommandArgs(`station '${station.id}'`, station.worker?.command, station.worker?.args));
+    }
   }
 
   for (const station of stations) {
@@ -1876,7 +1895,7 @@ function collectErrors(
         bashAllowList !== undefined &&
         !bashAllowList.includes(command) &&
         // Allowlisting a command that 11a refuses would not make it run.
-        validateCommandArgs({ ...station, worker: { command } }).length === 0
+        validateCommandArgs('', command).length === 0
       ) {
         // 11. COMMAND_NOT_ALLOWLISTED ────────────────────────────────────────
         errors.push({
@@ -2726,6 +2745,85 @@ function validateHostLock(station: RawStation): FlowValidationError[] {
   return [];
 }
 
+const DEFAULT_CONFIRM_TIMEOUT_SECONDS = 30;
+
+/**
+ * The `retention` block (issue #222). It decides which files are deleted, so
+ * nothing about it is guessed: a value that is not understood is an error.
+ */
+function validateRetention(yaml: RawYaml): FlowValidationError[] {
+  const errors: FlowValidationError[] = [];
+  const bad = (why: string): void => { errors.push({ code: 'INVALID_RETENTION', message: `retention${why}` }); };
+  const block: unknown = yaml.retention;
+  if (!isMapping(block)) {
+    bad(' must be a mapping');
+    return errors;
+  }
+  if (yaml.defaults?.workspace !== 'per_run') {
+    bad(' needs defaults.workspace: per_run. Runs that share the project root have no folder of their own to remove');
+  }
+  const { completed_days, failed_days, max_size_gb, keep, confirm } = block as RawRetention;
+  if (completed_days === undefined && failed_days === undefined && max_size_gb === undefined) {
+    bad(' must set at least one of completed_days, failed_days and max_size_gb');
+  }
+  const isNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+  for (const [name, days] of Object.entries({ completed_days, failed_days })) {
+    if (days !== undefined && !(isNumber(days) && days >= 0)) bad(`.${name} must be a number of days, 0 or more`);
+  }
+  if (max_size_gb !== undefined && !(isNumber(max_size_gb) && max_size_gb > 0)) bad('.max_size_gb must be a number above 0');
+  if (keep !== undefined && !Array.isArray(keep)) bad('.keep must be a list of file patterns');
+  for (const [i, pattern] of (Array.isArray(keep) ? keep : []).entries()) {
+    const problem = keepPatternProblem(pattern);
+    if (problem !== undefined) bad(`.keep[${i}] ${problem}`);
+  }
+  if (confirm === undefined) return errors;
+  if (!isMapping(confirm)) {
+    bad('.confirm must be a mapping with a command');
+    return errors;
+  }
+  const timeout = confirm.timeout_seconds;
+  if (timeout !== undefined && !(Number.isInteger(timeout) && (timeout as number) >= 1 && (timeout as number) <= 3600)) {
+    bad('.confirm.timeout_seconds must be a whole number from 1 to 3600');
+  }
+  if (confirm.command === undefined || confirm.command === '') {
+    bad('.confirm needs a command');
+    return errors;
+  }
+  const unsafe = validateCommandArgs('retention.confirm', confirm.command, confirm.args);
+  const allowed = yaml.security?.bash?.allow;
+  if (unsafe.length === 0 && allowed !== undefined && !allowed.includes(confirm.command as string)) {
+    errors.push({ code: 'COMMAND_NOT_ALLOWLISTED', message: `retention.confirm command '${String(confirm.command)}' is not in security.bash.allow` });
+  }
+  return [...errors, ...unsafe];
+}
+
+function keepPatternProblem(pattern: unknown): string | undefined {
+  if (typeof pattern !== 'string') return 'must be a string';
+  if (pattern.startsWith('/')) return `'${pattern}' must be relative to the run folder`;
+  // `!` would invert the pattern and keep, or remove, the opposite of what it seems to say.
+  if (pattern.startsWith('!')) return `'${pattern}' cannot start with '!'`;
+  if (/(^|[/{,])\.\.([/},]|$)/.test(pattern)) return `'${pattern}' must stay inside the run folder`;
+  if (['', '.'].includes(normalizeKeepPattern(pattern))) return `'${pattern}' names no file`;
+  return undefined;
+}
+
+function buildRetention(raw: RawRetention): FlowRetention {
+  const { completed_days, failed_days, max_size_gb, confirm } = raw as Record<'completed_days' | 'failed_days' | 'max_size_gb', number | undefined> & RawRetention;
+  return {
+    ...(completed_days !== undefined && { completedDays: completed_days }),
+    ...(failed_days !== undefined && { failedDays: failed_days }),
+    ...(max_size_gb !== undefined && { maxSizeBytes: max_size_gb * 1e9 }),
+    keep: (raw.keep as string[] | undefined) ?? [],
+    ...(confirm !== undefined && {
+      confirm: {
+        command: confirm.command as string,
+        args: (confirm.args as string[] | undefined) ?? [],
+        timeoutSeconds: (confirm.timeout_seconds as number | undefined) ?? DEFAULT_CONFIRM_TIMEOUT_SECONDS,
+      },
+    }),
+  };
+}
+
 /**
  * Validate every station's `skip_when` (issue #32). A skipped station runs no
  * worker and writes none of its outputs, and the kernel moves the card to the
@@ -3333,6 +3431,7 @@ export function loadFlow(
     happyPathNext,
     project_root: yaml.project_root !== undefined ? join(flowDir, yaml.project_root) : undefined,
     defaults: flowDefaults,
+    ...(yaml.retention !== undefined && { retention: buildRetention(yaml.retention) }),
     prerequisites: Object.freeze(Array.isArray(yaml.prerequisites) ? (yaml.prerequisites as string[]) : []) as string[],
   };
 

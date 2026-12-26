@@ -38,7 +38,7 @@ import { processStartTime } from '../worker/owner-tag';
 import { runBudgetTokens } from '../run/run-passes';
 import { runWallClockSeconds } from '../run/run-allowance';
 import type { CallerBudget, RunEngineArgs, SpawnedWorker } from '../cli/main';
-import { deriveSubflowRunId } from '../run/run-id';
+import { subflowChildRunId } from '../run/run-cleanup';
 import type { StartWorkCommand, StartWorkMessage } from '../worker/ipc-protocol';
 import { parseWorkerMessage, sanitizeStderrTail, serializeWorkerMessage } from '../worker/ipc-protocol';
 import type { ModelAdapter } from '../worker/adapter';
@@ -5592,7 +5592,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
 export interface SubflowInvocation {
   /** Absolute child flow.yaml path (loader-resolved, cycle/depth-validated). */
   flowPath: string;
-  /** Derived child run id (deriveSubflowRunId) — deterministic per attempt. */
+  /** Derived child run id (subflowChildRunId) — deterministic per attempt. */
   runId: string;
   /** Absolute path of the seed artifact for the child's entry station, if the
    *  calling station declares an input. */
@@ -5812,11 +5812,11 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
     let callsMade = 0;
     let scrapReason = 'subflow-failed';
     let cause = cardStop('subflow_failed',
-      { child_run_id: deriveSubflowRunId(runId, stationId, card.attempt), child_cause: null }, scrapReason);
+      { child_run_id: subflowChildRunId(db, runId, stationId, card.attempt), child_cause: null }, scrapReason);
 
     while (callsMade < maxExecutionAttempts) {
       const attemptIndex = card.attempt + callsMade;
-      const childRunId = deriveSubflowRunId(runId, stationId, attemptIndex);
+      const childRunId = subflowChildRunId(db, runId, stationId, attemptIndex);
       const invokeStartedAt = Date.now();
 
       // Parent's remaining budget = the child's ceiling. Infinity → undefined

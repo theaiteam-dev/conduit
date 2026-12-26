@@ -47,11 +47,12 @@
 
 import { randomBytes } from 'node:crypto';
 import {
-  closeSync, constants as C, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync,
-  rmdirSync, unlinkSync, writeSync, type Stats,
+  closeSync, constants as C, fchmodSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync,
+  unlinkSync, writeSync,
 } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { makeProcessNonDumpable } from '../cli/non-dumpable';
+import { at, errnoOf, lstatAt, openDirAt, removeAt, removeEntry, type AnchoredDeps } from './anchored-fs';
 import { isValidSessionId, PROJECTS_DIR, SESSION_SUBDIR } from './harness-session-store';
 
 export const HELPER_EXIT_ABSENT = 3;
@@ -60,63 +61,7 @@ export const HELPER_EXIT_USAGE = 2;
 const COPY_CHUNK_BYTES = 1 << 20;
 const PROBE_FILE = 'probe';
 
-/** Test hook: runs for each entry after it is inspected and before it is opened, the window a racing process would use. */
-export interface AnchoredDeps {
-  beforeOpen?: (parentFd: number, name: string) => void;
-  /** Test hook: replaces the renames that put a new session in place. */
-  rename?: (from: string, to: string) => void;
-}
-
-/** A name inside the directory open at `fd`, reached through that descriptor rather than a path. */
-function at(fd: number, name: string): string {
-  return `/proc/self/fd/${fd}/${name}`;
-}
-
 const myUid = (): number => process.getuid?.() ?? -1;
-
-function errnoOf(err: unknown): string | undefined {
-  return (err as { code?: string }).code;
-}
-
-/** Remove a file or an empty directory that a racing process may already have removed: missing is done. */
-function removeEntry(path: string, remove: (p: string) => void): void {
-  try {
-    remove(path);
-  } catch (err) {
-    if (errnoOf(err) !== 'ENOENT') throw err;
-  }
-}
-
-function lstatAt(fd: number, name: string): Stats | undefined {
-  try {
-    return lstatSync(at(fd, name));
-  } catch (err) {
-    if (errnoOf(err) === 'ENOENT') return undefined;
-    throw err;
-  }
-}
-
-/**
- * Open the directory `name` inside `parentFd` without following a link.
- * Undefined when it is missing, a link, or not a directory (including one
- * swapped in after the caller looked).
- */
-function openDirAt(parentFd: number, name: string, deps: AnchoredDeps): number | undefined {
-  deps.beforeOpen?.(parentFd, name);
-  let fd: number;
-  try {
-    fd = openSync(at(parentFd, name), C.O_RDONLY | C.O_NOFOLLOW | C.O_DIRECTORY);
-  } catch (err) {
-    const code = errnoOf(err);
-    if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR') return undefined;
-    throw err;
-  }
-  if (!fstatSync(fd).isDirectory()) {
-    closeSync(fd);
-    return undefined;
-  }
-  return fd;
-}
 
 /** Open the regular file `name` inside `parentFd` for reading, or undefined when it is not one. */
 function openFileAt(parentFd: number, name: string, deps: AnchoredDeps): number | undefined {
@@ -195,31 +140,6 @@ function copyTreeAt(srcFd: number, dstFd: number, deps: AnchoredDeps): void {
       copyFileAt(srcFd, name, dstFd, deps);
     }
   }
-}
-
-/**
- * Remove `name` inside `parentFd` and, for a directory, everything in it,
- * through descriptors. A link is removed, never followed. Missing is done.
- */
-export function removeAt(parentFd: number, name: string, deps: AnchoredDeps = {}): void {
-  const st = lstatAt(parentFd, name);
-  if (st === undefined) return;
-  if (!st.isDirectory()) {
-    removeEntry(at(parentFd, name), unlinkSync);
-    return;
-  }
-  const fd = openDirAt(parentFd, name, deps);
-  if (fd === undefined) {
-    // Swapped for something that is not a directory since the lstat: remove that entry instead.
-    removeEntry(at(parentFd, name), unlinkSync);
-    return;
-  }
-  try {
-    for (const entry of readdirSync(at(fd, '.'))) removeAt(fd, entry, deps);
-  } finally {
-    closeSync(fd);
-  }
-  removeEntry(at(parentFd, name), rmdirSync);
 }
 
 /**
