@@ -12,7 +12,9 @@ on:
       - "triage/**"
       - "docker-compose*.yml"
       - ".github/workflows/docker.yml"
+      - "native/**"
       - "scripts/run-as-container-test.sh"
+      - "scripts/test-container-init.sh"
       - "scripts/test-container-restart.sh"
       - "scripts/test-parallel.ts"
   push:
@@ -123,3 +125,6 @@ jobs:
 
       - name: Recover after replacing the listener container
         run: scripts/test-container-restart.sh
+
+      - name: Reap orphans, stop cleanly and return exit codes under the image's init
+        run: scripts/test-container-init.sh

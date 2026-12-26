@@ -24,8 +24,9 @@
 # (docs/harness-containment.md).
 #
 # --init puts an init process at PID 1 so orphaned test descendants are
-# reaped, as on a host; without it bun is PID 1 and the containment suite's
-# reap checks see zombies.
+# reaped, as on a host. --entrypoint replaces the image's own init (tini), so
+# without --init bun is PID 1 and the containment suite's reap checks see
+# zombies.
 #
 # Usage: scripts/run-as-container-test.sh [image-tag]
 set -eu

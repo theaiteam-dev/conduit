@@ -10,11 +10,31 @@ RUN apk add --no-cache gcc musl-dev
 COPY native/llexec/llexec.c /src/llexec.c
 RUN gcc -static -O2 -Wall -Wextra -Werror -o /llexec /src/llexec.c
 
+# Issue #233: the init that runs as PID 1. This is the static binary from the
+# upstream tini release, checked against the SHA-256 below, which is the one
+# published beside the release file. The build fails on an architecture with no
+# checksum here, on a mismatch, and on a binary that does not run. To move it,
+# change the version and both checksums, and the matching row in
+# docs/installation.md §1.
+RUN set -eu; \
+    case "$(uname -m)" in \
+      x86_64) arch=amd64 sum=c5b0666b4cb676901f90dfcb37106783c5fe2077b04590973b885950611b30ee ;; \
+      aarch64) arch=arm64 sum=eae1d3aa50c48fb23b8cbdf4e369d0910dfc538566bfd09df89a774aa84a48b9 ;; \
+      *) echo "no pinned tini binary for $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    wget -q -O /tini "https://github.com/krallin/tini/releases/download/v0.19.0/tini-static-$arch"; \
+    echo "$sum  /tini" | sha256sum -c -; \
+    chmod 0755 /tini; \
+    /tini --version
+
 FROM oven/bun:1.3.11-slim
 
 # The helper the executor runs each overlapped harness call under (ADR-0013).
 # On PATH, where src/worker/landlock-confinement.ts looks for it.
 COPY --from=llexec /llexec /usr/local/bin/llexec
+
+# The init in ENTRYPOINT below (issue #233).
+COPY --from=llexec /tini /usr/local/bin/tini
 
 # Create a non-root system group and user for least-privilege execution.
 # All container processes run as `conduit` — never as root.
@@ -66,4 +86,10 @@ USER conduit
 
 # Execute the TypeScript entry via Bun directly — no ahead-of-time build step.
 # Arguments are forwarded verbatim: `docker run <img> doctor` == `conduit doctor`.
-ENTRYPOINT ["bun", "src/cli/main.ts"]
+#
+# tini is PID 1 because bun does not reap orphaned processes: each one a station
+# or a HEALTHCHECK left behind stayed as a zombie until the container ended. It
+# forwards signals to the kernel and exits with the kernel's exit code. `-s`
+# makes it reap orphans, and print no warning, when it is not PID 1, as under
+# `docker run --init`.
+ENTRYPOINT ["/usr/local/bin/tini", "-s", "--", "bun", "src/cli/main.ts"]

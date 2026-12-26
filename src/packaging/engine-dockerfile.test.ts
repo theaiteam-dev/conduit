@@ -180,6 +180,21 @@ describe('engine Dockerfile — static content (unconditional)', () => {
     );
     expect(bunDispatch).toBeDefined();
   });
+
+  it('starts the kernel through tini, which reaps orphans even when it is not PID 1 (issue #233)', () => {
+    const entrypoints = readDockerfile().split('\n').filter((l) => /^\s*ENTRYPOINT\b/i.test(l));
+    expect(entrypoints).toEqual(['ENTRYPOINT ["/usr/local/bin/tini", "-s", "--", "bun", "src/cli/main.ts"]']);
+  });
+
+  it('pins a tini checksum for every architecture the workflows publish (issue #233)', () => {
+    const pinned = [...readDockerfile().matchAll(/\barch=(\w+) sum=[0-9a-f]{64} /g)].map((m) => `linux/${m[1]}`).sort();
+    for (const workflow of ['docker.yml', 'release.yml']) {
+      const text = readFileSync(join(REPO_ROOT, '.github/workflows', workflow), 'utf8');
+      const published = [...text.matchAll(/^\s*platforms:\s*(\S+)$/gm)].map((m) => m[1]!.split(',').sort());
+      expect(published.length).toBeGreaterThan(0);
+      for (const platforms of published) expect(platforms).toEqual(pinned);
+    }
+  });
 });
 
 // ===========================================================================

@@ -548,8 +548,11 @@ podman run --systemd=always --user root --entrypoint sh <image> -c '
   mkdir /sys/fs/cgroup/conduit &&
   chown -R conduit:conduit /sys/fs/cgroup/conduit &&
   echo $$ > /sys/fs/cgroup/conduit/cgroup.procs &&
-  exec setpriv --reuid=conduit --regid=conduit --init-groups bun src/cli/main.ts "$@"' sh doctor
+  exec setpriv --reuid=conduit --regid=conduit --init-groups tini -s -- bun src/cli/main.ts "$@"' sh doctor
 ```
+
+`--entrypoint` replaces the image's own init, so the last line starts the kernel through
+`tini` again ([`installation.md`](installation.md#pid-1-and-leftover-processes)).
 
 Docker mounts `/sys/fs/cgroup` read-only in every container that is not `--privileged`,
 and `--privileged` removes more isolation than this recovers, so under Docker expect the
@@ -801,7 +804,7 @@ podman run --systemd=always --user root --entrypoint sh <image> -c '
   exec setpriv --reuid=conduit --regid=conduit --init-groups \
     --inh-caps=-all,+setuid,+setgid --ambient-caps=-all,+setuid,+setgid \
     --bounding-set=-all,+setuid,+setgid \
-    env CONDUIT_HARNESS_USER=conduit-agent bun src/cli/main.ts "$@"' sh doctor
+    env CONDUIT_HARNESS_USER=conduit-agent tini -s -- bun src/cli/main.ts "$@"' sh doctor
 ```
 
 Add the login in the image rather than at start if the container's root filesystem is
