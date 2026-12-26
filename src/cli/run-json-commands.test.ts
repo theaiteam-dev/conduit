@@ -3,7 +3,6 @@
  * write, stdout holds one object, and every failure has its code.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { leaseClaimFor } from '../run/run-lock';
 import { Database } from 'bun:sqlite';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
