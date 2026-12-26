@@ -246,15 +246,19 @@ export class OwnRequestUsage {
     const reported = claudeResultBreakdown(result);
     const reportedTokens =
       reported === undefined ? 0 : CLASSES.reduce((acc, c) => acc + reported[c], 0);
-    const reportedCost = isCount(result.total_cost_usd) ? result.total_cost_usd : 0;
-    // With no usable token breakdown there is no share to scale by, so the cost is 0. Billing the whole
+    const reportedCost = isCount(result.total_cost_usd) ? result.total_cost_usd : null;
+    // With no usable token breakdown there is no share to scale by, so the cost is unknown (issue #235). Billing the whole
     // reported total instead would charge the earlier calls of the session again, which is the defect the
     // baseline exists to prevent; the estimate is already journaled as `session-baseline-missing`.
-    const cost = reportedTokens > 0 ? reportedCost * Math.min(1, ownTokens / reportedTokens) : 0;
-    const modelUsage = modelMap<Record<TokenClass, number> & { costUSD: number }>();
+    // A total of 0 needs no share.
+    const cost =
+      reportedCost === 0 ? 0
+      : reportedTokens > 0 && reportedCost !== null ? reportedCost * Math.min(1, ownTokens / reportedTokens)
+      : null;
+    const modelUsage = modelMap<Record<TokenClass, number> & { costUSD: number | null }>();
     for (const [model, sum] of Object.entries(byModel)) {
       const tokens = CLASSES.reduce((acc, c) => acc + sum[c], 0);
-      modelUsage[model] = { ...sum, costUSD: ownTokens > 0 ? cost * (tokens / ownTokens) : 0 };
+      modelUsage[model] = { ...sum, costUSD: cost === null ? null : cost * (tokens / Math.max(1, ownTokens)) };
     }
     return { ...result, modelUsage, total_cost_usd: cost };
   }

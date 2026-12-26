@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import type { JournalSpanEvent } from './events';
 import { emptyContext } from './context';
 import { deriveView, emptyFold, foldEvents, formatDuration, replay, type DeriveInput } from './projection';
 import {
@@ -168,4 +169,47 @@ test('formatDuration', () => {
   expect(formatDuration(0)).toBe('00:00');
   expect(formatDuration(2820)).toBe('47:00');
   expect(formatDuration(6740)).toBe('1:52:20');
+});
+
+test('issue #235: costs add up per card and per run, with the calls that reported none', () => {
+  let id = 0;
+  const span = (cardId: string, name: string, tokens: number | null, costUsd: number | null, extra: Partial<JournalSpanEvent> = {}): JournalSpanEvent => ({
+    source: 'journal', id: ++id, cardId, station: 's', attempt: 0, name, createdAt: 1, tokens, costUsd,
+    usageUnknown: false, durationMs: null, attributes: {}, ...extra,
+  });
+  const state = foldEvents(emptyFold(), [
+    span('a', 's.harness', 100, 0.5),
+    span('a', 's.harness', 100, null),
+    span('a', 's.harness', null, null, { usageUnknown: true }),
+    span('a', 'hitl.ask', null, null),
+    // Its child's total: 0.25 from the calls that reported one, and two that did not.
+    span('b', 's.subflow', 60, 0.25, { attributes: { calls_without_cost: 2 } }),
+    // A child that made no call.
+    span('b', 's.subflow', 0, null),
+  ]);
+  const view = deriveView(state, { ...live, snapshot: { ...scenarioSnapshot, cards: [] } });
+  const cost = (card: string) => view.rows.find((r) => r.id === card)?.cost;
+  expect(cost('a')).toEqual({ usd: 0.5, callsWithoutCost: 2 });
+  expect(cost('b')).toEqual({ usd: 0.25, callsWithoutCost: 2 });
+  expect(state.runCost).toEqual({ usd: 0.75, callsWithoutCost: 4 });
+});
+
+test('a newer span for the same subflow child replaces the earlier one; another child adds', () => {
+  let id = 0;
+  const sub = (child: string, tokens: number, costUsd: number, missing: number): JournalSpanEvent => ({
+    source: 'journal', id: ++id, cardId: 'a', station: 's', attempt: 0, name: 's.subflow', createdAt: 1, tokens, costUsd,
+    usageUnknown: false, durationMs: null, attributes: { child_run_id: child, calls_without_cost: missing },
+  });
+  const events = [sub('one', 100, 0.5, 2), sub('two', 10, 0.25, 0), sub('one', 160, 0.75, 3)];
+  const first = foldEvents(emptyFold(), events.slice(0, 2));
+  const state = foldEvents(first, events.slice(2));
+  for (const fold of [state, foldEvents(emptyFold(), events)]) {
+    expect(fold.runTokens).toBe(170);
+    expect(fold.runCost).toEqual({ usd: 1, callsWithoutCost: 3 });
+    const row = deriveView(fold, { ...live, snapshot: { ...scenarioSnapshot, cards: [] } }).rows.find((r) => r.id === 'a');
+    expect(row).toMatchObject({ tokens: 170, cost: { usd: 1, callsWithoutCost: 3 } });
+  }
+  // The input fold is untouched.
+  expect(first.runTokens).toBe(110);
+  expect(first.runCost).toEqual({ usd: 0.75, callsWithoutCost: 2 });
 });

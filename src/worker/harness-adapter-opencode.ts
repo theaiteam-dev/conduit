@@ -102,6 +102,7 @@ import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { redactEnvSecrets } from '../run/stop-cause';
 import type { BinaryProbe, HarnessAdapter, HarnessInvocation, HarnessResult, KnownUsage } from './harness-adapter';
+import { callCost, parseCost } from './call-cost';
 import {
   containedSpawn,
   resolveExecutable,
@@ -134,6 +135,8 @@ export interface OpenCodeHarnessAdapterConfig {
   projectRoot: string;
   /** Engine-default run_as login (issue #181, CONDUIT_HARNESS_USER). A station's own run_as wins. */
   runAs?: string;
+  /** Models that cost nothing (issue #235, CONDUIT_FREE_MODELS). */
+  freeModels?: readonly string[];
   /** Env var names visible to the child (NFR-Security-2), sourced from engine config. */
   envAllowlist: string[];
   /** opencode binary. Defaults to `opencode`, resolved on PATH. A path is used as given. */
@@ -203,7 +206,8 @@ interface ToolPart {
 }
 
 interface MessageUsage {
-  cost: number;
+  /** Null when the message carries no usable cost. */
+  cost: number | null;
   total: number;
   input: number;
   output: number;
@@ -211,6 +215,8 @@ interface MessageUsage {
   cacheRead: number;
   cacheWrite: number;
   model: string | undefined;
+  /** `provider/model`, the form a station requests it in. */
+  qualifiedModel: string | undefined;
 }
 
 interface SeenError {
@@ -255,12 +261,13 @@ function parseUsage(info: Json): MessageUsage | undefined {
   const cacheRead = num(cache.read) ?? 0;
   const cacheWrite = num(cache.write) ?? 0;
   return {
-    cost: num(info.cost) ?? 0,
+    cost: parseCost(info.cost),
     // opencode stores input, output, reasoning and cache as disjoint parts (input excludes cache,
     // output excludes reasoning), so their sum is the total when it is absent.
     total: num(tokens.total) ?? input + output + reasoning + cacheRead + cacheWrite,
     input, output, reasoning, cacheRead, cacheWrite,
     model: str(info.modelID),
+    qualifiedModel: str(info.providerID) !== undefined && str(info.modelID) !== undefined ? `${str(info.providerID)}/${str(info.modelID)}` : undefined,
   };
 }
 
@@ -1132,10 +1139,15 @@ export function createOpenCodeHarnessAdapter(config: OpenCodeHarnessAdapterConfi
         const buildUsage = (): KnownUsage | undefined => {
           if (usageByMessage.size === 0) return undefined;
           let tokens = 0, cost = 0, input = 0, output = 0, cacheRead = 0, cacheWrite = 0;
+          // The call has one cost, so one billed message without a figure makes it unknown.
+          let unpriced = false;
           let model: string | undefined;
           for (const u of usageByMessage.values()) {
             tokens += u.total;
-            cost += u.cost;
+            // A subagent can run another model, so the free list is applied to each message's own.
+            const messageCost = callCost(u.cost, u.qualifiedModel ?? u.model ?? call.model ?? config.model, config.freeModels);
+            if (messageCost !== null) cost += messageCost;
+            else if (u.total > 0) unpriced = true;
             input += u.input;
             // opencode reports reasoning apart from output. outputTokens follows the claude and codex
             // adapters, where output includes reasoning.
@@ -1146,8 +1158,8 @@ export function createOpenCodeHarnessAdapter(config: OpenCodeHarnessAdapterConfi
           }
           return {
             tokens,
-            // What opencode reports. A provider or model it has no price for reports 0.
-            cost,
+            // What opencode reports. A provider or model it has no price for reports 0, which stays 0.
+            cost: unpriced ? null : cost,
             breakdown: { inputTokens: input, outputTokens: output, cacheReadInputTokens: cacheRead, cacheCreationInputTokens: cacheWrite },
             ...(model !== undefined ? { model } : {}),
           };
@@ -1156,7 +1168,7 @@ export function createOpenCodeHarnessAdapter(config: OpenCodeHarnessAdapterConfi
         const withUsage = usage !== undefined ? { usage } : undefined;
 
         if (usage !== undefined) {
-          emit?.({ type: 'usage', tokens: usage.tokens, breakdown: usage.breakdown!, costUsd: usage.cost });
+          emit?.({ type: 'usage', tokens: usage.tokens, breakdown: usage.breakdown!, ...(usage.cost !== null && { costUsd: usage.cost }) });
         }
         if (outcome.kind === 'rate-limit') emit?.({ type: 'rate-limit', status: 'rate_limited', windows: [] });
         const sessionEnded = outcome.kind === 'idle';

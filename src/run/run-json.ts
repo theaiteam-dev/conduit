@@ -19,7 +19,8 @@ import { readRunSettings } from './run-settings';
 import type { ResolvedSetting } from '../types/kernel';
 import { hostLockWaits } from './host-lock-waits';
 import { isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness } from './run-lock';
-import { checkRunAppendable, leafRows, nextPassNumber, rawTokens, runBudgetTokens, type RunNotAppendableState } from './run-passes';
+import { checkRunAppendable, leafRows, nextPassNumber, runBudgetTokens, type RunNotAppendableState } from './run-passes';
+import { addCost, costSpanOf, isModelCall, spanCost } from './run-cost';
 import { formatReleaseAt, getRunState, getRunStopCause, type RunStateResult } from './run-state';
 import { isDeepStrictEqual } from 'node:util';
 import { parseStopCause, type CardStopCause, type RunStopCause } from './stop-cause';
@@ -315,15 +316,6 @@ export interface RunUsageJson {
   rows: UsageRowJson[];
 }
 
-/**
- * A stored cost, or null when the call reported none. Every adapter whose
- * provider gives no cost stores 0: both Codex adapters always do, and the
- * transform adapter does without a cost header. So 0 means "not reported".
- */
-function reportedCost(stored: number | null | undefined): number | null {
-  return stored == null || stored === 0 ? null : stored;
-}
-
 /** The part of a span's name after its station, or the whole name when it has no such prefix. */
 function spanKind(station: string, name: string): string {
   return name.startsWith(`${station}.`) ? name.slice(station.length + 1) : name;
@@ -365,20 +357,9 @@ function addCall(sum: UsageTotalsJson, row: LeafRow): void {
   } else {
     sum.calls_without_cache_split++;
   }
-  const cost = reportedCost(row.costUsd);
-  if (cost === null) sum.calls_without_cost++;
-  else sum.cost_usd = (sum.cost_usd ?? 0) + cost;
-}
-
-/**
- * Is this row a model call? A span with neither usage nor the unknown-usage
- * mark is not (a delivery, a HITL ask). A subflow span is left here only when
- * its child has no spans of its own, and then one that spent nothing is a
- * child that made no call.
- */
-function isCall(row: LeafRow): boolean {
-  if (row.hasUsage) return !(row.adapter?.startsWith('subflow:') === true && rawTokens(row) === 0);
-  return row.usageUnknown;
+  const cost = addCost({ usd: sum.cost_usd, callsWithoutCost: sum.calls_without_cost }, spanCost(costSpanOf(row)));
+  sum.cost_usd = cost.usd;
+  sum.calls_without_cost = cost.callsWithoutCost;
 }
 
 /** Usage per run, station, span kind, adapter and model. The run must exist. */
@@ -386,7 +367,7 @@ export function buildRunUsage(db: ConduitDB, runId: string): RunUsageJson {
   const totals = emptyTotals();
   const rows = new Map<string, UsageRowJson>();
   for (const leaf of leafRows(db, runId)) {
-    if (!isCall(leaf)) continue;
+    if (!isModelCall(costSpanOf(leaf))) continue;
     const identity = {
       run_id: leaf.runId,
       station: leaf.station,
@@ -585,7 +566,7 @@ function exportSpan(span: StoredJournalSpan): ExportSpanJson {
     cache_read_input_tokens: cacheRead,
     cache_creation_input_tokens: cacheCreation,
     output_tokens: span.outputTokens ?? null,
-    cost_usd: reportedCost(span.costUsd),
+    cost_usd: span.costUsd ?? null,
     duration_ms: span.durationMs ?? null,
     prompt_version: span.promptTemplateVersion ?? null,
     agent: span.agent ?? null,
@@ -617,7 +598,7 @@ function exportHarnessEvent(event: StoredHarnessEvent): ExportHarnessEventJson {
     cache_read_input_tokens: event.breakdown?.cacheReadInputTokens ?? null,
     cache_creation_input_tokens: event.breakdown?.cacheCreationInputTokens ?? null,
     output_tokens: event.breakdown?.outputTokens ?? null,
-    cost_usd: reportedCost(event.costUsd),
+    cost_usd: event.costUsd,
     context_tokens: event.contextTokens,
     rate_limit_status: event.rateLimitStatus,
     rate_limit_windows:

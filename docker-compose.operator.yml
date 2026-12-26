@@ -35,6 +35,8 @@ services:
       CONDUIT_BASE_URL: http://model:11434/v1
       # Secrets interpolated from host shell / .env file — never baked in (FR-5)
       CONDUIT_API_KEY: ${CONDUIT_API_KEY:-}
+      # Models that cost nothing, comma-separated (docs/installation.md)
+      CONDUIT_FREE_MODELS: ${CONDUIT_FREE_MODELS:-}
       CONDUIT_SLACK_SIGNING_SECRET: ${CONDUIT_SLACK_SIGNING_SECRET:-}
     depends_on:
       - model
@@ -54,6 +56,8 @@ services:
       CONDUIT_BASE_URL: http://model:11434/v1
       # Secrets interpolated from host shell / .env file — never baked in (FR-5)
       CONDUIT_API_KEY: ${CONDUIT_API_KEY:-}
+      # Models that cost nothing, comma-separated (docs/installation.md)
+      CONDUIT_FREE_MODELS: ${CONDUIT_FREE_MODELS:-}
     depends_on:
       - model
 

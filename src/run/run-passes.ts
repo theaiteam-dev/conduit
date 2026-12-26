@@ -17,6 +17,7 @@
  * state.
  */
 import type { ConduitDB, SpanBudgetRow } from '../persistence/db';
+import { costNotIn } from './run-cost';
 import {
   resolveTokenWeights,
   weightedUsageTokens,
@@ -123,17 +124,16 @@ export function leafRows(
       const childRows = leafRows(db, child, new Set([...seen, child]));
       if (childRows.length > 0) {
         const uncovered = rawTokens(row) - childRows.reduce((n, r) => n + rawTokens(r), 0);
-        // Below a nano-dollar is rounding left by the subtraction.
-        const costGap = (row.costUsd ?? 0) - childRows.reduce((n, r) => n + (r.costUsd ?? 0), 0);
-        const uncoveredCost = costGap > 1e-9 ? costGap : 0;
-        if (uncovered > 0 || uncoveredCost > 0) {
+        const uncoveredCost = costNotIn(row, childRows);
+        if (uncovered > 0 || uncoveredCost !== null) {
           childRows.push({
             ...row,
             adapter: null, childRunId: null, inputTokens: Math.max(uncovered, 0), outputTokens: 0,
             cacheReadInputTokens: 0, cacheCreationInputTokens: 0, cacheSplit: false, cacheCreationReported: false,
             // True for a cost with no tokens too: the zeros are the recorded figures.
             hasUsage: true, usageUnknown: false, durationMs: null,
-            costUsd: uncoveredCost,
+            // Tokens with no cost of their own are a call that reported none (issue #235).
+            costUsd: uncoveredCost, callsWithoutCost: 0,
           });
         }
         observeChild?.(child, childRows);

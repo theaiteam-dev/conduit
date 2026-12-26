@@ -71,6 +71,7 @@ import { cardStop, runStop, safeErrorText, type RunStopCause } from '../run/stop
 import { getHarnessOccupancy, formatHarnessOccupancy } from '../run/harness-occupancy';
 import { getCacheUsage, formatCacheUsage, formatSpanCacheSplit } from '../run/cache-usage';
 import { formatBudgetTokens } from '../run/budget-usage';
+import { formatCost, formatRunCost, runCost, spanCost } from '../run/run-cost';
 import { describeStoppedCard, type JsonErrorCode } from '../run/run-json';
 import { databasePaths, DEFAULT_JOURNAL_DB, DEFAULT_STATE_DB } from './db-paths';
 import {
@@ -129,7 +130,7 @@ import { verifySlackSignature, type HitlResumeSpawn } from '../ingress/adapters/
 import type { SocketSeam } from '../ingress/adapters/slack-socket';
 import { parseIngressBinding } from '../ingress/binding';
 import { formatHarnessEvent } from '../worker/harness-events-journal';
-import type { StoredHarnessEvent } from '../persistence/db';
+import type { StoredHarnessEvent, StoredJournalSpan } from '../persistence/db';
 
 // ---------------------------------------------------------------------------
 // Public interfaces
@@ -1134,6 +1135,8 @@ function printHaltedRunSummary(deps: CliDeps, runId: string): void {
   if (lines.length === 0) return;
   deps.io.err(`run ${JSON.stringify(runId)} halted — ${lines.length} card(s) did not reach done:`);
   for (const line of lines) deps.io.err(line);
+  const cost = formatRunCost(deps.db, runId);
+  if (cost !== null) deps.io.err(`  ${cost}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -2813,6 +2816,22 @@ async function cmdDoctor(argv: string[], deps: CliDeps): Promise<number> {
   return anyFail ? 1 : 0;
 }
 
+/** A model call's cost for `journal inspect` (issue #235), or null for any other span. */
+function formatSpanCost(span: StoredJournalSpan): string | null {
+  const carried = span.attributes['calls_without_cost'];
+  const subflow = span.adapter?.startsWith('subflow:') === true;
+  const total = spanCost({
+    costUsd: span.costUsd ?? null,
+    hasUsage: span.inputTokens != null,
+    usageUnknown: span.usageUnknown === true,
+    tokens: (span.inputTokens ?? 0) + (span.outputTokens ?? 0) + (span.cacheReadInputTokens ?? 0) + (span.cacheCreationInputTokens ?? 0),
+    subflow,
+    carried: typeof carried === 'number' ? carried : 0,
+  });
+  // A single call needs no count of what is missing. A subflow span is a sum, so it says how many.
+  return !subflow && total.usd === null && total.callsWithoutCost > 0 ? 'unknown' : formatCost(total);
+}
+
 /** Default number of trailing spans printed by `journal tail`. */
 const JOURNAL_TAIL_DEFAULT = 20;
 
@@ -2893,7 +2912,11 @@ async function cmdJournal(argv: string[], deps: CliDeps): Promise<number> {
   for (const span of printable) {
     // Issue #156: the cache split, on each span that records one.
     const cacheSplit = formatSpanCacheSplit(span);
-    deps.io.out(`[${span.cardId}] ${span.station}@${span.attempt} ${span.name}${cacheSplit === null ? '' : ` ${cacheSplit}`}`);
+    const cost = formatSpanCost(span);
+    deps.io.out(
+      `[${span.cardId}] ${span.station}@${span.attempt} ${span.name}` +
+        `${cacheSplit === null ? '' : ` ${cacheSplit}`}${cost === null ? '' : ` cost ${cost}`}`,
+    );
     if (span.invocationId != null) printEvents(eventsByInvocation.get(span.invocationId) ?? []);
   }
 
@@ -3319,6 +3342,9 @@ function printRunStatus(runId: string, deps: CliDeps): number {
   if (cache !== null) {
     for (const line of formatCacheUsage(cache)) deps.io.out(line);
   }
+  // Issue #235: the reported cost, and how many calls reported none.
+  const costLine = state.status === 'not_found' ? null : formatRunCost(deps.db, runId);
+  if (costLine !== null) deps.io.out(costLine);
   // Issue #125: when cache weighting makes the budget figure differ from
   // raw tokens, say both, with the weights from the run's flow file.
   const budgetLine = state.status === 'not_found' ? null : formatBudgetTokens(deps.db, runId);
@@ -3902,7 +3928,8 @@ export function buildProductionDeps(): CliDeps {
       // with its own budgets.token_weights over that adapter's defaults.
       const usage = db.getRunUsageTotals(invocation.runId);
       const byAdapter = runUsageByAdapter(db, invocation.runId);
-      const spend = { tokens: usage.tokens, costUsd: usage.costUsd, byAdapter };
+      const cost = runCost(db, invocation.runId);
+      const spend = { tokens: usage.tokens, costUsd: cost.usd, callsWithoutCost: cost.callsWithoutCost, byAdapter };
       // Issue #217: read before the outcomes below, all of which carry it.
       const cause = getRunStopCause(db, invocation.runId);
 

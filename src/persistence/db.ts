@@ -646,7 +646,8 @@ export interface JournalSpanInput {
      */
     inputTokens: number;
     outputTokens: number;
-    costUsd: number;
+    /** Null (stored NULL) when the call reported no cost (issue #235). */
+    costUsd: number | null;
     /** Cache-read input, when the adapter reports it separately. */
     cacheReadInputTokens?: number;
     /** Cache-creation input, when the adapter reports it separately. */
@@ -724,7 +725,7 @@ export interface StoredJournalSpan {
   /** The next four are read by getJournalSpansForRun only (issue #216). */
   outputTokens?: number | null;
   model?: string | null;
-  /** The stored cost. An adapter that reports none stores 0 (run/run-json.ts `reportedCost`). */
+  /** The reported cost; null when there is none. Rows from before issue #235 hold 0 for both. */
   costUsd?: number | null;
   /** When the row was written, epoch seconds. */
   createdAt?: number;
@@ -752,6 +753,8 @@ export interface SpanBudgetRow {
   /** The call ran and reported no usage. */
   usageUnknown: boolean;
   costUsd: number | null;
+  /** On a `<station>.subflow` span: the child's calls with no reported cost. 0 on any other. */
+  callsWithoutCost: number;
   durationMs: number | null;
 }
 
@@ -1328,10 +1331,11 @@ export interface ConduitDB {
     runId: string, cardId: string, station: string, attempt: number, names: readonly string[],
   ): { name: string; attributes: Record<string, unknown> } | null;
   /**
-   * Total journaled token/cost spend for an entire run (the original multi-flow engine work): a parent
-   * flow attributes a subflow child's spend into its own budgets from this.
+   * Total journaled tokens for an entire run (the original multi-flow engine work): a parent
+   * flow attributes a subflow child's spend into its own budgets from this. A run's cost is
+   * run/run-cost.ts `runCost`, which also counts the calls that reported none.
    */
-  getRunUsageTotals(runId: string): { tokens: number; costUsd: number };
+  getRunUsageTotals(runId: string): { tokens: number };
   /**
    * Issue #125: one row per journal span of the run, with the adapter that
    * billed it (null when the span records none), the child run id a
@@ -1985,7 +1989,9 @@ class ConduitDBImpl implements ConduitDB {
            SUM(output_tokens)   AS output_tokens,
            SUM(cache_read_input_tokens)     AS cache_read_input_tokens,
            SUM(cache_creation_input_tokens) AS cache_creation_input_tokens,
-           SUM(cost_usd)        AS cost_usd
+           SUM(cost_usd)        AS cost_usd,
+           -- A subflow row stands for its child's calls and carries how many of them have no cost.
+           SUM(MAX(COALESCE(json_extract(attributes_json, '$.calls_without_cost'), 0), cost_usd IS NULL)) AS calls_without_cost
          FROM journal
          WHERE card_id = $card_id
            AND station = $station
@@ -2000,6 +2006,7 @@ class ConduitDBImpl implements ConduitDB {
         cache_read_input_tokens: number | null;
         cache_creation_input_tokens: number | null;
         cost_usd: number | null;
+        calls_without_cost: number;
       } | undefined;
 
     // No usage rows for this triple → no cost attribution.
@@ -2014,7 +2021,8 @@ class ConduitDBImpl implements ConduitDB {
       'gen_ai.usage.cache_read_input_tokens': row.cache_read_input_tokens ?? 0,
       'gen_ai.usage.cache_creation_input_tokens': row.cache_creation_input_tokens ?? 0,
       'gen_ai.request.model': row.model,
-      cost_usd: row.cost_usd ?? 0,
+      cost_usd: row.cost_usd,
+      calls_without_cost: row.calls_without_cost,
     };
   }
 
@@ -2065,7 +2073,7 @@ class ConduitDBImpl implements ConduitDB {
     }));
   }
 
-  getRunUsageTotals(runId: string): { tokens: number; costUsd: number } {
+  getRunUsageTotals(runId: string): { tokens: number } {
     const row = this.journalDb
       .prepare(
         // ALL FOUR token columns. input_tokens is uncached input only (issue
@@ -2078,13 +2086,12 @@ class ConduitDBImpl implements ConduitDB {
              COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
              + COALESCE(cache_read_input_tokens, 0)
              + COALESCE(cache_creation_input_tokens, 0)
-           ), 0) AS tokens,
-           COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS cost_usd
+           ), 0) AS tokens
          FROM journal
          WHERE run_id = $run_id AND ${CURRENT_USAGE}`,
       )
-      .get({ $run_id: runId }) as { tokens: number; cost_usd: number };
-    return { tokens: row.tokens, costUsd: row.cost_usd };
+      .get({ $run_id: runId }) as { tokens: number };
+    return { tokens: row.tokens };
   }
 
   getSpanBudgetRows(runId: string): SpanBudgetRow[] {
@@ -2094,6 +2101,7 @@ class ConduitDBImpl implements ConduitDB {
                 input_tokens IS NOT NULL AS has_usage,
                 cache_creation_input_tokens IS NOT NULL AS creation_reported,
                 json_extract(attributes_json, '$.child_run_id') AS child_run_id,
+                json_extract(attributes_json, '$.calls_without_cost') AS calls_without_cost,
                 COALESCE(input_tokens, 0) AS input_tokens,
                 COALESCE(output_tokens, 0) AS output_tokens,
                 COALESCE(cache_read_input_tokens, 0) AS cache_read,
@@ -2115,6 +2123,7 @@ class ConduitDBImpl implements ConduitDB {
         has_usage: number;
         creation_reported: number;
         child_run_id: unknown;
+        calls_without_cost: unknown;
         input_tokens: number;
         output_tokens: number;
         cache_read: number;
@@ -2133,6 +2142,7 @@ class ConduitDBImpl implements ConduitDB {
       cacheCreationReported: r.creation_reported === 1,
       adapter: r.adapter,
       childRunId: typeof r.child_run_id === 'string' ? r.child_run_id : null,
+      callsWithoutCost: typeof r.calls_without_cost === 'number' ? r.calls_without_cost : 0,
       inputTokens: r.input_tokens,
       outputTokens: r.output_tokens,
       cacheReadInputTokens: r.cache_read,

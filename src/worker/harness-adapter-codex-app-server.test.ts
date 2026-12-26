@@ -1182,7 +1182,7 @@ describe('codex-app-server adapter: hold', () => {
     expect(decisionOf(answered[0]!)).toBe('cancel');
     expect(err.code).toBe(HARNESS_GATE_HOLD_CODE);
     expect(err.message).toContain('needs_human');
-    expect(err.usage).toMatchObject({ tokens: 120, cost: 0 });
+    expect(err.usage).toMatchObject({ tokens: 120, cost: null });
   });
 
   it('carries no usage, and invents none, when nothing was reported before the hold', async () => {
@@ -1291,10 +1291,29 @@ describe('codex-app-server adapter: usage', () => {
     const out = await adapterWith(server).invoke(invocation());
     const usage = out.usage as KnownUsage;
     expect(usage.tokens).toBe(320);
-    expect(usage.cost).toBe(0);
+    expect(usage.cost).toBeNull();
     expect(usage.breakdown).toEqual({ inputTokens: 90, outputTokens: 70, cacheReadInputTokens: 160, cacheCreationInputTokens: 0 });
     expect(usage.model).toBe('gpt-fake');
     expect(out.outputs).toEqual([]);
+  });
+
+  it('issue #235: the protocol carries no cost, so the call is unknown unless its model is declared free', async () => {
+    const costOf = async (freeModels: string[], model?: string) => {
+      const server = fakeServer((p) => {
+        // No version sends a cost. One that did would not be read as a figure in dollars.
+        p.usage('thr-root', { ...USAGE_A, cost: 0.5 } as never);
+        p.completeTurn();
+      });
+      const sink = collect();
+      const { usage } = await adapterWith(server, { freeModels }).invoke(invocation({ onEvent: sink.onEvent, ...(model !== undefined && { model }) }));
+      return { cost: (usage as KnownUsage).cost, event: sink.events.find((e) => e.type === 'usage') };
+    };
+    const unknown = await costOf(['other']);
+    expect(unknown.cost).toBeNull();
+    expect(unknown.event).not.toHaveProperty('costUsd');
+    // 'gpt-fake' is the model the server says it billed; a requested model wins over it.
+    expect(await costOf(['gpt-fake'])).toMatchObject({ cost: 0, event: { costUsd: 0 } });
+    expect((await costOf(['gpt-fake'], 'gpt-other')).cost).toBeNull();
   });
 
   it('counts cache writes as their own class and not as fresh input', async () => {

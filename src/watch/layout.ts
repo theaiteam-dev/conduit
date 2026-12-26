@@ -13,6 +13,7 @@
  * card_log records no times (schema gap `card-log-timestamp`).
  */
 
+import { dollars, formatCost, type CostTotal } from '../run/run-cost';
 import { COLORS, stationHue } from './palette';
 import { formatDuration, formatTokens, type Meter, type RowView, type WatchView } from './projection';
 
@@ -146,7 +147,7 @@ function legendLine(view: WatchView): Line {
 }
 
 // Column widths for a card row, inside the side borders.
-const COL = { marker: 1, name: 26, lane: 14, tokens: 9, cost: 9, attempt: 7, rework: 8, state: 15 };
+const COL = { marker: 1, name: 26, lane: 14, tokens: 9, cost: 13, attempt: 7, rework: 8, state: 15 };
 const FIXED = COL.marker + COL.name + COL.lane + COL.tokens + COL.cost + COL.attempt + COL.rework + COL.state + 2;
 
 function columnHeader(inner: number): Line {
@@ -225,6 +226,12 @@ function stateSegment(row: RowView): Segment {
   }
 }
 
+/** `$1.24`, `$1.24+3?` when 3 calls reported no cost, `3?` when no call did, `·` when there was no call. */
+function costCell({ usd, callsWithoutCost }: CostTotal): string {
+  if (usd === null) return callsWithoutCost > 0 ? `${callsWithoutCost}?` : '·';
+  return `${dollars(usd)}${callsWithoutCost > 0 ? `+${callsWithoutCost}?` : ''}`;
+}
+
 function cardLine(row: RowView, inner: number, selected: boolean): Line {
   const trailWidth = inner - FIXED;
   const textColor = row.state === 'done' ? COLORS.doneText : COLORS.textBold;
@@ -239,7 +246,7 @@ function cardLine(row: RowView, inner: number, selected: boolean): Line {
     ...fitLine(trail, trailWidth),
     { text: ' ' },
     { text: fit(row.tokens > 0 ? formatTokens(row.tokens) : '·', COL.tokens, 'right'), fg: COLORS.textNormal },
-    { text: fit(row.costUsd > 0 ? `$${row.costUsd.toFixed(2)}` : '·', COL.cost, 'right'), fg: COLORS.textNormal },
+    { text: fit(costCell(row.cost), COL.cost, 'right'), fg: COLORS.textNormal },
     { text: fit(attempt, COL.attempt, 'right'), fg: COLORS.textNormal },
     { text: fit(rework, COL.rework, 'right'), fg: row.reworks > 0 ? COLORS.rework : COLORS.textDim },
     stateSegment(row),
@@ -260,7 +267,7 @@ export function statusSegments(row: RowView | undefined): Line {
   if (row.reworks > 0 || row.reworkCap !== null) {
     out.push(normal(` · rework ${row.reworks}/${row.reworkCap ?? '?'}`));
   }
-  out.push(sep, normal(`$${row.costUsd.toFixed(2)} · ${formatTokens(row.tokens)} tok`), sep);
+  out.push(sep, normal(`${formatCost(row.cost) ?? 'no model calls'} · ${formatTokens(row.tokens)} tok`), sep);
   if (row.state === 'held') {
     out.push({ text: 'HELD', fg: COLORS.held, bold: true });
     out.push(normal(row.heldForSec !== null ? ` for ${formatDuration(row.heldForSec)} · on_timeout ` : ' · on_timeout '));

@@ -129,6 +129,12 @@ user or CI consumer actually sees, not internal implementation details.
   a gateway that answers HTTP 400, for `run` and for `resume`. A driver killed
   with SIGKILL reads `driver_died`. It runs in the `blackbox` job with the rest
   of the directory.
+- `unknown-cost.test.ts`: a model call whose gateway reports no cost is unknown
+  in every total, never $0 (issue #235). A priced call, one with no cost header,
+  and a subflow and its own subflow with one unpriced call each: `run status`,
+  `run usage --json`, `journal inspect` and the halted-run summary count what is
+  missing. `CONDUIT_FREE_MODELS` turns the missing figures of the models it names
+  into 0 and leaves a reported figure alone.
 - `cache-aware-budget.test.ts`: the run token budget counts cache reads at
   the billing adapter's weight, 0.1 for `claude-headless`, unless the flow's
   `budgets.token_weights` sets one (issue #125, ADR-0014). Two Claude harness

@@ -334,6 +334,36 @@ describe('claude-headless adapter: tools narrowing (AC3)', () => {
   });
 });
 
+describe('claude-headless adapter: cost (issue #235)', () => {
+  const payload = (cost: unknown) =>
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'x', total_cost_usd: cost, usage: { input_tokens: 3, output_tokens: 4 } });
+
+  it.each([
+    ['a figure', 0.0123, 0.0123],
+    ['an explicit 0', 0, 0],
+    ['no cost', undefined, null],
+    ['a cost that is not a number', 'free', null],
+    ['a negative cost', -1, null],
+  ])('%s', async (_label, cost, expected) => {
+    const { usage } = await makeAdapter({ run: makeRun({ stdout: payload(cost) }).run }).invoke(invocation());
+    expect(usage).toMatchObject({ tokens: 7, cost: expected });
+  });
+
+  it('a crashed call with no cost keeps its tokens', async () => {
+    const err = await makeAdapter({ run: makeRun({ stdout: payload(undefined), exitCode: 1 }).run }).invoke(invocation()).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as { code?: string }).code).toBe('harness-nonzero-exit');
+    expect(usageFromThrow(err)).toMatchObject({ tokens: 7, cost: null });
+  });
+
+  it('a free model costs 0 only when no figure was reported', async () => {
+    const cost = async (reported: unknown) =>
+      (await makeAdapter({ freeModels: ['local'], run: makeRun({ stdout: payload(reported) }).run }).invoke(invocation({ model: 'local' }))).usage;
+    expect(await cost(undefined)).toMatchObject({ cost: 0 });
+    expect(await cost(0.5)).toMatchObject({ cost: 0.5 });
+  });
+});
+
 // ---------------------------------------------------------------------------
 // AC4 — malformed / unexpected / errored / timed-out payloads REJECT with a
 // named error, never a silent zero-usage success.
@@ -349,8 +379,6 @@ describe('claude-headless adapter: named parse failures, never silent zero-usage
     ['usage is null', { stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'x', total_cost_usd: 0.1, usage: null }) }],
     ['usage is a string', { stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'x', total_cost_usd: 0.1, usage: 'a string' }) }],
     ['usage is an array', { stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'x', total_cost_usd: 0.1, usage: [] }) }],
-    ['total_cost_usd is absent', { stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'x', usage: { input_tokens: 1, output_tokens: 1 } }) }],
-    ['total_cost_usd is non-numeric', { stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'x', total_cost_usd: 'free', usage: { input_tokens: 1, output_tokens: 1 } }) }],
     ['the harness reports is_error', { stdout: JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'boom', total_cost_usd: 0.1, usage: { input_tokens: 1, output_tokens: 1 } }) }],
   ])('rejects when %s — a named claude-headless error', async (_label, spawn) => {
     const adapter = makeAdapter({ run: makeRun(spawn).run });
@@ -873,10 +901,10 @@ describe('buildKnownUsage: tokens come from modelUsage (issue #108)', () => {
     expect(usage?.breakdown).toEqual({ inputTokens: 7, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 });
   });
 
-  it('still requires a usage object and a numeric total_cost_usd', () => {
+  it('still requires a usage object, and reads a missing total_cost_usd as an unknown cost (issue #235)', () => {
     const modelUsage = { m: { inputTokens: 7 } };
     expect(buildKnownUsage({ type: 'result', total_cost_usd: 0.01, modelUsage }, undefined)).toBeUndefined();
-    expect(buildKnownUsage({ type: 'result', usage: {}, modelUsage }, undefined)).toBeUndefined();
+    expect(buildKnownUsage({ type: 'result', usage: {}, modelUsage }, undefined)).toMatchObject({ tokens: 7, cost: null });
   });
 });
 

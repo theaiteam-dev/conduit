@@ -24,6 +24,7 @@ import { openConduitDB, type ConduitDB, DEFAULT_RUN_ID } from '../persistence/db
 import { ensureCheckpointSchema } from '../checkpoint/checkpoint';
 import { loadFlow } from '../flow/load';
 import type { FlowConfig } from '../types/kernel';
+import { runCost } from '../run/run-cost';
 import { runExecutor } from './executor';
 import type { RunEngineArgs } from '../cli/main';
 import type { ModelAdapter } from '../worker/adapter';
@@ -369,9 +370,10 @@ describe('the original per-run usage-attribution work — harness usage attribut
 
     expect(db.getCard(REAL_RUN, 'entry')?.lane).toBe('done');
     // The harness spend lands under the owning run...
-    expect(db.getRunUsageTotals(REAL_RUN)).toEqual({ tokens: 120, costUsd: 0.02 });
+    expect(db.getRunUsageTotals(REAL_RUN)).toEqual({ tokens: 120 });
+    expect(runCost(db, REAL_RUN)).toEqual({ usd: 0.02, callsWithoutCost: 0 });
     // ...and NOT under the global default sweep (the exact per-run usage-attribution work mis-attribution).
-    expect(db.getRunUsageTotals(DEFAULT_RUN_ID)).toEqual({ tokens: 0, costUsd: 0 });
+    expect(db.getRunUsageTotals(DEFAULT_RUN_ID)).toEqual({ tokens: 0 });
   });
 });
 
@@ -379,6 +381,32 @@ describe('the original per-run usage-attribution work — harness usage attribut
 // AC4 — a usage-blind attempt records usage as explicitly UNKNOWN, never zero,
 // and is still bounded (completes).
 // ---------------------------------------------------------------------------
+
+describe('issue #235: a harness call with tokens and no cost', () => {
+  it('journals NULL, not 0, and is counted as a call with no cost', async () => {
+    db = openDb();
+    const { adapter } = makeHarness({ usage: { tokens: 120, cost: null } });
+    const registry = createHarnessRegistry([adapter]);
+    const flow = writeHarnessFlow(dir, registry);
+    seedCard(db, 'entry');
+    await run(flow, registry, makeIO().io);
+    expect(db.getStationUsage('entry', 'coder', 0)).toMatchObject({ cost_usd: null, calls_without_cost: 1 });
+    expect(harnessSpans(db)[0]!.usageUnknown).toBe(false);
+    expect(runCost(db, DEFAULT_RUN_ID)).toEqual({ usd: null, callsWithoutCost: 1 });
+  });
+
+  it('still counts its tokens in the run budget', async () => {
+    // 600 tokens of a 500-token budget, with the cost missing: the andon trips on the accumulator.
+    db = openDb();
+    const { adapter } = makeHarness({ usage: { tokens: 600, cost: null } });
+    const registry = createHarnessRegistry([adapter]);
+    const flow = writeHarnessFlow(dir, registry, { runMaxTokens: 500 });
+    seedCard(db, 'entry');
+    const { io, err } = makeIO();
+    await run(flow, registry, io);
+    expect(err.join('\n')).toMatch(/token/i);
+  });
+});
 
 describe('WI-567 AC4 — unknown usage is recorded explicitly, never a silent zero', () => {
   it('journals an explicit usage-unknown sentinel and does not fabricate a zero-usage row', async () => {
@@ -429,6 +457,7 @@ describe('WI-567 AC5 — new journal columns are additive (existing rows survive
       'gen_ai.usage.cache_creation_input_tokens': 0,
       'gen_ai.request.model': 'gpt-4o-mini',
       cost_usd: 0.0123,
+      calls_without_cost: 0,
     });
 
     // The new additive columns default to null/absent for a non-harness span.
@@ -475,7 +504,7 @@ describe('issue #26 AC5 (maker path) — a thrown invocation that carried usage 
     // foldHarnessUsage ever ran. Kept as a journal assertion only; the
     // budget fold is proven by the andon test below, which is the one that
     // fails when the fold is removed.
-    expect(db.getRunUsageTotals(DEFAULT_RUN_ID)).toEqual({ tokens: 77, costUsd: 0.03 });
+    expect(db.getRunUsageTotals(DEFAULT_RUN_ID)).toEqual({ tokens: 77 });
   });
 
   it('the thrown usage reaches tokensSpent — a second card never dispatches because the andon tripped', async () => {
@@ -556,6 +585,6 @@ describe('issue #26 AC5 (maker path) — a thrown invocation that carried usage 
     expect(spans).toHaveLength(1);
     expect(spans[0]!.usageUnknown).toBe(true);
     expect(db.getStationUsage('entry', 'coder', 0)).toBeNull();
-    expect(db.getRunUsageTotals(DEFAULT_RUN_ID)).toEqual({ tokens: 0, costUsd: 0 });
+    expect(db.getRunUsageTotals(DEFAULT_RUN_ID)).toEqual({ tokens: 0 });
   });
 });

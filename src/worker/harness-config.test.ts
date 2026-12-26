@@ -429,3 +429,13 @@ describe('parseHarnessConfig: CONDUIT_HARNESS_USER (issue #181)', () => {
     expect(error).toBe(`harness config: CONDUIT_HARNESS_USER "${value}" is not a valid login name`);
   });
 });
+
+describe('parseHarnessConfig: CONDUIT_FREE_MODELS (issue #235)', () => {
+  it('gives every configured adapter the same list, and none when it is unset or blank', () => {
+    const list = (value: string | undefined) =>
+      expectOk(parseHarnessConfig({ ...twoAdapterEnv(), CONDUIT_FREE_MODELS: value })).map((d) => d.freeModels);
+    expect(list(' ollama/llama , qwen,,')).toEqual([['ollama/llama', 'qwen'], ['ollama/llama', 'qwen']]);
+    expect(list(' , ')).toEqual([undefined, undefined]);
+    expect(list(undefined)).toEqual([undefined, undefined]);
+  });
+});

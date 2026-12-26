@@ -460,6 +460,7 @@ describe('issue #30: conduit run status prints harness occupancy', () => {
       'harness occupancy (run wall clock 80.0s):',
       '  research: 1 maker + 0 critic call(s), busy 40.0s (50.0% of wall clock), other ready cards waited 40.0 card-s',
       '  total: busy 40.0s (50.0% of wall clock)',
+      'cost: unknown (1 call with no reported cost)',
     ]);
   });
 

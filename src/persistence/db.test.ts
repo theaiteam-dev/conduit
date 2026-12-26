@@ -598,6 +598,7 @@ describe('getStationUsage aggregation (finding #9)', () => {
       'gen_ai.usage.cache_creation_input_tokens': 0,
       'gen_ai.request.model': 'claude-y',
       cost_usd: 0.0123,
+      calls_without_cost: 0,
     });
   });
 

@@ -27,6 +27,7 @@
  */
 
 import type { CardSnapshot, RateLimitWindowReading, RunSnapshot, StateSnapshot, WatchEvent } from './events';
+import { addCost, NO_COST, spanCost, subtractCost, type CostTotal } from '../run/run-cost';
 import { JOURNAL_SCHEMA_GAPS, type SchemaGapId } from './schema-gaps';
 
 // ---------------------------------------------------------------------------
@@ -61,7 +62,9 @@ export interface CardFold {
   lastVerdict: { verdict: string | null; findings: string[] | null } | null;
   terminalReason: string | null;
   tokens: number;
-  costUsd: number;
+  cost: CostTotal;
+  /** What each subflow child has added, by child run id: its spans report running totals, so a newer one replaces it. */
+  children: Record<string, { tokens: number; cost: CostTotal }>;
   /** Spans that reported usage as unknown (WI-567). */
   usageUnknownSpans: number;
   /** Newest span created_at for this card, epoch seconds. */
@@ -88,7 +91,7 @@ export interface Fold {
   stationsSeen: string[];
   eventCount: number;
   runTokens: number;
-  runCostUsd: number;
+  runCost: CostTotal;
   /** Newest journal span created_at, epoch seconds. */
   newestSpanAt: number | null;
   /** Newest harness event at_ms. */
@@ -105,7 +108,7 @@ export function emptyFold(): Fold {
     stationsSeen: [],
     eventCount: 0,
     runTokens: 0,
-    runCostUsd: 0,
+    runCost: NO_COST,
     newestSpanAt: null,
     newestHarnessAtMs: null,
     quota: null,
@@ -123,7 +126,8 @@ function emptyCard(id: string): CardFold {
     lastVerdict: null,
     terminalReason: null,
     tokens: 0,
-    costUsd: 0,
+    cost: NO_COST,
+    children: {},
     usageUnknownSpans: 0,
     lastSpanAt: null,
     heldAt: null,
@@ -169,6 +173,7 @@ export function foldEvents(fold: Fold, events: readonly WatchEvent[]): Fold {
         ...existing,
         visits: [...existing.visits],
         reworksByGate: { ...existing.reworksByGate },
+        children: { ...existing.children },
       };
       next.cards[id] = clone;
       copied.add(id);
@@ -201,14 +206,20 @@ export function foldEvents(fold: Fold, events: readonly WatchEvent[]): Fold {
         break;
       }
       case 'journal': {
-        if (ev.tokens !== null) {
-          c.tokens += ev.tokens;
-          next.runTokens += ev.tokens;
-        }
-        if (ev.costUsd !== null) {
-          c.costUsd += ev.costUsd;
-          next.runCostUsd += ev.costUsd;
-        }
+        const carried = ev.attributes.calls_without_cost;
+        const cost = spanCost({
+          costUsd: ev.costUsd, hasUsage: ev.tokens !== null, usageUnknown: ev.usageUnknown, tokens: ev.tokens ?? 0,
+          subflow: ev.name.endsWith('.subflow'), carried: typeof carried === 'number' ? carried : 0,
+        });
+        const child = ev.attributes.child_run_id;
+        const isChild = ev.name.endsWith('.subflow') && typeof child === 'string';
+        const earlier = isChild && Object.hasOwn(c.children, child) ? c.children[child] : undefined;
+        const tokens = (ev.tokens ?? 0) - (earlier?.tokens ?? 0);
+        c.tokens += tokens;
+        next.runTokens += tokens;
+        c.cost = addCost(earlier === undefined ? c.cost : subtractCost(c.cost, earlier.cost), cost);
+        next.runCost = addCost(earlier === undefined ? next.runCost : subtractCost(next.runCost, earlier.cost), cost);
+        if (isChild) c.children[child] = { tokens: ev.tokens ?? 0, cost };
         if (ev.usageUnknown) c.usageUnknownSpans += 1;
         c.lastSpanName = ev.name;
         if (ev.name === 'hitl.held_at') {
@@ -349,7 +360,7 @@ export interface RowView {
   reworks: number;
   reworkCap: number | null;
   tokens: number;
-  costUsd: number;
+  cost: CostTotal;
   visits: { stationIndex: number | null; station: string; rework: boolean }[];
   ownedPaths: string[];
   lastVerdict: CardFold['lastVerdict'];
@@ -688,7 +699,7 @@ export function deriveView(fold: Fold, input: DeriveInput): WatchView {
       reworks,
       reworkCap,
       tokens: f?.tokens ?? 0,
-      costUsd: f?.costUsd ?? 0,
+      cost: f?.cost ?? NO_COST,
       visits: (f?.visits ?? [])
         .filter((v) => !TERMINALS.has(v.station))
         .map((v) => ({ station: v.station, stationIndex: indexOf(v.station), rework: v.reasonClass === 'rework' })),

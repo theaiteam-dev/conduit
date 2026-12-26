@@ -30,6 +30,7 @@ import type { Card, FlowConfig } from '../types/kernel';
 import { openConduitDB, type ConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
 import { ensureCheckpointSchema } from '../checkpoint/checkpoint';
 import { loadFlow } from '../flow/load';
+import { runCost } from '../run/run-cost';
 import { deriveSubflowRunId } from '../run/run-id';
 import { runExecutor, type SubflowInvocation, type SubflowOutcome, type SubflowSeam } from './executor';
 
@@ -187,9 +188,38 @@ describe('the original per-run usage-attribution work — subflow spend attribut
 
     expect(db.getCard(REAL_RUN, 'card-1')?.lane).toBe('done');
     // The folded subflow spend lands under the parent run...
-    expect(db.getRunUsageTotals(REAL_RUN)).toEqual({ tokens: 42, costUsd: 0.01 });
+    expect(db.getRunUsageTotals(REAL_RUN)).toEqual({ tokens: 42 });
+    expect(runCost(db, REAL_RUN)).toEqual({ usd: 0.01, callsWithoutCost: 0 });
     // ...and NOT under the global default sweep (the exact per-run usage-attribution work mis-attribution).
-    expect(db.getRunUsageTotals(DEFAULT_RUN_ID)).toEqual({ tokens: 0, costUsd: 0 });
+    expect(db.getRunUsageTotals(DEFAULT_RUN_ID)).toEqual({ tokens: 0 });
+  });
+});
+
+describe('issue #235: a subflow span says when its cost is incomplete', () => {
+  it.each([
+    ['every call priced', { tokens: 42, costUsd: 0.01, callsWithoutCost: 0 }, 0.01, undefined],
+    ['some calls unpriced', { tokens: 42, costUsd: 0.01, callsWithoutCost: 2 }, 0.01, 2],
+    ['no call priced', { tokens: 42, costUsd: null, callsWithoutCost: 3 }, null, 3],
+  ])('%s', async (_label, spend, costUsd, missing) => {
+    const flow = setupFlow();
+    seedEntryCard();
+    const { seam } = makeSeam(() => {
+      writeFileSync(join(dir, 'work', 'out.json'), '{}');
+      return { outcome: 'done', ...spend };
+    });
+    await runExecutor({ db, flow, now: () => 1000, adapter: stubAdapter, io, runSubflow: seam });
+    const [span] = subflowSpans();
+    expect(span!.costUsd ?? null).toBe(costUsd);
+    expect(span!.attributes['calls_without_cost']).toBe(missing);
+    expect(runCost(db, DEFAULT_RUN_ID)).toEqual({ usd: costUsd, callsWithoutCost: missing ?? 0 });
+  });
+
+  it('a failed child carries its count too', async () => {
+    const flow = setupFlow();
+    seedEntryCard();
+    const { seam } = makeSeam(() => ({ outcome: 'scrap', reason: 'x', tokens: 5, costUsd: null, callsWithoutCost: 1 }));
+    await runExecutor({ db, flow, now: () => 1000, adapter: stubAdapter, io, runSubflow: seam });
+    expect(subflowSpans().map((s) => s.attributes['calls_without_cost'])).toEqual([1, 1, 1]);
   });
 });
 

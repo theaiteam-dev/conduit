@@ -21,6 +21,11 @@ target = "src/run/interruption.ts#acquireResumeLease"
 sig = "77f3c940692194d1"
 
 [[bindings]]
+doc = "CLAUDE.md"
+target = "src/run/run-cost.ts#runCost"
+sig = "93c7ed0122098732"
+
+[[bindings]]
 doc = "SPEC.md"
 target = "src/checkpoint/checkpoint.ts#computeBindingStamp"
 sig = "c285309b07a9de1d"
@@ -172,6 +177,11 @@ sig = "7aea0490c3d261a1"
 
 [[bindings]]
 doc = "SPEC.md"
+target = "src/run/run-cost.ts#runCost"
+sig = "93c7ed0122098732"
+
+[[bindings]]
+doc = "SPEC.md"
 target = "src/run/run-lock.ts#cgroupCleared"
 sig = "9905746d2215a32a"
 
@@ -224,6 +234,11 @@ sig = "27b650bb1d819ef4"
 doc = "SPEC.md"
 target = "src/statemachine/transitions.ts#transition"
 sig = "42305bed0d797a53"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/worker/call-cost.ts#callCost"
+sig = "4278db30bdc6135b"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -358,7 +373,7 @@ sig = "d700190944be8d82"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "5d2b83f9efdcef7c"
+sig = "cfe61845ef83a235"
 
 [[bindings]]
 doc = "docs/installation.md"
@@ -367,8 +382,18 @@ sig = "b9df1d46ce1ee043"
 
 [[bindings]]
 doc = "docs/installation.md"
+target = "src/run/run-cost.ts#formatCost"
+sig = "42154c1c0dffbc63"
+
+[[bindings]]
+doc = "docs/installation.md"
 target = "src/run/run-lock.ts#cgroupCleared"
 sig = "9905746d2215a32a"
+
+[[bindings]]
+doc = "docs/installation.md"
+target = "src/worker/call-cost.ts#callCost"
+sig = "4278db30bdc6135b"
 
 [[bindings]]
 doc = "docs/run-json.md"
@@ -408,7 +433,7 @@ sig = "3f4ec148d182470f"
 [[bindings]]
 doc = "docs/run-json.md"
 target = "src/run/run-json.ts#buildRunUsage"
-sig = "b5d17153b9d2ed1b"
+sig = "d91e37cdff24d0d6"
 
 [[bindings]]
 doc = "docs/run-json.md"
@@ -419,6 +444,11 @@ sig = "9a3aa5fe353f8ab7"
 doc = "docs/run-json.md"
 target = "src/run/stop-cause.ts#RunStopDetails"
 sig = "ce65b929dfcb2851"
+
+[[bindings]]
+doc = "docs/run-json.md"
+target = "src/worker/call-cost.ts#callCost"
+sig = "4278db30bdc6135b"
 
 [[bindings]]
 doc = "docs/single-host-concurrency.md"

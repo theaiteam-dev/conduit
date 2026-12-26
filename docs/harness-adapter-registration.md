@@ -53,6 +53,7 @@ warnings `doctor` gives you when something's off.
 | `CONDUIT_HARNESS_<NAME>_AGENT` | No, `claude-headless` and `agent-sdk` only | The adapter's default named agent (`<plugin>:<agent>`), passed as `--agent`. A station's own `agent:` wins. The value is trimmed; setting it to an empty or whitespace-only string is a boot error naming the variable, not a silently empty default. See [Named agents and plugin dirs](#named-agents-and-plugin-dirs). |
 | `CONDUIT_HARNESS_<NAME>_PLUGIN_DIRS` | No, `claude-headless` and `agent-sdk` only | Comma-separated **absolute** plugin directories, one `--plugin-dir` each. Absent or empty: no flag. A relative entry is a boot error; a missing or non-directory entry fails when the adapter is built. |
 | `CONDUIT_HARNESS_USER` | No | Engine default: every harness child runs as this login instead of the kernel's user. A station's own `worker.run_as` wins. Linux only, and the deployment must grant the kernel two capabilities; see [Running the child as another user](harness-containment.md#running-the-child-as-another-user-run_as). Absent or blank: children run as the kernel's user, as before. A value that is not a login name is a boot error. |
+| `CONDUIT_FREE_MODELS` | No | Comma-separated model names that cost nothing, shared by every adapter and by transform stations. See [Models that cost nothing](installation.md#models-that-cost-nothing). |
 | `CONDUIT_HARNESS_AGENT_SDK_SERVICES` | No, `agent-sdk` only | JSON map of [invocation services](#invocation-services-for-agent-sdk) available to stations under `run_as`. |
 | `CONDUIT_HARNESS_<NAME>_ISOLATE_CONFIG` | No, `claude-headless` and `agent-sdk` only | `1`/`true` gives the child a run-scoped config dir instead of the operator's `~/.claude`; `0`/`false` or absent keeps today's behaviour. Any other value is a boot error. See [Isolating the child's Claude config](#isolating-the-childs-claude-config-_isolate_config). |
 
@@ -732,6 +733,7 @@ can gate every tool call ([containment profile](harness-containment.md#supervise
   `usage` covers only the turns since the previous result and leaves out the side-task model,
   so it is read only when `modelUsage` is missing. A call that runs a background subagent emits
   two result messages, and its last `usage` can be a quarter of the session's tokens (issue #108).
+  A result with no usable `total_cost_usd` is a call with an unknown cost; it does not fail.
 
 ## The `codex-app-server` adapter
 
@@ -748,7 +750,7 @@ gate ([containment profile](harness-containment.md#the-codex-app-server-adapter)
   effect), and `Write` and `Edit` for the files it may patch: a patch that adds a file is a
   `Write`, one that changes a file is an `Edit`. `unrestricted_tools` and an empty list are
   refused at load, as for `agent-sdk`.
-- Its usage has tokens and no cost (`cost` is 0). A call the gate holds reports the usage Codex
+- Its usage has tokens and no cost, which is journaled as unknown, not 0. A call the gate holds reports the usage Codex
   had reported before the hold, so the call in flight is not counted.
 
 `conduit doctor` lists it with `gatesPerCall=yes`. The opt-in live test runs four short calls

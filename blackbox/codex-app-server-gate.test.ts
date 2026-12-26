@@ -209,7 +209,7 @@ describe("harness journey: codex-app-server gates each shell command and file ch
     expect(span.cache_read_input_tokens).toBe(200);
     expect(span.cache_creation_input_tokens).toBe(0);
     expect(span.output_tokens).toBe(40);
-    expect(span.cost_usd).toBe(0);
+    expect(span.cost_usd).toBeNull();
     expect(span.model).toBe(MODEL);
     expect(span.attributes.outcome).toBe("success");
   });

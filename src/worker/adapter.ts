@@ -69,8 +69,8 @@ export interface ModelResponse {
   cacheReadInputTokens?: number;
   /** Number of output/completion tokens billed for this call. */
   outputTokens: number;
-  /** Monetary cost in USD for this single call. */
-  costUsd: number;
+  /** Reported cost in USD for this single call. Null means none was reported, not free (issue #235). */
+  costUsd: number | null;
   /**
    * The gateway's `choices[0].finish_reason` when reported ('stop' | 'length' |
    * 'content_filter' | …), else undefined. 'length' means the model hit its

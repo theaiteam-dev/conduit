@@ -47,8 +47,8 @@
  *       text         = choices[0].message.content
  *       inputTokens  = usage.prompt_tokens
  *       outputTokens = usage.completion_tokens
- *       costUsd      = Number(response header 'x-litellm-response-cost'), or 0 when
- *                      the gateway reports no cost (explicit zero, never a silent guess — NFR-6).
+ *       costUsd      = Number(response header 'x-litellm-response-cost'), or null
+ *                      when the gateway reports no usable cost (issue #235).
  *   - Errors fail loudly: an unreachable transport or a non-2xx status throws an
  *     Error whose message names the failure (cause / HTTP status).
  *   - Secret hygiene (NFR-5): the API key never appears in the returned
@@ -168,26 +168,31 @@ describe('createOpenAiAdapter.call — request shape & response parsing (AC1)', 
     expect(res.costUsd).toBeCloseTo(0.00042, 8);
   });
 
-  it('reports costUsd = 0 (explicit, not a silent guess) when the gateway reports no cost — NFR-6', async () => {
-    const { fetchFn } = makeFetchStub(() => chatResponse({ text: 'idea', cost: null }));
+  // Issue #235: 0 means the gateway said the call was free. A header that says
+  // nothing usable is null, and never NaN, which would poison every total.
+  it.each([
+    ['a figure', '0.0123', 0.0123],
+    ['an explicit 0', '0', 0],
+    ['no header', null, null],
+    ['an empty header', '', null],
+    ['a header that is not a number', 'not-a-number', null],
+    ['a number followed by text', '0.01 USD', null],
+    ['a negative number', '-1', null],
+    ['Infinity', 'Infinity', null],
+  ])('reads the cost header: %s', async (_label, cost, expected) => {
+    const { fetchFn } = makeFetchStub(() => chatResponse({ text: 'idea', cost }));
     const adapter = createOpenAiAdapter({ fetchFn, env: envWithKey() });
-
-    const res = await adapter.call({ model: 'gpt-4o-mini', prompt: 'p', params: {} });
-
-    expect(res.costUsd).toBe(0);
+    expect((await adapter.call({ model: 'gpt-4o-mini', prompt: 'p', params: {} })).costUsd).toBe(expected);
   });
 
-  it('reports costUsd = 0 for a malformed (non-numeric) cost header — never NaN (NFR-6)', async () => {
-    // Regression (Amy WI-354): Number('not-a-number') is NaN, which silently
-    // poisons budget math. A non-parseable gateway cost is "no reported cost" →
-    // explicit 0, consistent with the absent-header case.
-    const { fetchFn } = makeFetchStub(() => chatResponse({ text: 'idea', cost: 'not-a-number' }));
-    const adapter = createOpenAiAdapter({ fetchFn, env: envWithKey() });
-
-    const res = await adapter.call({ model: 'gpt-4o-mini', prompt: 'p', params: {} });
-
-    expect(Number.isNaN(res.costUsd)).toBe(false);
-    expect(res.costUsd).toBe(0);
+  it.each([
+    ['fills in a missing figure with 0', 'local/llama', null, 0],
+    ['does not replace a reported figure', 'local/llama', '0.02', 0.02],
+    ['matches the whole model name only', 'local/llama-70b', null, null],
+  ])('CONDUIT_FREE_MODELS %s', async (_label, model, cost, expected) => {
+    const { fetchFn } = makeFetchStub(() => chatResponse({ text: 'idea', cost }));
+    const adapter = createOpenAiAdapter({ fetchFn, env: { ...envWithKey(), CONDUIT_FREE_MODELS: 'other, local/llama' } });
+    expect((await adapter.call({ model, prompt: 'p', params: {} })).costUsd).toBe(expected);
   });
 });
 

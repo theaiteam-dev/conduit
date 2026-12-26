@@ -171,7 +171,7 @@ To read runs from a program, see [Read a run as JSON](./docs/run-json.md).
 ### Logging
 
 - **The journal records each model call** with its model, input and output
-  tokens, cost where the provider reports it, binding stamp, and effective
+  tokens, cost where the provider reports it (unknown otherwise, never $0), binding stamp, and effective
   prompt version. Harness calls record the agent name and definition hash.
 - **The card log records the route**: every lane change with its reason, every
   gate verdict with its findings, and the terminal reason (`done`, a scrap

@@ -724,6 +724,19 @@ both, for example `budget tokens: 2610 of run max_tokens 6000 (raw 14040; cache
 weights per adapter)`. See
 [ADR-0014](../adr/0014-cache-weighted-token-budgets.md).
 
+`run status` also prints what the run's model calls cost, subflows included:
+
+```text
+cost: $1.24 + 3 calls with no reported cost
+```
+
+The dollar figure is what providers reported. A call without one is counted
+beside it, and when no call has a figure the line reads `cost: unknown (4 calls
+with no reported cost)`. The summary of a halted run has the same line, and
+`journal inspect` prints the cost of each call. Calls recorded before this
+existed stored 0 for a missing cost and still count as $0. To declare a model
+free, see [Models that cost nothing](#models-that-cost-nothing).
+
 Under the operator stack the listener does this for you — it recognises a
 parked child, tells the channel once, and resumes the run itself when the gate
 passes (see [`ingress-listener.md`](./ingress-listener.md)).
@@ -816,12 +829,35 @@ show but the journal does not record); `src/watch/schema-gaps.ts` lists them all
 | `CONDUIT_API_KEY` | Yes (or `OPENAI_API_KEY`) | API key for the model gateway |
 | `OPENAI_API_KEY` | Yes (or `CONDUIT_API_KEY`) | Alternative API key name |
 | `CONDUIT_BASE_URL` | Yes | Base URL of the model gateway (e.g. `https://api.openai.com/v1` or `http://model:11434`) |
+| `CONDUIT_FREE_MODELS` | No | Comma-separated names of models that cost nothing; see [Models that cost nothing](#models-that-cost-nothing) |
 | `CONDUIT_VISION_UNSUPPORTED_ERROR_CODES` | No | Comma-separated local gateway error codes/types that should be treated as unsupported image input for multimodal calls; see [`local-openai-vlms.md`](./local-openai-vlms.md) |
 | `CONDUIT_SLACK_SIGNING_SECRET` | Only for Slack ingress | Slack signing secret for webhook verification |
 | `CONDUIT_STATE_DB` | No | Override the default state DB path (`/data/conduit.sqlite`) |
 | `CONDUIT_HOST_LOCK_DIR` | Only for a flow with `worker.host_lock` | Absolute path of a writable folder that holds the lock files. Containers share a lock by mounting the same host folder; see [One heavy command at a time on a host](single-host-concurrency.md#one-heavy-command-at-a-time-on-a-host) |
 | `HTTPS_PROXY` / `HTTP_PROXY` | No | Route outbound traffic through an egress proxy. Honoured by model/API calls **and** by the Slack Socket Mode connection. |
 | `NO_PROXY` | No | Comma-separated hosts to reach directly. Matches an exact host, a domain suffix (`.slack.com`), or `*` for everything; an entry may pin a port (`slack.com:443`). |
+
+### Models that cost nothing
+
+A call whose provider reports no cost is recorded as unknown, never as $0. For a
+model you host yourself that would make every total incomplete, so name it:
+
+```bash
+export CONDUIT_FREE_MODELS="ollama/llama3.2,qwen2.5-coder"
+```
+
+The engine reads it, so with `docker run` pass it in with `-e CONDUIT_FREE_MODELS`.
+The two Compose files pass it from your shell or `.env` file.
+
+- A call to a listed model costs 0 when the provider reports no cost. When it
+  does report one, that figure is kept.
+- The list applies to transform stations, critics and every harness adapter.
+- A name must equal the requested model exactly: a harness station's `model:` or
+  the adapter's `_MODEL`, and a transform station's `model:`. There are no
+  patterns. `opencode` checks the `provider/model` of each message, so a subagent
+  on another model is priced by its own. When a call names no model, the billed model the adapter reports is
+  compared instead. `codex-exec` reports none, so give it a model.
+- Calls already recorded do not change when the list does.
 
 ### Egress proxies
 

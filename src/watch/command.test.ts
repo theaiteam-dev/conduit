@@ -281,7 +281,7 @@ describe('live session', () => {
 
       const view = session.store.getView();
       expect(notified).toBe(1);
-      expect(view.rows[0]).toMatchObject({ state: 'done', tokens: 1000, costUsd: 0.25 });
+      expect(view.rows[0]).toMatchObject({ state: 'done', tokens: 1000, cost: { usd: 0.25, callsWithoutCost: 0 } });
       expect(view.elapsedSec).toBe(160);
       expect(session.gapsSeen()).toEqual(expect.arrayContaining(['kernel-heartbeat', 'plan-quota', 'flow-at-run']));
     } finally {

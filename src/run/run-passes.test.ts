@@ -13,6 +13,7 @@
  * parked-run machinery, never given a pass.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { runCost } from './run-cost';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
 import type { Card } from '../types/kernel';
 import {
@@ -334,7 +335,8 @@ it('counts one cumulative observation per child and adds distinct retry children
     });
   }
   const check = () => {
-    expect(db.getRunUsageTotals('r')).toEqual({ tokens: 230, costUsd: 23 });
+    expect(db.getRunUsageTotals('r')).toEqual({ tokens: 230 });
+    expect(runCost(db, 'r')).toEqual({ usd: 23, callsWithoutCost: 0 });
     expect(runUsageByAdapter(db, 'r').reduce((sum, row) => sum + row.breakdown.inputTokens, 0)).toBe(230);
     expect(remainingRunTokens(db, 'r', 300, undefined)).toBe(70);
     expect(db.getStationUsage('entry-r', 'call', 0)?.['gen_ai.usage.input_tokens']).toBe(200);
