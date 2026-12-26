@@ -100,6 +100,7 @@
 import { existsSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
+import { redactEnvSecrets } from '../run/stop-cause';
 import type { BinaryProbe, HarnessAdapter, HarnessInvocation, HarnessResult, KnownUsage } from './harness-adapter';
 import {
   containedSpawn,
@@ -1204,7 +1205,8 @@ export function createOpenCodeHarnessAdapter(config: OpenCodeHarnessAdapterConfi
           });
         }
         // Authentication uses the nonzero-exit class the executor already handles: retrying will not help.
-        const tail = st.outputTail.trim();
+        // Masked before the cut below, which could leave the end of a credential.
+        const tail = redactEnvSecrets(st.outputTail).trim();
         const detail =
           outcome.kind === 'rpc'
             ? outcome.message

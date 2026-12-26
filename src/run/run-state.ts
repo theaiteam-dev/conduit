@@ -230,9 +230,10 @@ function shellQuote(value: string): string {
  * Why a run stopped (issue #217), or null when it completed, is still driven by
  * a live process, or was recorded before causes were.
  *
- * Two causes are read from the state rather than the column. A driver that died
- * could not record anything, so unfinished cards behind a dead lease holder are
- * `driver_died`, whatever an earlier exit stored. A launch killed before it
+ * Two causes are read from the state rather than the column. Taking the lease to
+ * drive a run clears the stored cause, so unfinished cards behind a dead lease
+ * holder with none stored are `driver_died`. One that is stored there is the
+ * holder's own: it recorded why it stopped and could not release the lease. A launch killed before it
  * seeded a card is `launch_failed`, as `getRunState` reports it.
  */
 export function getRunStopCause(db: ConduitDB, runId: string, liveness: LeaseLiveness = {}): RunStopCause | null {
@@ -248,7 +249,7 @@ export function getRunStopCause(db: ConduitDB, runId: string, liveness: LeaseLiv
   const holder = peekRunLeaseHolder(db, runId);
   if (holder !== null) {
     if (isLeaseHolderAlive(holder, liveness)) return null;
-    if (row.unfinished) return runStop('driver_died', {}, `the process driving the run (pid ${holder.holderPid}) died without recording why`);
+    if (row.unfinished && row.cause === null) return runStop('driver_died', {}, `the process driving the run (pid ${holder.holderPid}) died without recording why`);
   }
   const stored = parseStopCause<RunStopCause>(row.cause);
   if (stored === null && isFailedLaunch(db, db.getRun(runId), liveness)) {

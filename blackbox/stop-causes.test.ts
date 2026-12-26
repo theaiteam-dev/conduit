@@ -4,8 +4,8 @@
  *
  * The engine checks the clock after each pass over the stations, and a card can
  * go through two of them in one pass. Every flow therefore starts with a
- * two-second station and an empty one: a run given a one-second wall-clock
- * budget halts after them, which leaves the rest for `resume`, so each ending is
+ * two-second station and an empty one: a run given no wall-clock budget
+ * halts after them, which leaves the rest for `resume`, so each ending is
  * reached through `conduit run` and through `conduit resume`.
  *
  * BLACK-BOX: imports only the harness-flow module, bun:test and node built-ins.
@@ -84,9 +84,10 @@ describe("stop causes journey", () => {
     if (via === "run") {
       expect((await f.conduit(runArgs(file, runId))).exitCode).toBe(1);
     } else {
-      await f.conduit([...runArgs(file, runId), "--budget-wall-clock-seconds", "1"]);
-      expect(await status(runId)).toMatchObject({ outcome: "halted", cause: { code: "budget_exceeded" }, cards: { unfinished: 1 } });
-      await f.conduit(["resume", path(file), "--run", runId, "--json"]);
+      await f.conduit([...runArgs(file, runId), "--budget-wall-clock-seconds", "0"]);
+      expect(await status(runId)).toMatchObject({ outcome: "halted", cause: { code: "budget_exceeded", detail: { limit: 0 } }, cards: { unfinished: 1 } });
+      // A resume that drove the run exits 0 however it ended, unless the engine threw.
+      expect((await f.conduit(["resume", path(file), "--run", runId, "--json"])).exitCode).toBe(file === "gateway.yaml" ? 1 : 0);
     }
     return { runId, status: await status(runId) };
   }
@@ -132,6 +133,8 @@ describe("stop causes journey", () => {
         state: "halted", outcome: "halted", stopped_cards: [], cards: { unfinished: 1 },
         cause: { code: "budget_exceeded", detail: { budget: "wall_clock" } },
       });
+      // The flow's 0.6 seconds, not the 0 the run before a resume was given.
+      expect(status.cause.detail.limit).toBeCloseTo(0.6);
       expect(status.cause.detail.used).toBeGreaterThanOrEqual(status.cause.detail.limit);
       expect(await statusText(runId)).toContain("halted (budget_exceeded: wall_clock) with 1 unfinished card; resume with: conduit resume");
     }, TIMEOUT_MS);

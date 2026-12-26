@@ -20,6 +20,7 @@ import {
   resolveKeyedRunId,
 } from './run-json';
 import { leaseClaimFor } from './run-lock';
+import type { Database } from 'bun:sqlite';
 import { cardStop } from './stop-cause';
 
 const NOW = 1_800_000_000;
@@ -285,6 +286,15 @@ describe('buildRunStatus', () => {
     expect(status().cards).toEqual({ total: 1, done: 0, scrapped: 1, held: 0, unfinished: 0 });
     // No cause was recorded, as on a card stopped before schema version 15.
     expect(status().stopped_cards).toMatchObject([{ reason: null, cause: null }]);
+  });
+
+  it('a card held before causes were recorded and stopped again after: the reason is the newer stop’s', () => {
+    seedRun('halted', 'halted');
+    seedCard(`entry-${RUN}`, 'scrap', 'scrapped');
+    terminal(`entry-${RUN}`, 'pick', 'hitl:correlation-1');
+    (db as unknown as { journalDb: Database }).journalDb.query('UPDATE card_log SET cause_json = NULL').run();
+    db.getStateDb().query('UPDATE cards SET stop_cause_json = ?').run(JSON.stringify(cardStop('hold_timed_out', { applied: 'scrap' }, 'nobody answered')));
+    expect(status().stopped_cards).toMatchObject([{ reason: 'nobody answered', cause: { code: 'hold_timed_out' } }]);
   });
 
   it('held', () => {

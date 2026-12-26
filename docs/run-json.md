@@ -169,8 +169,10 @@ A scrapped or held card and a stopped run each carry a cause:
 | `detail` | object | Facts for that code, `{}` when it has none. The tables list the keys. |
 | `message` | string | Text for people. Its wording can change. |
 
-A cause is null when it was not recorded, which is always so for a card or run
-that stopped before the state database was at schema version 15.
+A cause is null when it was not recorded, as for a card or run that stopped
+before the state database was at schema version 15. `driver_died` and
+`launch_failed` can still be reported for such a run, because the engine can
+read them from the run's state.
 
 An error message from a harness adapter or a model gateway is cut to 500
 characters. Where a cause's `message` or a stopped card's `reason` holds the
@@ -216,7 +218,7 @@ When a card ran out of execution attempts, the code is the last attempt's and
 A card's current cause is in `stopped_cards[]`. The `card_log` keeps one
 `terminal` row per station and attempt, so a card that was held for a person and
 then scrapped at its deadline shows only the hold there. Its `reason` in
-`stopped_cards[]` is then the cause's `message`.
+`stopped_cards[]` is then the current cause's `message`.
 
 ### Why a run stopped
 
@@ -232,7 +234,7 @@ budget with one scrapped card is `budget_exceeded`, and the card has its own cau
 | `stalled` | Unfinished cards were left with nothing the engine may do. | `blocking_reason`: `no_legal_action`, `hold_awaiting_human`, `dependency_scrapped`, `no_idle_worker`, or `unknown` when the liveness watchdog cannot tell |
 | `engine_error` | The engine threw. | `http_status`, only when a model gateway returned one |
 | `launch_failed` | The launch failed before a card was created. | none |
-| `driver_died` | The process that drove the run died without recording anything. The engine works this out when you read the run, and it replaces an older recorded cause. | none |
+| `driver_died` | The process that drove the run died without recording anything. The engine works this out when you read the run. | none |
 
 A run halted by a budget reads `halted (budget_exceeded: wall_clock) with 1
 unfinished card; resume with: ...` in the text form of `run status`.

@@ -18,6 +18,7 @@ import { readFlowBudgetView } from './budget-usage';
 import { isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness } from './run-lock';
 import { checkRunAppendable, leafRows, nextPassNumber, rawTokens, runBudgetTokens, type RunNotAppendableState } from './run-passes';
 import { formatReleaseAt, getRunState, getRunStopCause, type RunStateResult } from './run-state';
+import { isDeepStrictEqual } from 'node:util';
 import { parseStopCause, type CardStopCause, type RunStopCause } from './stop-cause';
 
 export const RUN_STATUS_SCHEMA = 'conduit.run-status/v1';
@@ -124,8 +125,9 @@ function cardRows(db: ConduitDB, runId: string): CardRow[] {
  * entry, and then the move itself names the station. A card with neither is
  * still in a station's lane, so the lane is the station. The cause is the
  * card's own, not the log's: a card that is held and then scrapped in one
- * attempt keeps its first 'terminal' entry, and then the reason is the cause's
- * message, so that both describe the same stop.
+ * attempt keeps its first 'terminal' entry. When the entry does not carry the
+ * card's cause, the reason is the cause's message, so that both describe the
+ * same stop.
  */
 export function describeStoppedCard(
   db: ConduitDB,
@@ -136,14 +138,14 @@ export function describeStoppedCard(
   const last = log.findLast((entry) => entry.kind === 'terminal');
   const move = log.findLast((entry) => entry.kind === 'entered_lane' && entry.destLane === card.lane && entry.sourceLane !== card.lane);
   const cause = parseStopCause<CardStopCause>(card.stop_cause_json);
-  const logIsStale = last?.kind === 'terminal' && cause !== null && last.cause !== null && last.cause.code !== cause.code;
+  const logged = last?.kind === 'terminal' ? last.cause : null;
   return {
     card_id: card.id,
     lane: card.lane,
     status: card.status,
     station: last?.station ?? (card.lane === 'scrap' || card.lane === 'hold' ? move?.station : undefined) ?? card.lane,
     attempt: card.attempt,
-    reason: logIsStale ? cause.message : (last?.reason ?? null),
+    reason: cause !== null && !isDeepStrictEqual(logged, cause) ? cause.message : (last?.reason ?? null),
     cause,
   };
 }

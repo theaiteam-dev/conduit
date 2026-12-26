@@ -662,6 +662,24 @@ describe('runExecutor returns why the run stopped', () => {
     expect(new Date(stop.detail.release_at).toISOString()).toBe(stop.detail.release_at);
   });
 
+  it('budget_exceeded, not rate_limited, when the provider’s reset passed during the call', async () => {
+    seed('work');
+    const clock = virtualClock();
+    const adapter = harness(() => {
+      clock.advance(400);
+      throw Object.assign(new Error('session limit'), { code: 'harness-rate-limited', usage: { tokens: 50, cost: 0 } });
+    });
+    const stop = await drive({ stations: HARNESS_STATION, harness: adapter, budgets: '  run: { wall_clock_minutes: 60, max_tokens: 10 }' }, { now: clock.now });
+    expect(stop).toMatchObject({ code: 'budget_exceeded', detail: { budget: 'tokens', used: 50 } });
+  });
+
+  it('awaiting_human when the reply arrives just as the run stops for it', async () => {
+    const stop = await driveToHumanHold('escalate', {
+      onHalt: () => db.getStateDb().run("UPDATE cards SET status = 'ready', stop_cause_json = NULL"),
+    });
+    expect(stop).toMatchObject({ code: 'awaiting_human', detail: { card_ids: [CARD] } });
+  });
+
   it('stalled when a card has no legal action', async () => {
     seed('work', { status: 'done_pending_ack' });
     const stop = await drive({ stations: deterministic('true') });

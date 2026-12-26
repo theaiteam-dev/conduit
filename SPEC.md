@@ -300,7 +300,7 @@ A run that ends without completing records its own cause in `runs.stop_cause_jso
 one that ended the loop when several apply, whether the engine returned, threw or never
 started. A completed run has none, and a new pass or a resume clears the last one. One
 cause is derived when the run is read, never stored: `driver_died`, when unfinished cards
-remain and the recorded lease holder is dead.
+remain, the recorded lease holder is dead and it recorded no cause.
 
 ---
 

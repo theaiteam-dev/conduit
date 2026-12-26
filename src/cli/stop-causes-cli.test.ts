@@ -197,14 +197,18 @@ describe('a run the engine never drove to an end', () => {
     expect(await status()).toMatchObject({ state: 'launch_failed', cause: { code: 'launch_failed' } });
   });
 
-  it('driver_died wins over a stored cause, and is never stored', async () => {
+  it('driver_died is derived from a dead holder that recorded nothing, and is never stored', async () => {
     writeFlow(head() + command('work', 'true', 'done'));
     await start({ runEngine: async () => { throw new Error('boom'); } });
     const state = db.getStateDb();
+    // The driver recorded its cause but could not release the lease: the cause stands.
     state.query('UPDATE runs SET holder_pid = ?, holder_start_time = 1, lease_acquired_at = 1').run(DEAD_PID);
+    expect(await status()).toMatchObject({ driven: false, cause: { code: 'engine_error', message: 'boom' } });
+    // Taking the lease clears the cause, so a driver that died later left none.
+    state.query('UPDATE runs SET stop_cause_json = NULL').run();
     expect(await status()).toMatchObject({ state: 'halted', driven: false, cause: { code: 'driver_died', detail: {} } });
     expect(await statusText()).toContain('halted (driver_died) with 1 unfinished card');
-    expect(state.query('SELECT stop_cause_json AS json FROM runs').get()).toEqual({ json: expect.stringContaining('engine_error') });
+    expect(state.query('SELECT stop_cause_json AS json FROM runs').get()).toEqual({ json: null });
     // The same row with a live holder is being driven, so nothing stopped it.
     const live = leaseClaimFor(process.pid, 1);
     state.query('UPDATE runs SET holder_pid = ?, holder_start_time = ?').run(live.pid, live.startTime ?? null);
@@ -212,7 +216,7 @@ describe('a run the engine never drove to an end', () => {
     // With no unfinished card there is nothing the dead driver left undone.
     state.query("UPDATE cards SET lane = 'scrap', status = 'scrapped'").run();
     state.query('UPDATE runs SET holder_pid = ?, holder_start_time = 1').run(DEAD_PID);
-    expect(getRunStopCause(db, RUN)?.code).toBe('engine_error');
+    expect(getRunStopCause(db, RUN)).toBeNull();
   });
 });
 
@@ -233,6 +237,19 @@ it('resume holds a card whose effect may have landed, naming the outbox key', as
   // A second resume finds the card already held and adds nothing.
   await resume();
   expect((await conduit(['run', 'export', '--run', RUN])).json.card_log).toHaveLength(exported.card_log.length);
+});
+
+it('resume holds a card with an unresolved effect even when the journal cannot be written', async () => {
+  writeFlow(`${head()}  - { id: work, worker: { kind: deterministic, command: "true" }, effectful: true, inputs: [in.json], next: done }\n`);
+  await start({ runEngine: idleEngine });
+  const cardId = `entry-${RUN}`;
+  ensureCheckpointSchema(db.getStateDb());
+  writePendingIntent(db.getStateDb(), { run: RUN, flow: '1', card: cardId, station: 'work', attempt: 0, idempotencyKey: 'key-1', intent: {} });
+  const append = db.appendCardLog;
+  db.appendCardLog = () => { throw new Error('disk full'); };
+  try { await resume().catch(() => {}); } finally { db.appendCardLog = append; }
+  expect(db.getCard(RUN, cardId)).toMatchObject({ lane: 'hold', status: 'held' });
+  expect((await status()).stopped_cards).toMatchObject([{ cause: { code: 'effect_unresolved' }, reason: expect.stringContaining('key-1') }]);
 });
 
 it('run export carries causes on card_log rows and in span attributes', async () => {

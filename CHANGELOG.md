@@ -50,7 +50,8 @@ historical context, not public releases or public repository history.
   A deterministic command killed for its timeout now differs from one that
   exited 137 by itself. [`docs/run-json.md`](./docs/run-json.md#stop-causes)
   lists every code. The state database moves to schema version 15, so an older
-  binary refuses it. Runs that stopped before the upgrade have no cause.
+  binary refuses it. Stops from before the upgrade have no
+  recorded cause.
 - `output_schema` can describe lists: `type: array` with `items`, `min_items`,
   `max_items`, `unique` and `item_min_length`. String fields accept
   `min_length`. Transform stations, harness stations and `StructuredOutput` on

@@ -2236,13 +2236,14 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
         deps.db, runId, runMaxTokens, result.flow.budgets?.token_weights, deductedByChild,
       );
       if (passBudgetMaxTokens <= 0) {
+        // Taking the lease cleared the last cause, and this is why the run goes no further.
+        const spent = `earlier work has spent the run token budget (${runMaxTokens})`;
+        const stop = runStop('budget_exceeded', { budget: 'tokens', limit: runMaxTokens, used: runMaxTokens - passBudgetMaxTokens }, spent);
+        withBusyRetry(() => deps.db.getStateDb()
+          .query('UPDATE runs SET stop_cause_json = ? WHERE run_id = ? AND holder_pid = ?')
+          .run(JSON.stringify(stop), runId, process.pid));
         releaseRunLease(deps.db, runId, process.pid);
-        refuse(
-          deps,
-          'pass_refused',
-          `error: refusing to resume run ${JSON.stringify(runId)}: earlier work has spent the run token budget ` +
-            `(${runMaxTokens})`,
-        );
+        refuse(deps, 'pass_refused', `error: refusing to resume run ${JSON.stringify(runId)}: ${spent}`);
         if (scopedRunId !== undefined) return 1;
         continue;
       }
@@ -2416,11 +2417,13 @@ function escalatePendingOutboxIntents(db: ConduitDB, io: CliIO, runId: string): 
       const reason = `pending outbox intent '${row.idempotency_key}' was left by an earlier process: the effect may or may not have happened`;
       const cause = cardStop('effect_unresolved', { idempotency_key: row.idempotency_key }, reason);
       const entry = { runId, cardId: card.id, station: card.lane, attempt: card.attempt };
-      db.appendCardLog({ ...entry, kind: 'entered_lane', sourceLane: card.lane, destLane: 'hold', reasonClass: 'hold' });
-      db.appendCardLog({ ...entry, kind: 'terminal', reason, cause });
+      // The hold comes first: it must not depend on the journal being writable,
+      // and the card carries its own cause.
       stateDb
         .prepare(`UPDATE cards SET lane = 'hold', status = 'held', stop_cause_json = $cause WHERE id = $id AND run_id = $run_id`)
         .run({ $id: card.id, $run_id: runId, $cause: JSON.stringify(cause) });
+      db.appendCardLog({ ...entry, kind: 'entered_lane', sourceLane: card.lane, destLane: 'hold', reasonClass: 'hold' });
+      db.appendCardLog({ ...entry, kind: 'terminal', reason, cause });
     }
     count++;
   }

@@ -533,8 +533,10 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
    * provider's reset parked: the budget bounded the wait and nothing failed.
    */
   const consumptionStop = (budget: 'tokens' | 'wall_clock', currentNow: number): RunStopCause => {
-    const message = consumptionHaltMessage(budget, soonestRateLimitGate(db, runId, currentNow));
-    const parked = getRunParkedRelease(db, runId, currentNow);
+    // The tick's time is from before its calls, and a gate can have passed since.
+    const stoppedAt = now();
+    const message = consumptionHaltMessage(budget, soonestRateLimitGate(db, runId, stoppedAt));
+    const parked = getRunParkedRelease(db, runId, stoppedAt);
     if (parked !== null) return runStop('rate_limited', { release_at: formatReleaseAt(parked.releaseAt), budget }, message);
     if (budget === 'wall_clock') {
       return runStop('budget_exceeded', { budget, limit: wallClockSeconds, used: currentNow - runStartedAt }, message);
@@ -940,6 +942,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
       .prepare("SELECT COUNT(*) AS n FROM cards WHERE run_id = $runId AND status = 'held'")
       .get({ $runId: runId }) as { n: number };
     const hasHoldAwaitingHuman = heldCount > 0;
+    const seenWaiting = hasHoldAwaitingHuman ? awaitingHumanCards(stateDb, runId) : null;
 
     // True iff at least one 'ready' card sits on a station that is already at its
     // WIP cap. Compute per-station active-worker counts and compare to wipCaps for
@@ -1190,7 +1193,10 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
       // (clean exit) or we just surfaced the stall diagnostic (loud halt). There is
       // no next iteration that could make progress — breaking here avoids a busy-spin
       // for the full noProgressSeconds window before the liveness watchdog would trip.
-      const waiting = awaitingHumanCards(stateDb, runId);
+      // A reply that lands now has made its card ready. The run still stops
+      // because of the wait this tick saw.
+      const waiting = awaitingHumanCards(stateDb, runId)
+        ?? (seenWaiting?.some((id) => db.getCard(runId, id)?.status === 'ready') ? seenWaiting : null);
       if (waiting !== null) {
         return runStop('awaiting_human', { card_ids: waiting }, `${waiting.length} card(s) wait for a person's choice`);
       }
