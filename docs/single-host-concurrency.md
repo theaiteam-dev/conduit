@@ -89,6 +89,10 @@ Do not use a folder with the sticky bit, such as `/tmp`: Linux can then refuse `
 that another user created. Engines that run as different users need a folder they can all write
 to, for example through a shared group.
 
+Any user who can open the lock file can hold it for as long as they like, which is also what lets
+`flock` take part. On a host with users you do not trust, close the folder to them
+(`install -d -m 0750 ...`).
+
 The folder must be a real mount of a local host folder. A folder inside each container's own
 filesystem is a different folder in each, and then nothing is shared.
 

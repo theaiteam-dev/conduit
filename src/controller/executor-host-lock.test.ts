@@ -150,6 +150,20 @@ describe('the lock ends with the command', () => {
   });
 });
 
+it('releases the lock when the run throws between the claim and the spawn', async () => {
+  seed('a', 'render');
+  const getCard = db.getCard.bind(db);
+  // The first read after the claim is the one that fills START_WORK.
+  db.getCard = (runId, id) => {
+    const found = getCard(runId, id);
+    if (found?.status === 'working') throw new Error('disk I/O error');
+    return found;
+  };
+  const run = drive(locked(['ran.sh']), { concurrency: 2, spawn: () => { throw new Error('not reached'); }, onMessage: () => {} });
+  expect(await run.then(() => 'returned', (err: Error) => err.message)).toBe('disk I/O error');
+  expect(free()).toBe(true);
+});
+
 it('holds the card, with no attempt spent, when the lock file cannot be used', async () => {
   seed('a', 'render');
   symlinkSync(join(dir, 'elsewhere'), join(dir, 'gpu.lock'));

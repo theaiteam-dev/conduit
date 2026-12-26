@@ -40,8 +40,9 @@ describe('resolveHostLockDir', () => {
 
   it.skipIf(process.getuid?.() === 0)('refuses a folder it cannot write to', () => {
     chmodSync(dir, 0o555);
-    expect(reason(dir)).toContain('is not writable (EACCES)');
+    const refused = reason(dir);
     chmodSync(dir, 0o755);
+    expect(refused).toContain('is not writable (EACCES)');
   });
 });
 

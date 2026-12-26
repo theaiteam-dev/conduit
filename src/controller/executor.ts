@@ -602,9 +602,15 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
       return hold(cardStop('setup_failed', { what: 'host_lock' }, `station '${station}' cannot use host lock '${lock.name}': ${(lockErr as Error).message}`));
     }
     if (fd !== null) {
+      const held = new HostLockHold(fd);
+      try {
+        journal(HOST_LOCK_SPAN, { waited_seconds: waited });
+      } catch (journalErr) {
+        held.release();
+        throw journalErr;
+      }
       lockWaits.delete(key);
-      journal(HOST_LOCK_SPAN, { waited_seconds: waited });
-      return new HostLockHold(fd);
+      return held;
     }
     if (since === undefined) {
       lockWaits.set(key, { cardId, since: at });
@@ -1505,11 +1511,9 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
 
         // Issue #230: the host lock comes before the claim, so a waiting card uses
         // no slot. The worker inherits it, and this copy is closed once it has.
-        let hostLock: HostLockHold | null = null;
-        if (stationConfig.host_lock !== undefined) {
-          hostLock = takeHostLock(action.cardId, action.station, stationConfig.host_lock);
-          if (hostLock === null) continue;
-        }
+        // `using` closes it on every way out of this block, a throw included.
+        using hostLock = stationConfig.host_lock && takeHostLock(action.cardId, action.station, stationConfig.host_lock);
+        if (hostLock === null) continue;
 
         // Claim the slot (wip + readiness check inside one IMMEDIATE txn).
         // Spawn AFTER claim so we have a real pid to write. Then update the pid.
@@ -1522,10 +1526,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
           leaseSeconds: LEASE_SECONDS,
           runId,
         });
-        if (!poolClaim.ok) {
-          hostLock?.release();
-          continue;
-        }
+        if (!poolClaim.ok) continue;
 
         // #4: claimed → working + (re)stamp the lease. Without this a pooled card
         // sits at 'claimed' for its whole in-flight life, invisible to the live
@@ -1554,7 +1555,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
           const worker = spawn({
             cardId: action.cardId,
             station: action.station,
-            ...(hostLock !== null && { hostLockFd: hostLock.fd }),
+            ...(hostLock !== undefined && { hostLockFd: hostLock.fd }),
           });
 
           // Retain handle for drain/kill at andon-trip time.
@@ -1595,8 +1596,6 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
             lastLaneChangeAt = currentNow; // status changed → progress; keeps liveness honest
           }
           continue;
-        } finally {
-          hostLock?.release();
         }
 
         lastLaneChangeAt = currentNow;
@@ -1646,12 +1645,9 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
         concurrentBatch.push({ cardId: action.cardId, station: action.station });
       } else {
         // ── Synchronous path (concurrency === 1 or non-concurrent station) ────
-        let hostLock: HostLockHold | undefined;
-        if (stationConfig.host_lock !== undefined) {
-          const taken = takeHostLock(action.cardId, action.station, stationConfig.host_lock);
-          if (taken === null) continue;
-          hostLock = taken;
-        }
+        // Issue #230: the station releases it when its command ends, and `using` on any other way out.
+        using hostLock = stationConfig.host_lock && takeHostLock(action.cardId, action.station, stationConfig.host_lock);
+        if (hostLock === null) continue;
         // Attribute this dispatch (and any model spend during it) to the card for
         // the wave budget; cleared after the station returns.
         currentCardId = action.cardId;
@@ -1685,7 +1681,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
           sleep,
           runSubflow,
           ...(hostLock !== undefined && { hostLock }),
-        }).finally(() => hostLock?.release());
+        });
 
         currentCardId = null;
 

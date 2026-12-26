@@ -8,7 +8,7 @@ sig = "590ee08aafd66b64"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/controller/executor.ts#runExecutor"
-sig = "32db2182463c6c2a"
+sig = "0937b148b905e032"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -223,7 +223,7 @@ sig = "70e4c8e4fb1d5c1a"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/worker/host-lock.ts#tryHostLock"
-sig = "b471f2a5f951460c"
+sig = "c461368c55b16a13"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -388,4 +388,4 @@ sig = "5fe4dde1c9c9ef72"
 [[bindings]]
 doc = "docs/single-host-concurrency.md"
 target = "src/worker/host-lock.ts#tryHostLock"
-sig = "b471f2a5f951460c"
+sig = "c461368c55b16a13"

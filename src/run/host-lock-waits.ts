@@ -24,9 +24,9 @@ export function hostLockWaits(db: ConduitDB, runId: string): HostLockWait[] {
     .prepare("SELECT id, lane, attempt FROM cards WHERE run_id = $r AND status = 'ready' ORDER BY id")
     .all({ $r: runId }) as Array<{ id: string; lane: string; attempt: number }>;
   return ready.flatMap(({ id, lane, attempt }) => {
-    const names = [`${lane}.${HOST_LOCK_WAIT_SPAN}`, `${lane}.${HOST_LOCK_SPAN}`];
-    const last = db.getJournalSpansForRun(runId, id).findLast((span) => span.attempt === attempt && names.includes(span.name));
-    if (last === undefined || last.name !== names[0]) return [];
+    const waiting = `${lane}.${HOST_LOCK_WAIT_SPAN}`;
+    const last = db.getLatestJournalSpan(runId, id, lane, attempt, [waiting, `${lane}.${HOST_LOCK_SPAN}`]);
+    if (last?.name !== waiting) return [];
     return [{ cardId: id, station: lane, lock: String(last.attributes.host_lock), since: Number(last.attributes.since) }];
   });
 }

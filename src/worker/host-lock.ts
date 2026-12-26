@@ -28,6 +28,9 @@ export class HostLockHold {
     this.#open = false;
     closeSync(this.fd);
   }
+  [Symbol.dispose](): void {
+    this.release();
+  }
 }
 
 const LOCK_EX_NB = 2 | 4;
@@ -51,7 +54,13 @@ function flock(fd: number): number {
           flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
           __errno_location: { args: [], returns: FFIType.ptr },
         });
-        libcFlock = (f) => (symbols.flock(f, LOCK_EX_NB) === 0 ? 0 : read.i32(symbols.__errno_location()!, 0));
+        libcFlock = (f) => {
+          for (;;) {
+            if (symbols.flock(f, LOCK_EX_NB) === 0) return 0;
+            const errno = read.i32(symbols.__errno_location()!, 0);
+            if (errno !== EINTR) return errno;
+          }
+        };
         break;
       } catch (err) {
         errors.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
@@ -120,7 +129,7 @@ export function tryHostLock(name: string, env: Record<string, string | undefined
   try {
     if (!fstatSync(fd).isFile()) throw new Error(`lock file '${path}' is not a regular file`);
     const errno = flock(fd);
-    if (errno !== 0 && errno !== EWOULDBLOCK && errno !== EINTR) throw new Error(`cannot lock '${path}' (errno ${errno})`);
+    if (errno !== 0 && errno !== EWOULDBLOCK) throw new Error(`cannot lock '${path}' (errno ${errno})`);
     locked = errno === 0;
     return locked ? fd : null;
   } finally {
