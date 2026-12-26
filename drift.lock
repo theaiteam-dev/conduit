@@ -222,11 +222,6 @@ sig = "fd885d49d7e797aa"
 
 [[bindings]]
 doc = "SPEC.md"
-target = "src/persistence/db.ts#SCHEMA_VERSION"
-sig = "e0677fc9d435da82"
-
-[[bindings]]
-doc = "SPEC.md"
 target = "src/persistence/outbox-owners.ts#assignOutboxOwners"
 sig = "a9d768d83c5317ca"
 
@@ -514,11 +509,6 @@ sig = "d700190944be8d82"
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
 sig = "3d14d43617427968"
-
-[[bindings]]
-doc = "docs/installation.md"
-target = "src/persistence/db.ts#SCHEMA_VERSION"
-sig = "e0677fc9d435da82"
 
 [[bindings]]
 doc = "docs/installation.md"
