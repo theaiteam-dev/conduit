@@ -19,12 +19,13 @@ example=$root/examples/deploy
 scratch=$(mktemp -d)
 cleanup() {
   status=$?
+  if [ "$status" -ne 0 ] && [ -s "$scratch/health" ]; then echo "last health check: $(cat "$scratch/health")" >&2; fi
   for container in "$name-listener" "$name-proxy"; do
-    if [ "$status" -ne 0 ]; then podman logs "$container" >&2 2>/dev/null || true; fi
+    if [ "$status" -ne 0 ]; then podman logs "$container" >&2 || true; fi
     podman rm -f -t 1 "$container" >/dev/null 2>&1 || true
   done
   podman volume rm "$name-state" "$name-project" >/dev/null 2>&1 || true
-  podman rmi "$name:engine" "$name:proxy" >/dev/null 2>&1 || true
+  podman rmi "localhost/$name:engine" "localhost/$name:proxy" >/dev/null 2>&1 || true
   docker rmi "localhost/$name:engine" >/dev/null 2>&1 || true
   rm -rf "$scratch"
 }
@@ -46,7 +47,7 @@ for path in /usr/libexec/podman/quadlet /usr/lib/podman/quadlet; do
 done
 test -n "$quadlet" || fail "Podman's quadlet generator is not installed"
 
-echo '== the generator'
+echo "== the generator ($(podman --version))"
 generate() { # generate <source directory> <output directory>
   mkdir -p "$2"
   # It reports a key it does not know on stderr and may still exit 0.
@@ -87,19 +88,21 @@ chmod -R a+rX "$scratch"
 docker tag "$image" "localhost/$name:engine"
 docker save "localhost/$name:engine" | podman load -q >/dev/null
 podman build -q -t "localhost/$name:proxy" "$example/proxy" >/dev/null 2>"$scratch/log" || fail "$(cat "$scratch/log")"
+# Podman versions differ in writing `--option=value` or `--option value`.
 run_unit() { # run_unit <unit>: its ExecStart, changed as the header says
   value "$1" ExecStart | sed \
-    -e "s|--name=conduit-|--name=$name-|" -e "s| --cidfile=[^ ]*||" -e 's| --cgroups=split||' \
+    -e "s|--name[= ]conduit-|--name=$name-|" -e 's| --cidfile[= ][^ ]*||' -e 's| --cgroups[= ]split||' \
     -e "s|registry.example.com/conduit-listener@sha256:0*|localhost/$name:engine|" \
     -e "s|localhost/conduit-proxy:1|localhost/$name:proxy|" \
     -e "s|conduit-state:|$name-state:|" -e "s|conduit-project:|$name-project:|" \
     -e "s|/srv/conduit/flow:|$scratch/flow:|" -e "s|/etc/conduit/listener.env|$scratch/env|" \
     -e 's|127.0.0.1:8080:8080|127.0.0.1::8080|' >"$scratch/run.sh"
+  grep -q -- "--name=$name-" "$scratch/run.sh" || fail "the container was not renamed: $(cat "$scratch/run.sh")"
   sh -e "$scratch/run.sh" >/dev/null
 }
 run_unit conduit-proxy
 run_unit conduit-listener
-healthy() { podman healthcheck run "$1" >/dev/null 2>&1; }
+healthy() { podman healthcheck run "$1" >"$scratch/health" 2>&1; }
 wait_for healthy "$name-proxy"
 wait_for healthy "$name-listener"
 webhook=$(podman port "$name-listener" 8080)
@@ -122,7 +125,7 @@ echo 'ok: the listener uses the proxy, which refuses another domain'
 
 deliver slow
 wait_for in_listener test -e /project/started
-stop=$(value conduit-listener ExecStop | sed "s|--cidfile=[^ ]*|$name-listener|")
+stop=$(value conduit-listener ExecStop | sed "s|--cidfile[= ][^ ]*|$name-listener|")
 sh -c "$stop" >/dev/null 2>&1 &
 stopping=$!
 # Longer than Podman's default stop timeout of 10 seconds. A container that is
