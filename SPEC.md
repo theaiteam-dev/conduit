@@ -308,6 +308,17 @@ Use YAML booleans for `effectful` and `defaults.enforce_owned_paths`. Budget
 limits must be finite numbers greater than zero. Cache weights have their own
 ranges (§8). Deterministic commands always reject shell metacharacters, so
 omit `security.bash.deny_shell_metachars` or set it to `true`.
+
+**Deterministic commands are checked at load.** On a `deterministic` station,
+`worker.command` and every entry of the `worker.args` list may contain only
+letters `A-Z` and `a-z`, digits, and `_ . / : = @ , + -`. An empty argument is
+allowed, and an empty `args:` means no arguments. The loader reports each entry with any other character
+(`UNSAFE_COMMAND_ARG`), naming the station, the position, the value and the
+characters. Each entry must be a string (`INVALID_COMMAND_ARG`). YAML reads
+`5`, `1.50` and `true` as a number or a boolean and drops the original
+spelling, so put them in quotes: `args: ["--threads", "5"]`. Put anything that
+needs spaces, quotes or globs in a script file and pass its path (§7).
+
 `security.network_egress` accepts `allow` and `deny`. The engine currently
 imposes no network restrictions through this setting, including when it
 is omitted. Setting `deny` produces a warning at load (§7, #173).
@@ -1301,8 +1312,11 @@ split is harder and needs this in-transaction reservation.)*
     **symlink + relative-path resolution** (resolve to canonical absolute, reject escapes)
     (rev-1 H6).
   - **Bash positive allowlist** — only listed executables; **no shell metacharacters**
-    (no pipes/redirects/`;`/backticks/`$()`) unless explicitly enabled. Denylists are
-    insufficient against a cheap model + untrusted substrate. The harness tier's per-call
+    (no pipes/redirects/`;`/backticks/`$()`). Denylists are
+    insufficient against a cheap model + untrusted substrate. A deterministic station's
+    command and arguments may contain only letters, digits and `_ . / : = @ , + -`. The
+    loader refuses anything else before any station runs (§4), and the spawn check refuses
+    it again, by the same function, naming the station and the argument. The harness tier's per-call
     gate, which runs commands in a real shell, applies this rule through a fail-closed shell
     lexer: it accepts literal single quotes, double quotes with no `$`, backtick, `\` or `!`,
     and `|` between programs that are each on the allowlist, and refuses every other

@@ -167,6 +167,21 @@ sig = "5b4f275529e7412c"
 
 [[bindings]]
 doc = "SPEC.md"
+target = "src/worker/deterministic.ts#SAFE_CHAR_RE"
+sig = "4474b7a5d95f7fd0"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/worker/deterministic.ts#checkCommandAllowed"
+sig = "6f0ab9b56995f0ae"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/worker/deterministic.ts#unsafeCommandTokens"
+sig = "70e4c8e4fb1d5c1a"
+
+[[bindings]]
+doc = "SPEC.md"
 target = "src/worker/integrity.ts#checkIntegrity"
 sig = "0ecc19b228398767"
 
@@ -183,7 +198,7 @@ sig = "789d8a3c7b448ad9"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/worker/worker-entry.ts#makeRunStation"
-sig = "67998990539ed35f"
+sig = "8b2beeae3949569f"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"

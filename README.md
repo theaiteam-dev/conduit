@@ -133,7 +133,8 @@ To read runs from a program, see [Read a run as JSON](./docs/run-json.md).
   On resume Conduit checks that record first. A pending intent with an unknown
   outcome goes to `hold` for a person; it is never retried blind.
 - **Commands are allowlisted.** Deterministic stations spawn only the
-  executables in `security.bash.allow`, with shell metacharacters refused. On
+  executables in `security.bash.allow`, with shell metacharacters refused when
+  the flow loads and again at the spawn. On
   the supervised harness adapters (`agent-sdk`, `codex-app-server`, `opencode`)
   the kernel decides every tool call before it runs: a tool allowlist, a
   positive allowlist of Bash executables, file writes confined to the card's

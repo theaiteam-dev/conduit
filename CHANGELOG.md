@@ -26,6 +26,16 @@ historical context, not public releases or public repository history.
 
 ### Changed
 
+- A flow with an unsafe argument now fails at load. Before, the run stopped
+  when the station started, after every station before it had run
+  ([#229](https://github.com/theaiteam-dev/conduit/issues/229)).
+  - A deterministic station's `command` and `args` may contain only letters,
+    digits and `_ . / : = @ , + -`. `UNSAFE_COMMAND_ARG` names the station, the
+    argument and the characters for every bad entry. The check at the spawn
+    remains, and its message now names them too.
+  - `args` must be a list of strings. Put numbers, booleans and nulls in
+    quotes: `args: ["--threads", "5"]`. These flows ran before, with the value
+    YAML parsed (`1.50` became `1.5`). They now fail with `INVALID_COMMAND_ARG`.
 - **Before upgrading**, run `conduit explain <flow.yaml>` with the new binary
   for each flow. Unknown keys and incomplete checks now fail at load
   ([#218](https://github.com/theaiteam-dev/conduit/issues/218)).

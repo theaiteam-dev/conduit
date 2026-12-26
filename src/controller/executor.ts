@@ -2643,7 +2643,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
       return await runDeterministic(
         { command: stationConfig.command!, args: stationConfig.args ?? [] },
         {
-          allowlist: commandAllowlist, cwd: projectRoot, timeoutMs, env: deterministicCardEnv(card.rework_count ?? 0, card.attempt ?? 0),
+          allowlist: commandAllowlist, station: stationId, cwd: projectRoot, timeoutMs, env: deterministicCardEnv(card.rework_count ?? 0, card.attempt ?? 0),
           ...(keepSwitchCaps ? { keepSwitchCaps: true } : {}),
         },
       );
