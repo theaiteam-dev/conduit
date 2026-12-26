@@ -575,7 +575,10 @@ docker run --security-opt writable-cgroups=true \
   --user root --entrypoint conduit-entry <image> doctor
 ```
 
-The arguments are `conduit` arguments, as with the default entrypoint.
+The arguments are `conduit` arguments, as with the default entrypoint. For a listener that
+runs as a service, [`examples/deploy/`](../examples/deploy/README.md) has these settings,
+with only the capabilities the script needs, for Compose (`compose.conduit-entry.yaml`) and
+Quadlet.
 
 - **`--systemd=always`** mounts the container's own cgroup read-write. It also makes
   `podman stop` send SIGRTMIN+3, which ends the engine at once instead of letting a listener
@@ -1250,7 +1253,12 @@ the rest of the profile holds together: the env allowlist and the non-dumpable k
 the exfiltratable surface to the harness's own auth token and whatever a concurrently running
 deterministic station or harness holds in its environment, the container is the operator's network-policy boundary if
 one is wanted, and the journal stores artifact hashes and usage rather than raw
-transcripts. An allowlisted egress proxy is a possible later tier — not a v1 promise.
+transcripts.
+
+At the container level this can be restricted today:
+[`examples/deploy/`](../examples/deploy/README.md#the-egress-proxy) has a proxy with a domain
+allowlist, and the network or nftables rules that stop a program that ignores it. They apply
+to the whole container, so every station shares one allowlist. They do not replace #173.
 
 ## Operator-owned upgrades
 
@@ -1299,8 +1307,8 @@ has the full rules.
 - Use a **dedicated non-root container user** for agentic/harness flows, so a compromised
   or misbehaving harness process is bound by that user's OS-level permissions in addition
   to the containment profile above.
-- Treat the container's network policy as the place to restrict egress if your deployment
-  requires it — the kernel does not do this for you in v1.
+- Restrict egress at the container, because the kernel does not do this for you in v1. Use
+  the proxy and rules in [`examples/deploy/`](../examples/deploy/README.md#the-egress-proxy).
 - On Linux, set `CONDUIT_HARNESS_USER` (or `worker.run_as`) so harness children run as a
   second user, separate from the kernel and its files. See
   [Running the child as another user](#running-the-child-as-another-user-run_as).

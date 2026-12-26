@@ -19,6 +19,9 @@ on:
       - "scripts/test-container-init.sh"
       - "scripts/test-container-restart.sh"
       - "scripts/test-container-shutdown.sh"
+      - "scripts/test-deploy-compose.sh"
+      - "scripts/test-deploy-egress.sh"
+      - "scripts/test-deploy-quadlet.sh"
       - "scripts/test-parallel.ts"
   push:
     branches: [main]
@@ -140,3 +143,19 @@ jobs:
 
       - name: The same under rootless Podman
         run: scripts/test-container-entry.sh conduit-run-as-test podman
+
+      - name: Start the Compose example and run a signed event
+        run: scripts/test-deploy-compose.sh
+
+      - name: Check the example egress rules and proxy
+        run: scripts/test-deploy-egress.sh
+
+      - name: Check the Quadlet example
+        run: scripts/test-deploy-quadlet.sh
+
+      # Its last step starts the CLI. This job cannot push an image, and must not:
+      # the CLI's licence terms have not been checked for that.
+      - name: Build the example image with the Claude Code CLI
+        run: |
+          docker build -f examples/deploy/Dockerfile.claude \
+            --build-arg CONDUIT_IMAGE=conduit-run-as-test examples/deploy

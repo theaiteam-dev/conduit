@@ -1,0 +1,8 @@
+# The flows this listener serves. Paths are relative to this file.
+flows:
+  example: ./flow.yaml
+global_alert_channel: "#example-alerts"
+max_concurrent_runs: 2
+# On `docker stop` or `podman stop`, wait this long for live runs. The stop
+# timeouts in compose.yaml and conduit-listener.container are 30 seconds longer.
+shutdown_grace_seconds: 600

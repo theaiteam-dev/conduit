@@ -68,7 +68,7 @@ docker build -t conduit-engine:1.0.0 .
 > | `WORKDIR /app` | Relative paths such as `examples/branching/flow.yaml` resolve here |
 > | `COPY package.json bun.lock ./` + `bun install --omit=optional` | Dependency layer cached independently of source changes. Optional dependencies are skipped: they are the Agent SDK's bundled platform binaries, which the `agent-sdk` adapter does not use, and OpenTUI's native renderers. The renderer for the image's own platform is then installed on its own, because `conduit watch` needs it |
 > | `COPY . .` | Full source tree — `.dockerignore` strips secrets and state (see [§3](#3-run-a-single-container-engine)) |
-> | `RUN mkdir -p /data && chown conduit:conduit /data` | Mount point for `conduit.sqlite`; must be writable by the non-root user |
+> | `RUN mkdir -p /data /project && chown conduit:conduit /data /project` | Mount points for `conduit.sqlite` and, when the flow is mounted read-only, for the project files; both must be writable by the non-root user |
 > | `USER conduit` | Drop privileges before the ENTRYPOINT |
 > | `ENTRYPOINT ["/usr/local/bin/tini", "-s", "--", "bun", "src/cli/main.ts"]` | Every `docker run <img> <args>` becomes `conduit <args>`, started by `tini` (see below) |
 
@@ -337,7 +337,12 @@ docker compose -f docker-compose.dev.yml run --rm engine run examples/branching/
 
 ## 5. Run the operator stack (compose)
 
-`docker-compose.operator.yml` defines the production listener + kernel topology.
+To run a listener as a service, use the files in
+[`examples/deploy/`](../examples/deploy/README.md): Compose and Quadlet, with a read-only
+root filesystem, limits, a health check, a stop timeout and an egress proxy. The stack
+below is a simpler one with a local model, for trying the topology. It sets none of those.
+
+`docker-compose.operator.yml` defines a listener + kernel topology.
 It expects a per-flow image such as `branching-flow` from [§2](#2-build-a-per-flow-image);
 override the image with `CONDUIT_FLOW_IMAGE`.
 
@@ -893,9 +898,10 @@ The two Compose files pass it from your shell or `.env` file.
 ### Egress proxies
 
 Setting `HTTPS_PROXY` routes both the engine's HTTP calls and the Socket Mode
-websocket through the proxy, so a deployment can run a default-deny egress
-policy with a domain allowlist ([deployment-hardening rule 9](deployment-hardening.md#9-default-deny-egress)) without the
-listener needing a direct hole punched for it.
+websocket through the proxy. The setting stops nothing on its own, because a program can
+ignore it. [`examples/deploy/`](../examples/deploy/README.md#the-egress-proxy) has a proxy
+with a domain allowlist and the network or nftables rules that go with it. A harness gets
+only the variables in its adapter's `_ENV` list, so add the proxy variables there.
 
 `wss:`/`https:` targets prefer `HTTPS_PROXY` and fall back to `HTTP_PROXY`;
 `ws:`/`http:` use `HTTP_PROXY` only. Lowercase variable names take precedence
