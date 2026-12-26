@@ -492,7 +492,7 @@ output_schema:
 
 | Key | Applies to | Rule |
 |---|---|---|
-| `type` | every field | `string`, `number`, `boolean`, `object` or `array`. `object` refuses a list and `null`. `number` refuses `NaN` and infinities |
+| `type` | every field | `string`, `number`, `boolean`, `object` or `array`. `object` should not hold a list or `null`, see below. `number` refuses `NaN` and infinities |
 | `min_length` | `type: string` | fewest characters, not counting whitespace at the start and end, so whitespace alone counts as 0 |
 | `items` | `type: array` | type of every item: `string`, `number`, `boolean` or `object`. Without it, items can be anything |
 | `item_min_length` | `items: string` | `min_length` for every item |
@@ -507,6 +507,14 @@ result go through one validator. Its error names the field, for example
 `Field "names" has 2 items, needs at least 3`. An invalid answer spends an execution attempt
 (§6 guard 2). The contents of an object and of object items are not checked. Use a
 deterministic station for rules beyond these.
+
+**Deprecated: a list or `null` in a field declared `type: object`.** A transform or harness
+station's answer that has one is accepted, and the engine warns on stderr, once per station
+and field in each `conduit run` or `conduit resume`, naming what it got and the fix. The next
+major version refuses it. Declare a list as `type: array`, and let a field that can be empty
+be left out (`required: false`). An `agent-sdk` `StructuredOutput` result, a
+`worker.fallback` file and an item of a list with `items: object` never had this exception:
+there a list or `null` is refused now.
 
 **Card scope — `input_scope` / `output_scope` (fan-out children).** By default a
 station's declared `inputs` are read from `<project_root>/<name>` and its declared

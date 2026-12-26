@@ -18,6 +18,9 @@
  *   - Missing REQUIRED field → ok:false naming the specific absent field.
  *   - Present field with wrong runtime type → ok:false naming the field. A
  *     list or null is not an object, and NaN and infinities are not numbers.
+ *     Deprecated: a caller that passes `onObjectMismatch` accepts a list or null
+ *     in a `type: object` field and is told about it. Station answers are read
+ *     that way until the next major version, because 2.x always accepted them.
  *   - Present field that breaks a declared rule (min_items, max_items, unique,
  *     items, min_length, item_min_length) → ok:false naming field and rule.
  *   - Absent OPTIONAL field → ok:true (field is simply not in the output).
@@ -44,11 +47,25 @@ import type { OutputSchema } from '../worker/transform';
  *     offending field (or describing the non-object input).
  *
  * @param fields - Declared output fields from the station's config.
+ * @param onObjectMismatch - See `validateAgainstFields`.
  */
 export function buildOutputSchema(
   fields: StationOutputField[],
+  onObjectMismatch?: OnObjectMismatch,
 ): OutputSchema<Record<string, unknown>> {
-  return { validate: (value) => validateAgainstFields(value, fields) };
+  return { validate: (value) => validateAgainstFields(value, fields, onObjectMismatch) };
+}
+
+/** Told about each `type: object` field of an accepted value that holds a list or null. */
+export type OnObjectMismatch = (field: string, got: 'array' | 'null') => void;
+
+/** The deprecation warning for one such field (issue #228). */
+export function objectMismatchWarning(station: string, field: string, got: 'array' | 'null'): string {
+  const [what, fix] = got === 'array'
+    ? ['a list', 'Declare a list as type: array']
+    : ['null', 'Set required: false and let the station leave the field out, or have it answer with an object. A list needs type: array'];
+  return `warning: station '${station}' output_schema field '${field}' is declared type: object, and the answer has ${what}. ` +
+    `The next major version of Conduit refuses this. ${fix}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -173,22 +190,30 @@ function fieldProblem(value: unknown, field: StationOutputField): string | undef
 /**
  * Validate `value` against the declared field list. The one validator for
  * transform stations, harness output files and agent-sdk StructuredOutput.
- * Reports the first problem.
+ * Reports the first problem. With `onObjectMismatch`, a list or null in a
+ * `type: object` field is no problem, and is reported once the whole value passes.
  */
-export function validateAgainstFields(value: unknown, fields: StationOutputField[]): ValidationResult {
+export function validateAgainstFields(value: unknown, fields: StationOutputField[], onObjectMismatch?: OnObjectMismatch): ValidationResult {
   if (typeName(value) !== 'object') {
     const got = Array.isArray(value) ? 'an array' : typeName(value);
     return { ok: false, error: `Expected a plain object but received ${got}` };
   }
   const obj = value as Record<string, unknown>;
+  const mismatches: Array<[string, 'array' | 'null']> = [];
 
   for (const field of fields) {
     if (!Object.hasOwn(obj, field.name)) {
       if (field.required) return { ok: false, error: `Required field "${field.name}" is missing from the output` };
       continue;
     }
+    const got = typeName(obj[field.name]);
+    if (onObjectMismatch !== undefined && field.type === 'object' && (got === 'array' || got === 'null')) {
+      mismatches.push([field.name, got]);
+      continue;
+    }
     const error = fieldProblem(obj[field.name], field);
     if (error !== undefined) return { ok: false, error };
   }
+  for (const [name, got] of mismatches) onObjectMismatch?.(name, got);
   return { ok: true, value: obj };
 }

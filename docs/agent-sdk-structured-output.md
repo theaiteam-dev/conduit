@@ -21,7 +21,9 @@ Tell the agent to return `{ "answer": "..." }` through `StructuredOutput`.
 The adapter supplies the SDK's `outputFormat` JSON schema from the declared
 fields. The field types and rules are those of every
 [`output_schema`](../SPEC.md#4-the-routing--flowyaml-the-engineconfig-seam),
-checked by the same validator. In addition, undeclared fields are rejected.
+checked by the same validator. In addition, undeclared fields are rejected, and a
+list or `null` in a field declared `type: object` is refused, which other stations
+still accept with a warning.
 
 | `output_schema` | JSON Schema given to the SDK |
 |---|---|

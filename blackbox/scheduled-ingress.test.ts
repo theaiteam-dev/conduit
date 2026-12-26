@@ -223,8 +223,15 @@ test.each([["with a shutdown grace", "shutdown_grace_seconds: 20\n"], ["without 
     await waitFor("the script", () => read("pid") !== "");
     expect(await stop(listener)).toBe(0);
     // Reaping takes a moment, and depends on what adopts the script.
-    const running = () => existsSync(`/proc/${read("pid").trim()}`) &&
-      !/^State:\s+[ZX]/m.test(readFileSync(`/proc/${read("pid").trim()}/status`, "utf8"));
+    const running = () => {
+      try {
+        return !/^State:\s+[ZX]/m.test(readFileSync(`/proc/${read("pid").trim()}/status`, "utf8"));
+      } catch (err) {
+        // ESRCH: the process went away between the open and the read.
+        if (["ENOENT", "ESRCH"].includes((err as NodeJS.ErrnoException).code ?? "")) return false;
+        throw err;
+      }
+    };
     await waitFor("the script to die", () => !running());
     expect([events(), outcomes()]).toEqual([[], []]);
   }, TIMEOUT_MS);

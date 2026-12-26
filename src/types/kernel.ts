@@ -584,7 +584,7 @@ export interface ImageInputDeclaration {
 /** One declared field in a model station's output schema. */
 export interface StationOutputField {
   name: string;
-  /** string | number | boolean | object | array; checked at load by outputSchemaProblems. */
+  /** string | number | boolean | object | array; checked at load by outputSchemaProblems. 'object' still accepts a list or null, with a warning (issue #228). */
   type: string;
   required: boolean;
   /** `type: array`: the type of every item (string | number | boolean | object). */

@@ -94,7 +94,7 @@ import {
   resolveDeliverFile,
   type ResolvedOutput,
 } from '../flow/resolve-output';
-import { buildOutputSchema } from '../flow/schema';
+import { buildOutputSchema, objectMismatchWarning, type OnObjectMismatch } from '../flow/schema';
 import { readFallbackFile, type FallbackFile } from '../flow/fallback-file';
 import { runGateRework } from './gate-rework';
 import {
@@ -512,6 +512,13 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
     costGapWarned = true;
     io.err('warning: a model call reported no cost, so budgets.run.max_cost_usd may be missing some spend. ' +
       '`conduit run status` shows how many calls had no figure');
+  };
+  const objectMismatchesSeen = new Set<string>();
+  const onObjectMismatch = (stationId: string): OnObjectMismatch => (field, got) => {
+    const key = JSON.stringify([stationId, field]);
+    if (objectMismatchesSeen.has(key)) return;
+    objectMismatchesSeen.add(key);
+    io.err(objectMismatchWarning(stationId, field, got));
   };
   // A numeric minimum alone cannot represent budgets with different
   // cache weights. Keep each caller's balance in its own units.
@@ -1383,6 +1390,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
       err: io.err,
       harnessRegistry: args.harnessRegistry,
       foldHarnessUsage,
+      onObjectMismatch,
       stampHarnessActivity,
       sleep,
       runSubflow,
@@ -1739,6 +1747,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
           err: io.err,
           harnessRegistry: args.harnessRegistry,
           foldHarnessUsage,
+          onObjectMismatch,
           stampHarnessActivity,
           sleep,
           runSubflow,
@@ -1798,6 +1807,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
               err: io.err,
               harnessRegistry: args.harnessRegistry,
               foldHarnessUsage,
+              onObjectMismatch,
               stampHarnessActivity,
               sleep,
               runSubflow,
@@ -2129,6 +2139,8 @@ interface BudgetGate {
 }
 
 interface ExecuteStationArgs {
+  /** Issue #228: warns about a list or null in a `type: object` field, once per station and field. */
+  onObjectMismatch: (stationId: string) => OnObjectMismatch;
   db: ConduitDB;
   /** Issue #230: the station's host lock, released when its command has ended. */
   hostLock?: HostLockHold;
@@ -2250,6 +2262,7 @@ async function executeStation(args: ExecuteStationArgs): Promise<boolean> {
     err,
     harnessRegistry,
     foldHarnessUsage,
+    onObjectMismatch,
     stampHarnessActivity,
     sleep,
     runSubflow,
@@ -2341,6 +2354,7 @@ async function executeStation(args: ExecuteStationArgs): Promise<boolean> {
       harnessRegistry,
       // issue #26 AC3: same reasoning as the deterministic branch above.
       foldHarnessUsage,
+      onObjectMismatch,
       err,
     });
   }
@@ -2368,6 +2382,7 @@ async function executeStation(args: ExecuteStationArgs): Promise<boolean> {
       onAndonTrip,
       harnessRegistry,
       foldHarnessUsage,
+      onObjectMismatch,
       stampHarnessActivity,
       sleep,
       err,
@@ -4072,6 +4087,8 @@ function stationPromptTemplateVersion(stationConfig: StationConfig, promptTempla
 // ---------------------------------------------------------------------------
 
 interface TransformArgs {
+  /** Issue #228: warns about a list or null in a `type: object` field, once per station and field. */
+  onObjectMismatch: (stationId: string) => OnObjectMismatch;
   db: ConduitDB;
   stateDb: Database;
   runId: string;
@@ -4129,6 +4146,7 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
     onAndonTrip,
     harnessRegistry,
     foldHarnessUsage,
+    onObjectMismatch,
     err,
   } = args;
 
@@ -4328,7 +4346,7 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
     const prompt = renderPrompt(promptTemplate, stationConfig.inputs, projectRoot, feedbackString, (stationConfig.image_inputs ?? []).map((d) => d.path), card.owned_paths, stationConfig.input_scope?.owned_dir);
 
     // ── Build output schema ─────────────────────────────────────────────────
-    const schema = buildOutputSchema(stationConfig.output_schema?.fields ?? []);
+    const schema = buildOutputSchema(stationConfig.output_schema?.fields ?? [], onObjectMismatch(stationId));
 
     // ── Run transform (model call + journal + schema validate) ───────────────
     // Guard #2 (SPEC §6): `maxExecutionAttempts` bounds transport-level
@@ -4475,6 +4493,8 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
 // ---------------------------------------------------------------------------
 
 interface HarnessArgs {
+  /** Issue #228: warns about a list or null in a `type: object` field, once per station and field. */
+  onObjectMismatch: (stationId: string) => OnObjectMismatch;
   db: ConduitDB;
   stateDb: Database;
   runId: string;
@@ -4570,7 +4590,7 @@ async function executeHarnessStation(args: HarnessArgs): Promise<boolean> {
 async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
   const {
     db, stateDb, runId, stationConfig, stationId, cardId, trackingAdapter, happyPathNext, terminalLanes,
-    maxExecutionAttempts, projectRoot, flow, currentNow, now, budget, onAndonTrip, harnessRegistry, foldHarnessUsage, stampHarnessActivity, sleep, err,
+    maxExecutionAttempts, projectRoot, flow, currentNow, now, budget, onAndonTrip, harnessRegistry, foldHarnessUsage, onObjectMismatch, stampHarnessActivity, sleep, err,
     overlap, overlapFallback, exitHooks,
   } = args;
 
@@ -4978,7 +4998,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     // is counted against the SAME durable cap and retried; on exhaustion the
     // card SCRAPS (never holds) with a reason that NAMES which class exhausted
     // it — distinct from a transform's 'model-incompatible' scrap.
-    const schema = buildOutputSchema(stationConfig.output_schema?.fields ?? []);
+    const schema = buildOutputSchema(stationConfig.output_schema?.fields ?? [], onObjectMismatch(stationId));
     const outputFile = declaredOutputs[0];
     let callsMade = 0;
     let scrapReason = 'harness-invocation-failed';
