@@ -1532,8 +1532,9 @@ files and a subflow's own `flow.yaml` are read when a station that uses them sta
 
 The kernel validates every `START_WORK` before it claims the card. A malformed one holds the
 card with the invalid field named, spends no execution attempt and is never a scrap. A
-command too long for one IPC message (64 KiB) runs in the kernel's process instead of a
-worker. A worker that receives a message it cannot validate runs nothing and reports no
+`START_WORK` message may be up to 8 MiB, more than the longest argument list Linux accepts,
+and a larger one holds the card in the same way. A worker's own messages stay limited to
+64 KiB. A worker that receives a message it cannot validate runs nothing and reports no
 outcome, so the card returns to `ready` when its lease expires.
 
 `conduit resume` starts a new kernel process, so it reads `flow.yaml` again and uses that

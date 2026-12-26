@@ -1,8 +1,15 @@
 // Kernel<->worker IPC message protocol (SPEC §10A, FR-2/NFR-4).
 // Pure functions only — no I/O, no process spawning.
 
-// Serialized-size ceiling: references only, never artifact bytes.
+// Serialized-size ceiling for what a worker reports: references only, never artifact bytes.
 export const MAX_IPC_MESSAGE_BYTES = 64 * 1024; // 64 KiB
+
+/**
+ * Ceiling for START_WORK, which carries the station's whole argument list
+ * (issue #240). Linux never accepts more than 6 MiB of arguments and
+ * environment for one program, so a command this limit refuses could not start.
+ */
+export const MAX_START_WORK_BYTES = 8 * 1024 * 1024; // 8 MiB
 
 /**
  * What a pooled worker runs, taken from the flow the kernel validated when the
@@ -115,20 +122,14 @@ export function serializeWorkerMessage(msg: WorkerMessage): string {
   return JSON.stringify(msg);
 }
 
-/** Whether `msg` is within the size `parseWorkerMessage` accepts. */
-export function fitsIpcMessage(msg: WorkerMessage): boolean {
-  return Buffer.byteLength(serializeWorkerMessage(msg), 'utf8') <= MAX_IPC_MESSAGE_BYTES;
-}
-
 export function parseWorkerMessage(raw: string): ParseResult {
   try {
     const byteLen = Buffer.byteLength(raw, 'utf8');
-    if (byteLen > MAX_IPC_MESSAGE_BYTES) {
-      return {
-        ok: false,
-        error: `Message size ${byteLen} exceeds limit of ${MAX_IPC_MESSAGE_BYTES} bytes`,
-      };
-    }
+    const tooLarge = (limit: number) => ({
+      ok: false as const,
+      error: `Message size ${byteLen} exceeds limit of ${limit} bytes`,
+    });
+    if (byteLen > MAX_START_WORK_BYTES) return tooLarge(MAX_START_WORK_BYTES);
 
     let parsed: unknown;
     try {
@@ -148,6 +149,7 @@ export function parseWorkerMessage(raw: string): ParseResult {
     }
 
     const type = obj['type'];
+    if (type !== 'START_WORK' && byteLen > MAX_IPC_MESSAGE_BYTES) return tooLarge(MAX_IPC_MESSAGE_BYTES);
 
     if (type === 'START_WORK') {
       return validateStartWork(obj);

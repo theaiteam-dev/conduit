@@ -841,11 +841,29 @@ describe('runExecutor pool — START_WORK carries the command (issue #240)', () 
     expect(log).not.toContain('private-arg');
   });
 
-  it('runs a station whose message would be over the size limit in-process', async () => {
+  const longArgs = (count: number) => Array.from({ length: count }, () => 'x'.repeat(1_000));
+
+  it('sends a long argument list to a worker', async () => {
     const flow = setupPoolFlow(projectDir, 1);
-    flow.stations['work'] = { ...flow.stations['work']!, args: Array.from({ length: 1000 }, () => 'x'.repeat(80)) };
+    flow.stations['work'] = { ...flow.stations['work']!, args: longArgs(1_000) };
+    const { fake, card } = await runPool(flow);
+    expect(fake.startWorks.map((m) => m.run.args.length)).toEqual([1_000]);
+    expect(card).toMatchObject({ lane: 'done', status: 'complete' });
+  });
+
+  it('holds a card whose message is too large to send', async () => {
+    const flow = setupPoolFlow(projectDir, 1);
+    flow.stations['work'] = { ...flow.stations['work']!, args: longArgs(9_000) };
     const { fake, card } = await runPool(flow);
     expect(fake.spawns).toHaveLength(0);
-    expect(card).toMatchObject({ lane: 'done', status: 'complete' });
+    expect(card).toMatchObject({ lane: 'work', status: 'held', attempt: 0 });
+  });
+
+  it('holds a card whose station has no command, however long its arguments', async () => {
+    const flow = setupPoolFlow(projectDir, 1);
+    flow.stations['work'] = { ...flow.stations['work']!, command: undefined, args: longArgs(1_000) };
+    const { fake, card } = await runPool(flow);
+    expect(fake.spawns).toHaveLength(0);
+    expect(card).toMatchObject({ lane: 'work', status: 'held', attempt: 0 });
   });
 });

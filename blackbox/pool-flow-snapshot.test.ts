@@ -40,7 +40,7 @@ function start() {
     flowYaml: flow("old"),
     files: {
       "request.json": "{}",
-      "first.sh": 'touch started\nn=0\nwhile [ ! -e release ] && [ "$n" -lt 80 ]; do n=$((n + 1)); sleep 0.1; done\n',
+      "first.sh": 'touch started\nn=0\nwhile [ ! -e release ] && [ "$n" -lt 80 ]; do n=$((n + 1)); sleep 0.1; done\n[ -e release ] || touch timed-out\n',
       "second.sh": 'printf %s "$1" > out\n',
     },
     entryInput: "request.json",
@@ -68,6 +68,8 @@ for (const [name, change] of changes) {
     change();
     release();
     const result = await running;
+    // Without this, `second` could have started before the change and proved nothing.
+    expect(existsSync(path("timed-out")), "`first` gave up before flow.yaml was changed").toBe(false);
     expect(result.exitCode, result.stderr).toBe(0);
     expect(readFileSync(path("out"), "utf8")).toBe("old");
     // `run status` reads flow.yaml for its budget weights, so put it back first.
@@ -99,10 +101,10 @@ test("resume loads flow.yaml again, and its workers run that version", async () 
   expect(readFileSync(path("out"), "utf8")).toBe("new");
 }, 60_000);
 
-test("an argument list too long for one worker message still runs under --concurrency", async () => {
+test("a pooled worker runs a command with a very long argument list", async () => {
   start();
   release();
-  const long = Array.from({ length: 1_000 }, () => "x".repeat(80)).join(", ");
+  const long = Array.from({ length: 1_000 }, () => "x".repeat(1_000)).join(", ");
   writeFileSync(f.flowPath, flow(`old, ${long}`));
   const result = await f.run(["--concurrency", "2"]);
   expect(result.exitCode, result.stderr).toBe(0);

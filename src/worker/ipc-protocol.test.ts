@@ -64,8 +64,8 @@
 import { describe, it, expect } from 'bun:test';
 import {
   MAX_IPC_MESSAGE_BYTES,
+  MAX_START_WORK_BYTES,
   MAX_STDERR_TAIL,
-  fitsIpcMessage,
   sanitizeStderrTail,
   serializeWorkerMessage,
   parseWorkerMessage,
@@ -614,12 +614,13 @@ describe('parseWorkerMessage — START_WORK run (issue #240)', () => {
     expect(parse(run)).toEqual({ ok: false, error: `START_WORK: ${error}` });
   });
 
-  it('fitsIpcMessage agrees with the size parseWorkerMessage accepts', () => {
-    const sized = (length: number): StartWorkMessage => ({ ...base, type: 'START_WORK', run: { ...RUN, args: ['x'.repeat(length)] } });
-    const room = MAX_IPC_MESSAGE_BYTES - Buffer.byteLength(serializeWorkerMessage(sized(0)), 'utf8');
-    for (const [length, fits] of [[room, true], [room + 1, false]] as const) {
-      expect(fitsIpcMessage(sized(length))).toBe(fits);
-      expect(parseWorkerMessage(serializeWorkerMessage(sized(length))).ok).toBe(fits);
-    }
+  it('allows START_WORK its own, larger size and refuses one over it', () => {
+    const sized = (length: number) => JSON.stringify({ ...base, run: { ...RUN, args: ['x'.repeat(length)] } });
+    const room = MAX_START_WORK_BYTES - Buffer.byteLength(sized(0), 'utf8');
+    expect(parseWorkerMessage(sized(room)).ok).toBe(true);
+    expect(parseWorkerMessage(sized(room + 1))).toEqual({
+      ok: false,
+      error: `Message size ${MAX_START_WORK_BYTES + 1} exceeds limit of ${MAX_START_WORK_BYTES} bytes`,
+    });
   });
 });

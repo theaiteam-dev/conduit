@@ -39,7 +39,7 @@ import { runBudgetTokens } from '../run/run-passes';
 import type { CallerBudget, RunEngineArgs, SpawnedWorker } from '../cli/main';
 import { deriveSubflowRunId } from '../run/run-id';
 import type { StartWorkCommand, StartWorkMessage } from '../worker/ipc-protocol';
-import { fitsIpcMessage, parseWorkerMessage, sanitizeStderrTail, serializeWorkerMessage } from '../worker/ipc-protocol';
+import { parseWorkerMessage, sanitizeStderrTail, serializeWorkerMessage } from '../worker/ipc-protocol';
 import type { ModelAdapter } from '../worker/adapter';
 import { sweepStaleRunScopedDirsOnce } from '../worker/stale-temp-dirs';
 import { DEFAULT_RUN_ID, parseColumn, type ConduitDB, type JournalSpanInput, type JournalProvenance } from '../persistence/db';
@@ -1346,27 +1346,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
         // could not pass them on; a station that keeps them runs in-process.
         stationConfig.switch_caps === undefined;
 
-      // What the worker runs comes from the flow this run loaded, never from
-      // flow.yaml as it is now (issue #240). Input references only, never
-      // artifact bytes. Built before the claim so a message that cannot be sent
-      // claims nothing; the card's counters are read again once it is claimed.
-      let startWork: StartWorkMessage | undefined;
       if ((concurrency > 1 || poolMode) && spawn !== undefined && poolEligible) {
-        const readyCard = db.getCard(runId, action.cardId);
-        startWork = {
-          type: 'START_WORK',
-          cardId: action.cardId,
-          station: action.station,
-          attempt: readyCard?.attempt ?? 0,
-          reworkCount: readyCard?.rework_count ?? 0,
-          inputRefs: stationConfig.inputs ?? [],
-          run: startWorkCommand(stationConfig, commandAllowlist),
-        };
-        // An argument list too long for one IPC message runs in-process instead.
-        if (!fitsIpcMessage(startWork)) startWork = undefined;
-      }
-
-      if (startWork !== undefined && spawn !== undefined) {
         // ── Pool path (plain pure deterministic stations, spawn+onMessage wired) ─
         // The concurrency cap bounds in-flight count (min(K, station.wip)); the
         // path activates when concurrency>1 OR when both spawn+onMessage are wired
@@ -1382,6 +1362,21 @@ export async function runExecutor(args: RunEngineArgs): Promise<void> {
           capBlocked = true; // a ready card was deferred by the K ceiling
           continue;
         }
+
+        // What the worker runs comes from the flow this run loaded, never from
+        // flow.yaml as it is now (issue #240). Input references only, never
+        // artifact bytes. Built before the claim so a message that cannot be sent
+        // claims nothing; the card's counters are read again once it is claimed.
+        const readyCard = db.getCard(runId, action.cardId);
+        const startWork: StartWorkMessage = {
+          type: 'START_WORK',
+          cardId: action.cardId,
+          station: action.station,
+          attempt: readyCard?.attempt ?? 0,
+          reworkCount: readyCard?.rework_count ?? 0,
+          inputRefs: stationConfig.inputs ?? [],
+          run: startWorkCommand(stationConfig, commandAllowlist),
+        };
 
         // The worker refuses a message its codec rejects and cannot say so, which
         // would leave the card to its lease. Apply the same codec first and hold
