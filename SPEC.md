@@ -831,6 +831,24 @@ restarts. Record the pending notice with the stop so a restart can
 dispatch it. A station commit resets the count. A manual resume clears both.
 Run status reports pending recovery or the stop and manual command.
 
+**Shutdown.** `shutdown_grace_seconds` in the engine manifest is how long the first
+SIGTERM or SIGINT waits for live runs. The default, 0, exits at once. Above 0, close the
+run slot gate before the signal handler returns. Every launch must hold a slot, so
+nothing starts afterwards: no accepted event, re-drive, keyed pass or resume, not even a
+human reply, which otherwise skips a full pool. Check this at the seams that start a
+process, so a start path that takes no slot fails at any time. Keep accepting events as
+`accepted` and answer `queued`; waiting is not a launch attempt. Keep a human selection
+pending. The next start launches or resumes all of them.
+
+Wait only for runs this listener started. Do not wait for one whose unfinished cards are
+all behind a rate limit's `release_at` or depend on one that is; judge a subflow station
+by its child run. Log each awaited run's id, flow and stations at the start and once a
+minute. Exit 0 when none is left. When time runs out, list the runs still going and
+exit 0. A second signal exits at once. In every case end the runs that are left, their
+subflow children and station commands included, so none outlives the listener. They are
+interrupted runs, and the next start applies the rules above. Start these runs in their
+own session, so a terminal's Ctrl-C reaches only the listener.
+
 ```yaml
 channels:
   ingress: { type: cli }                      # cli | slack | webhook (manual for MVP)

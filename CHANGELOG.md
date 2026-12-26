@@ -33,6 +33,14 @@ historical context, not public releases or public repository history.
 
 ### Added
 
+- `shutdown_grace_seconds` in the engine manifest
+  ([#223](https://github.com/theaiteam-dev/conduit/issues/223)): on SIGTERM or
+  SIGINT, `conduit listen` starts nothing new, keeps accepting events for the
+  next start, and waits up to this long for its live runs before it exits 0. A
+  second signal exits at once. The default, 0, exits at once as before. The
+  container's or service's own stop timeout must be longer, and systemd needs
+  `KillMode=mixed`. See [Stopping the
+  listener](./docs/ingress-listener.md#stopping-the-listener-shutdown_grace_seconds).
 - Versioned JSON for programs that read a run
   ([#216](https://github.com/theaiteam-dev/conduit/issues/216)): `conduit run
   status --json`, `conduit run usage [--json]`, `conduit run export`, and

@@ -23,6 +23,11 @@ user or CI consumer actually sees, not internal implementation details.
   during a run with `--concurrency 2` and checks that the workers still run the
   flow from run start. It also checks that `conduit resume` uses the current
   file (#240).
+- `listener-shutdown.test.ts` sends real signals to a listener with
+  `shutdown_grace_seconds` during a run: the run finishes, an event and a human
+  reply sent meanwhile are handled by the next start, and the time limit, a
+  second signal, Ctrl-C, a rate-limited run and no run each end the wait as
+  documented (#223).
 - `golden-journey.test.ts` — the FR-1 golden Studio journey (WI-679): signed
   Slack event → real `conduit run` → HITL rank ask → Socket Mode reply →
   real `conduit resume` → terminal `done`, asserted entirely through public

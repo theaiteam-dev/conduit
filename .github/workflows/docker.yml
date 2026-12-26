@@ -18,6 +18,7 @@ on:
       - "scripts/test-container-entry.sh"
       - "scripts/test-container-init.sh"
       - "scripts/test-container-restart.sh"
+      - "scripts/test-container-shutdown.sh"
       - "scripts/test-parallel.ts"
   push:
     branches: [main]
@@ -130,6 +131,9 @@ jobs:
 
       - name: Reap orphans, stop cleanly and return exit codes under the image's init
         run: scripts/test-container-init.sh
+
+      - name: Wait for live runs when the listener container stops
+        run: scripts/test-container-shutdown.sh
 
       - name: Start as root with conduit-entry and leave no root process
         run: scripts/test-container-entry.sh
