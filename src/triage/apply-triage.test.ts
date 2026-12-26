@@ -8,6 +8,7 @@
  */
 
 import { describe, expect, test } from 'bun:test';
+import { parse } from 'yaml';
 import {
   LABEL_TIERS,
   PRIORITY_VALUES,
@@ -230,5 +231,38 @@ describe('idempotency marker', () => {
     expect(TRIAGE_MARKER).toBe('<!-- conduit-triage -->');
     const wf = require('node:fs').readFileSync('.github/workflows/triage.yml', 'utf8');
     expect(wf).toContain(`grep -qF '${TRIAGE_MARKER}'`);
+  });
+});
+
+describe('GitHub Actions policy for the triage workflow', () => {
+  const path = '.github/workflows/triage.yml';
+  const { readFileSync, readdirSync } = require('node:fs');
+  const workflow = parse(readFileSync(path, 'utf8'));
+
+  test('allows exactly the events the workflow uses, for that workflow only', () => {
+    // An event missing here ends in startup_failure. A wider path would lift
+    // GitHub's default pull_request_target block for other workflows.
+    const policy = JSON.parse(readFileSync('.github/triage-actions-policy.json', 'utf8'));
+    expect(policy.enforcement).toBe('active');
+    expect(policy.conditions).toEqual({ workflow_path: { include: [path], exclude: [] } });
+    expect(policy.rules).toEqual([
+      { type: 'restrict_action_events', parameters: { allowed_events: Object.keys(workflow.on) } },
+    ]);
+  });
+
+  test('the workflow it allows never checks out code', () => {
+    // The reason the exception is safe: PR code is never fetched.
+    for (const job of Object.values<any>(workflow.jobs)) {
+      const steps = job.steps.map((s: any) => `${s.uses ?? ''}\n${s.run ?? ''}`).join('\n');
+      expect(steps).not.toMatch(/actions\/checkout|git (clone|fetch|checkout|pull)|gh (pr checkout|repo clone)/);
+    }
+  });
+
+  test('no other workflow uses pull_request_target', () => {
+    const users = readdirSync('.github/workflows').filter((f: string) => {
+      const on = parse(readFileSync(`.github/workflows/${f}`, 'utf8')).on;
+      return [on].flat().some((e) => e === 'pull_request_target' || (e && typeof e === 'object' && 'pull_request_target' in e));
+    });
+    expect(users).toEqual(['triage.yml']);
   });
 });
