@@ -11,6 +11,7 @@
  * which would let a waiter and a newcomer lock two different files.
  */
 import { accessSync, closeSync, constants, fstatSync, openSync, statSync } from 'node:fs';
+import type { Pointer } from 'bun:ffi';
 import { isAbsolute, join } from 'node:path';
 
 export const HOST_LOCK_DIR_ENV = 'CONDUIT_HOST_LOCK_DIR';
@@ -34,32 +35,36 @@ export class HostLockHold {
 }
 
 const LOCK_EX_NB = 2 | 4;
-const EWOULDBLOCK = 11;
+/** The errno of a lock that another process holds: EWOULDBLOCK. */
+export const FLOCK_HELD = process.platform === 'darwin' ? 35 : 11;
 
-// glibc first (the oven/bun image), then musl.
-const LIBC_NAMES = ['libc.so.6', `libc.musl-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}.so.1`];
+// On Linux glibc first (the oven/bun image), then musl. macOS runs only `conduit backup` through this.
+const LIBC_NAMES = process.platform === 'darwin'
+  ? ['libSystem.B.dylib']
+  : ['libc.so.6', `libc.musl-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}.so.1`];
+const ERRNO_LOCATION = process.platform === 'darwin' ? '__error' : '__errno_location';
 
-/** Lock `fd` without waiting. Returns 0 or the errno. */
 let libcFlock: ((fd: number) => number) | undefined;
 
-function flock(fd: number): number {
+/** Lock `fd` without waiting. Returns 0 or the errno. */
+export function flock(fd: number): number {
   if (libcFlock === undefined) {
-    // Imported lazily: bun:ffi is only needed for a flow that uses a host lock.
+    // Imported lazily: bun:ffi is only needed for a flow that uses a host lock and for a backup.
     const { dlopen, FFIType, read } = require('bun:ffi') as typeof import('bun:ffi');
     const errors: string[] = [];
     for (const name of LIBC_NAMES) {
       try {
         const { symbols } = dlopen(name, {
           flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-          __errno_location: { args: [], returns: FFIType.ptr },
+          [ERRNO_LOCATION]: { args: [], returns: FFIType.ptr },
         });
         libcFlock = (f) => {
           // errno is read in a second call, and the runtime could change it in
           // between, so an unexpected value counts only when it comes back.
           for (let tries = 1; ; tries++) {
             if (symbols.flock(f, LOCK_EX_NB) === 0) return 0;
-            const errno = read.i32(symbols.__errno_location()!, 0);
-            if (errno === EWOULDBLOCK || tries >= 5) return errno;
+            const errno = read.i32(symbols[ERRNO_LOCATION]!() as Pointer, 0);
+            if (errno === FLOCK_HELD || tries >= 5) return errno;
           }
         };
         break;
@@ -130,7 +135,7 @@ export function tryHostLock(name: string, env: Record<string, string | undefined
   try {
     if (!fstatSync(fd).isFile()) throw new Error(`lock file '${path}' is not a regular file`);
     const errno = flock(fd);
-    if (errno !== 0 && errno !== EWOULDBLOCK) throw new Error(`cannot lock '${path}' (errno ${errno})`);
+    if (errno !== 0 && errno !== FLOCK_HELD) throw new Error(`cannot lock '${path}' (errno ${errno})`);
     locked = errno === 0;
     return locked ? fd : null;
   } finally {

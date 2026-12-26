@@ -238,6 +238,21 @@ migrate (version 1), says that no migration ran. The binary has no migration
 for that version, so start a new state DB by pointing `CONDUIT_STATE_DB` at a
 new file.
 
+### Backup and restore
+
+`conduit backup <folder>` copies both databases and the stored agent sessions while the
+engine runs, and `conduit backup verify <folder>` checks the copy. Mount a folder for it
+and run it as `conduit`, in the running container:
+
+```bash
+docker exec --user conduit <container> bun src/cli/main.ts backup /backup/conduit
+```
+
+Do not copy the files of `/data` yourself while the engine runs: the `-wal` files hold
+recent writes. Run folders are in the project root and not in the backup, and an unfinished
+run needs its folder to continue. [Back up and restore](./backup.md) has the details, the
+exit codes and the restore procedure.
+
 ### Secret injection (FR-5)
 
 Secrets are **never** baked into an image layer. The `.dockerignore` at the

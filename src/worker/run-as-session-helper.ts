@@ -11,6 +11,7 @@
  *   bun run-as-session-helper.ts stage   <slot> <session id> <config dir>
  *   bun run-as-session-helper.ts persist <slot> <session id> <config dir>
  *   bun run-as-session-helper.ts probe   <slot>
+ *   bun run-as-session-helper.ts export  <slot> <session id>   the files, on stdout (./session-stream.ts)
  *
  * The kernel starts it with its working directory set to the per-key
  * directory's parent (`<key dir>/run-as/`), which the login can search but
@@ -53,12 +54,14 @@ import {
 import { isAbsolute } from 'node:path';
 import { makeProcessNonDumpable } from '../cli/non-dumpable';
 import { isValidSessionId, PROJECTS_DIR, SESSION_SUBDIR } from './harness-session-store';
+import { SessionStreamWriter } from './session-stream';
 
 export const HELPER_EXIT_ABSENT = 3;
 export const HELPER_EXIT_USAGE = 2;
 
 const COPY_CHUNK_BYTES = 1 << 20;
 const PROBE_FILE = 'probe';
+const STDOUT_FD = 1;
 
 /** Test hook: runs for each entry after it is inspected and before it is opened, the window a racing process would use. */
 export interface AnchoredDeps {
@@ -313,6 +316,57 @@ export function stageSession(slotFd: number, configFd: number, sessionId: string
 }
 
 /**
+ * Write the slot's stored session to `out`, for `conduit backup` (issue #232).
+ * 'absent' when the slot holds no regular transcript for `sessionId`. The slot
+ * holds only what this helper copied into it, so an entry that is neither a
+ * regular file nor a real directory, or that is gone when it is opened, is an
+ * error: a backup must not leave out a file without saying so. The kernel holds
+ * the key's lease meanwhile, so no call replaces the session. A process that the
+ * login left running could still write to a file as it is read, which nothing
+ * here detects.
+ */
+export function exportSession(slotFd: number, sessionId: string, out: number, deps: AnchoredDeps = {}): 'exported' | 'absent' {
+  if (!isValidSessionId(sessionId)) return 'absent';
+  recoverSlot(slotFd, deps);
+  const sessionFd = openDirAt(slotFd, SESSION_SUBDIR, deps);
+  if (sessionFd === undefined) return 'absent';
+  try {
+    const projectsFd = openDirAt(sessionFd, PROJECTS_DIR, deps);
+    if (projectsFd === undefined) return 'absent';
+    try {
+      if (!holdsTranscript(projectsFd, sessionId, deps)) return 'absent';
+    } finally {
+      closeSync(projectsFd);
+    }
+    const writer = new SessionStreamWriter(out);
+    exportTreeAt(sessionFd, '', writer, deps);
+    writer.end();
+    return 'exported';
+  } finally {
+    closeSync(sessionFd);
+  }
+}
+
+function exportTreeAt(dirFd: number, prefix: string, writer: SessionStreamWriter, deps: AnchoredDeps): void {
+  for (const name of readdirSync(at(dirFd, '.'))) {
+    const path = `${prefix}${name}`;
+    const isDir = lstatAt(dirFd, name)?.isDirectory() === true;
+    const fd = isDir ? openDirAt(dirFd, name, deps) : openFileAt(dirFd, name, deps);
+    if (fd === undefined) throw new Error(`'${path}' is not a regular file or directory`);
+    try {
+      if (isDir) {
+        writer.directory(path);
+        exportTreeAt(fd, `${path}/`, writer, deps);
+      } else {
+        writer.file(path, fd);
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
+}
+
+/**
  * Copy one session's files out of the config dir into the slot, replacing the
  * session stored there: `<id>.jsonl` and `<id>/` from each project slug that
  * holds the transcript as a regular file. Built in `session.new-*` and renamed
@@ -474,6 +528,9 @@ export function runSessionHelper(args: readonly string[], err: (line: string) =>
   if (slot === undefined || !/^\d+$/.test(slot)) return usage('the slot must be a uid');
   if (op === 'probe') {
     if (args.length !== 2) return usage('probe takes a slot');
+  } else if (op === 'export') {
+    if (args.length !== 3) return usage('export takes a slot and a session id');
+    if (!isValidSessionId(sessionId!)) return usage('the session id is not one the CLI mints');
   } else if (op === 'stage' || op === 'persist') {
     if (args.length !== 4) return usage(`${op} takes a slot, a session id and a config dir`);
     if (!isValidSessionId(sessionId!)) return usage('the session id is not one the CLI mints');
@@ -489,6 +546,7 @@ export function runSessionHelper(args: readonly string[], err: (line: string) =>
       probeSlot(slotFd);
       return 0;
     }
+    if (op === 'export') return exportSession(slotFd, sessionId!, STDOUT_FD) === 'exported' ? 0 : HELPER_EXIT_ABSENT;
     const configFd = openConfigDir(configDir!);
     opened.push(configFd);
     if (op === 'stage') return stageSession(slotFd, configFd, sessionId!) === 'staged' ? 0 : HELPER_EXIT_ABSENT;

@@ -33,6 +33,13 @@ historical context, not public releases or public repository history.
 
 ### Added
 
+- `conduit backup <folder>` and `conduit backup verify <folder>`
+  ([#232](https://github.com/theaiteam-dev/conduit/issues/232)) copy the state
+  database, the journal and the keyed agent sessions while the engine runs, and
+  check the copy. A new backup replaces the previous one only when it is
+  finished and checked. A session that is in use or cannot be read is named, and
+  the command exits 3. Run folders are not included. The restore procedure is in
+  [Back up and restore](./docs/backup.md). No schema change.
 - Deployment examples in [`examples/deploy/`](./examples/deploy/README.md)
   ([#233](https://github.com/theaiteam-dev/conduit/issues/233)): a listener as a
   Compose file and as Quadlet units, with a read-only root filesystem, limits, a
@@ -224,6 +231,8 @@ historical context, not public releases or public repository history.
 
 ### Fixed
 
+- The check that a `worker.fallback` file is not the station's own output now
+  uses the same project root as the run when `project_root` is an absolute path.
 - A `security.bash.allow` that is not a list is now the load error
   `INVALID_BASH_ALLOW`. Before, loading such a flow could crash.
 - A deterministic command that ran longer than `no_progress_minutes` at

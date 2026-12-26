@@ -76,6 +76,7 @@ import { costLeft } from '../control/watchdog';
 import { formatBudgetTokens, formatCostLine } from '../run/budget-usage';
 import { dollars, formatCost, runCost, spanCost } from '../run/run-cost';
 import { describeStoppedCard, formatFallback, runFallbacks, type JsonErrorCode } from '../run/run-json';
+import { cmdBackup } from './backup';
 import { databasePaths, DEFAULT_JOURNAL_DB, DEFAULT_STATE_DB } from './db-paths';
 import {
   CliError,
@@ -3614,10 +3615,14 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     case 'session':
       return cmdSession(argv, deps);
 
+    case 'backup':
+      // Issue #232: opens the databases itself, without migrating them, and never touches deps.db.
+      return cmdBackup(argv, deps);
+
     default:
       deps.io.err(
         `unknown command: ${cmd ?? '(none)'}. Available: run, run delete, run status, ` +
-          `run usage, run export, resume, doctor, journal, reply, listen, build, explain, watch, session drop`,
+          `run usage, run export, resume, doctor, journal, reply, listen, build, explain, watch, session drop, backup, backup verify`,
       );
       return 1;
   }
@@ -4686,10 +4691,10 @@ async function runBinary(args: string[]): Promise<number> {
   // branch writes to stderr directly rather than through deps.io.err.
   let deps: CliDeps;
   try {
-    // `watch` and the run read commands open their own read-only DB handles;
-    // the read-write open in buildProductionDeps migrates the schema, which a
-    // reader must not do.
-    if (runReadCommand(args) !== null) deps = buildReadOnlyProductionDeps({});
+    // `watch`, `backup` and the run read commands open their own DB handles;
+    // the read-write open in buildProductionDeps migrates the schema, which
+    // they must not do.
+    if (runReadCommand(args) !== null || args[0] === 'backup') deps = buildReadOnlyProductionDeps({});
     else if (args[0] === 'explain' || args[0] === 'watch') deps = buildReadOnlyProductionDeps();
     else deps = buildProductionDeps();
   } catch (err) {

@@ -15,7 +15,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import type { ChildProcess } from 'node:child_process';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, constants as FS, existsSync, openSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants as FS, cpSync, existsSync, openSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Options, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
@@ -23,6 +23,8 @@ import { openConduitDB, type ConduitDB } from '../persistence/db';
 import { ensureCheckpointSchema } from '../checkpoint/checkpoint';
 import { loadFlow } from '../flow/load';
 import type { FlowConfig } from '../types/kernel';
+import { createBackup } from '../backup/backup';
+import { verifyBackup } from '../backup/verify';
 import { runExecutor } from './executor';
 import { main, type CliDeps, type RunEngineArgs } from '../cli/main';
 import type { ModelAdapter } from '../worker/adapter';
@@ -31,7 +33,7 @@ import { RUN_AS_TEST_USER_ENV, runAsRequired } from '../worker/containment-fixtu
 import { createHarnessRegistry, type HarnessRegistry } from '../worker/harness-adapter';
 import { createAgentSdkHarnessAdapter, type AgentSdkQueryFn } from '../worker/harness-adapter-agent-sdk';
 import {
-  harnessSessionDir, HARNESS_SESSIONS_DIRNAME, removeHarnessSessionDir, runAsSessionParent, runAsSessionSlot, storedSessionPresent,
+  ensureHarnessSessionDir, ensureRunAsSessionSlot, harnessSessionDir, HARNESS_SESSIONS_DIRNAME, removeHarnessSessionDir, runAsSessionParent, runAsSessionSlot, storedSessionPresent,
 } from '../worker/harness-session-store';
 import { callRunAsHelper, fchmodKeepingSetgid, lowerSwitchCapabilities, resolveRunAs, type RunAsSpec } from '../worker/run-as';
 import { checkRunAs } from '../worker/run-as-probe';
@@ -413,6 +415,38 @@ describeRunAs(`issue #182: keyed sessions under run_as in the engine image${unav
     expect(lines.join('\n')).toContain('dropped');
     expect(existsSync(storeDir())).toBe(false);
     expect(readHarnessSession(db!, REF)).toBeNull();
+  });
+
+  it('issue #232: a backup has the login\'s session, and the restored files continue the conversation', async () => {
+    const spec = specOf(user);
+    const cli = childCli(projectDir);
+    const registry = await registryFor(cli);
+    const flow = writeFlow(registry, user);
+    await runOnce('run-1', flow, registry, 'remember zebra');
+
+    const folder = join(dataDir, 'backup');
+    const { manifest } = createBackup({ stateDbPath: join(dataDir, 'conduit.sqlite'), journalDbPath: join(dataDir, 'journal.sqlite') }, folder);
+    expect(manifest.sessions).toEqual({ included: 1, skipped: [] });
+    expect(verifyBackup(folder).problems).toEqual([]);
+    const copy = harnessSessionDir(join(folder, HARNESS_SESSIONS_DIRNAME), REF.flow, REF.station, REF.key);
+    expect(existsSync(join(copy, 'run-as-baseline.json'))).toBe(true);
+
+    // Lose the live files. The kernel cannot chown, so here the login unpacks its own; scripts/test-container-backup.sh
+    // runs the documented restore as root.
+    removeHarnessSessionDir(storeDir());
+    ensureHarnessSessionDir(storeDir(), REF);
+    ensureRunAsSessionSlot(storeDir(), spec);
+    cpSync(join(copy, 'run-as-baseline.json'), join(storeDir(), 'run-as-baseline.json'));
+    const tar = spawnSync('tar', ['-C', runAsSessionSlot(copy, spec.user.uid), '-cf', '-', '.']).stdout;
+    const unpacked = callRunAsHelper(spec, ['/bin/sh', '-c', 'cd -P "$0" && exec tar -xf - --no-same-owner', String(spec.user.uid)], tar, {
+      cwd: runAsSessionParent(storeDir()),
+    });
+    expect(unpacked).toMatchObject({ status: 0 });
+
+    await runOnce('run-2', flow, registry, 'repeat the word');
+    expect(cli.reports[1]!.answer).toBe('zebra');
+    expect(phasesOf('run-2')).not.toContain('session-lost');
+    expect(phasesOf('run-2')).not.toContain('session-baseline-missing');
   });
 
   it('session drop without the switch capabilities refuses, and drops neither the files nor the id', async () => {

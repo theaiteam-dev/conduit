@@ -381,6 +381,14 @@ user or CI consumer actually sees, not internal implementation details.
   cgroup v2 and a user other than root, and is skipped without them. With
   `CONDUIT_REQUIRE_CGROUP_CONTAINMENT=1`, as in CI, it fails instead when it
   cannot create a cgroup.
+- `backup-restore.test.ts`: `conduit backup`, `backup verify` and a restore
+  (issue #232). Backups run in a loop while a run writes, and each one passes
+  `verify` and has the journal row behind the lane of each card in its state copy. The listener
+  is then stopped, the backup takes the place of the databases, and the held
+  run shows the same figures, is answered and finishes. A second journey
+  restores into a new directory, resumes a run that lost its driver there, and
+  continues a keyed `agent-sdk` session. In both, the effectful station runs
+  once.
 - `scaffold.test.ts` — pins the plumbing in this file (test-script scoping,
   the required `blackbox` CI job's name and unfiltered trigger).
 
