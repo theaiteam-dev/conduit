@@ -67,6 +67,13 @@ export function costSpanOf(row: SpanBudgetRow): CostSpan {
   };
 }
 
+/** The part of a subflow span's cost that its child's rows do not hold, or null when they hold all of it. */
+export function costNotIn(row: SpanBudgetRow, childRows: readonly SpanBudgetRow[]): number | null {
+  const gap = (row.costUsd ?? 0) - childRows.reduce((n, r) => n + (r.costUsd ?? 0), 0);
+  // Below a nano-dollar is rounding left by the subtraction.
+  return gap > 1e-9 ? gap : null;
+}
+
 /** A run's cost, with every subflow child's calls counted once, at any depth. */
 export function runCost(db: ConduitDB, runId: string): CostTotal {
   return leafRows(db, runId).reduce((total, row) => addCost(total, spanCost(costSpanOf(row))), NO_COST as CostTotal);

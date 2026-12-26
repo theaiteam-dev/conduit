@@ -68,6 +68,22 @@ describe('through a subflow and a grandchild', () => {
     expect(formatRunCost(db, 'r')).toBe('cost: unknown (1 call with no reported cost)');
   });
 
+  it("counts the part of a subflow span its child's calls do not hold", () => {
+    const parent = (id: string, tokens: number, costUsd: number) => {
+      call(`${id}-child`, 0.5);
+      db.appendJournalSpan({
+        runId: id, cardId: 'c', station: 'sub', attempt: 0, name: 'sub.subflow', adapter: 'subflow:/child.yaml',
+        usage: { model: '', inputTokens: tokens, outputTokens: 0, costUsd }, attributes: { child_run_id: `${id}-child` },
+      });
+      return runCost(db, id);
+    };
+    expect(parent('covered', 10, 0.5)).toEqual({ usd: 0.5, callsWithoutCost: 0 });
+    // Tokens nobody accounts for, with no cost left over: a call with no figure.
+    expect(parent('tokens', 25, 0.5)).toEqual({ usd: 0.5, callsWithoutCost: 1 });
+    expect(parent('cost', 25, 0.75)).toEqual({ usd: 0.75, callsWithoutCost: 0 });
+    expect(parent('rounding', 10, 0.5 + 1e-12)).toEqual({ usd: 0.5, callsWithoutCost: 0 });
+  });
+
   it("uses the subflow span's own count when the child's spans are gone", () => {
     const rollUp = (id: string, costUsd: number | null, tokens: number, missing?: number) =>
       db.appendJournalSpan({

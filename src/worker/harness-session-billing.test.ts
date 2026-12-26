@@ -176,6 +176,15 @@ describe('OwnRequestUsage.bill cost scaling', () => {
     }
   });
 
+  it.each([undefined, 'free', NaN, -1])('a cost of %p with a usable breakdown is unknown, for the call and for each model', (cost) => {
+    const own = new OwnRequestUsage();
+    own.add(assistant('r1', 'a'));
+    own.add(assistant('r2', 'b'));
+    const billed = own.bill({ total_cost_usd: cost, usage }) as { total_cost_usd: unknown; modelUsage: Record<string, { costUSD: unknown }> };
+    expect(billed.total_cost_usd).toBeNull();
+    expect(Object.values(billed.modelUsage).map((m) => m.costUSD)).toEqual([null, null]);
+  });
+
   it('never bills more than the reported total when the messages sum to more tokens than the result reports', () => {
     const own = new OwnRequestUsage();
     own.add({ type: 'assistant', message: { id: 'm1', model: 'a', usage: msgUsage } });

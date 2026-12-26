@@ -629,6 +629,20 @@ describe('buildRunExport', () => {
     });
   });
 
+  it('exports a stored cost of 0 as 0 and a missing one as null, on spans and events', () => {
+    seedRun('done', 'complete');
+    ([0, null] as const).forEach((costUsd, seq) => {
+      span('draft.transform', { attempt: seq, usage: { model: 'm', inputTokens: 5, outputTokens: 1, costUsd } });
+      db.appendHarnessEvent({
+        runId: RUN, cardId: 'c', station: 'draft', attempt: 0, invocationId: 'inv', seq, kind: 'usage', atMs: NOW * 1000, tokens: 6,
+        ...(costUsd !== null && { costUsd }),
+      });
+    });
+    const value = buildRunExport(db, RUN, NOW, { harnessEvents: true });
+    expect(value.spans.map((s) => s.cost_usd)).toEqual([0, null]);
+    expect(value.harness_events!.map((e) => e.cost_usd)).toEqual([0, null]);
+  });
+
   it('does not call the input of a span without a cache split uncached', () => {
     seedRun('done', 'complete');
     span('draft.transform', { usage: { model: 'm', inputTokens: 70, outputTokens: 1, costUsd: null } });

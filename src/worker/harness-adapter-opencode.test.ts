@@ -1202,6 +1202,21 @@ describe('opencode adapter: sessions and usage', () => {
     else expect(event).toMatchObject({ costUsd: expected });
   });
 
+  it('applies the free list to each message, so a priced subagent keeps its cost', async () => {
+    const costOf = async (freeModels: string[]) => {
+      const server = await run((s) => {
+        s.child('ses_child', 'ses_root');
+        s.assistant('m1', { cost: undefined, tokens: USAGE_1, providerID: 'local', modelID: 'llama' });
+        s.assistant('mc', { sessionID: 'ses_child', cost: 0.008, tokens: USAGE_1 });
+        s.idle();
+      }, { config: { freeModels } });
+      return (server.result!.usage as KnownUsage).cost;
+    };
+    expect(await costOf(['local/llama'])).toBe(0.008);
+    expect(await costOf(['llama'])).toBeNull();
+    expect(await costOf(['openai/gpt-fake'])).toBeNull();
+  });
+
   it('one billed message without a cost makes the call unknown; an empty one does not', async () => {
     const costOf = async (tokens?: Json) => {
       const o = await run((s) => {

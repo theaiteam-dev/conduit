@@ -833,7 +833,8 @@ export CONDUIT_FREE_MODELS="ollama/llama3.2,qwen2.5-coder"
 - The list applies to transform stations, critics and every harness adapter.
 - A name must equal the requested model exactly: a harness station's `model:` or
   the adapter's `_MODEL`, and a transform station's `model:`. There are no
-  patterns. When a call names no model, the billed model the adapter reports is
+  patterns. `opencode` checks the `provider/model` of each message, so a subagent
+  on another model is priced by its own. When a call names no model, the billed model the adapter reports is
   compared instead. `codex-exec` reports none, so give it a model.
 - Calls already recorded do not change when the list does.
 

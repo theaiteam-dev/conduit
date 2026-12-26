@@ -17,6 +17,7 @@
  * state.
  */
 import type { ConduitDB, SpanBudgetRow } from '../persistence/db';
+import { costNotIn } from './run-cost';
 import {
   resolveTokenWeights,
   weightedUsageTokens,
@@ -123,9 +124,7 @@ export function leafRows(
       const childRows = leafRows(db, child, new Set([...seen, child]));
       if (childRows.length > 0) {
         const uncovered = rawTokens(row) - childRows.reduce((n, r) => n + rawTokens(r), 0);
-        // Below a nano-dollar is rounding left by the subtraction.
-        const costGap = (row.costUsd ?? 0) - childRows.reduce((n, r) => n + (r.costUsd ?? 0), 0);
-        const uncoveredCost = costGap > 1e-9 ? costGap : null;
+        const uncoveredCost = costNotIn(row, childRows);
         if (uncovered > 0 || uncoveredCost !== null) {
           childRows.push({
             ...row,

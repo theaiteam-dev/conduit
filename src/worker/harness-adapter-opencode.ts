@@ -215,6 +215,8 @@ interface MessageUsage {
   cacheRead: number;
   cacheWrite: number;
   model: string | undefined;
+  /** `provider/model`, the form a station requests it in. */
+  qualifiedModel: string | undefined;
 }
 
 interface SeenError {
@@ -265,6 +267,7 @@ function parseUsage(info: Json): MessageUsage | undefined {
     total: num(tokens.total) ?? input + output + reasoning + cacheRead + cacheWrite,
     input, output, reasoning, cacheRead, cacheWrite,
     model: str(info.modelID),
+    qualifiedModel: str(info.providerID) !== undefined && str(info.modelID) !== undefined ? `${str(info.providerID)}/${str(info.modelID)}` : undefined,
   };
 }
 
@@ -1141,7 +1144,9 @@ export function createOpenCodeHarnessAdapter(config: OpenCodeHarnessAdapterConfi
           let model: string | undefined;
           for (const u of usageByMessage.values()) {
             tokens += u.total;
-            if (u.cost !== null) cost += u.cost;
+            // A subagent can run another model, so the free list is applied to each message's own.
+            const messageCost = callCost(u.cost, u.qualifiedModel ?? call.model ?? config.model, config.freeModels);
+            if (messageCost !== null) cost += messageCost;
             else if (u.total > 0) unpriced = true;
             input += u.input;
             // opencode reports reasoning apart from output. outputTokens follows the claude and codex
@@ -1154,7 +1159,7 @@ export function createOpenCodeHarnessAdapter(config: OpenCodeHarnessAdapterConfi
           return {
             tokens,
             // What opencode reports. A provider or model it has no price for reports 0, which stays 0.
-            cost: callCost(unpriced ? null : cost, call.model ?? config.model, config.freeModels),
+            cost: unpriced ? null : cost,
             breakdown: { inputTokens: input, outputTokens: output, cacheReadInputTokens: cacheRead, cacheCreationInputTokens: cacheWrite },
             ...(model !== undefined ? { model } : {}),
           };
