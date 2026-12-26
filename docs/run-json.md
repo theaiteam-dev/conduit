@@ -48,8 +48,13 @@ conduit run status --run job-1 --json | jq -e '.outcome == "complete"'
   in WAL mode, so the directory must be writable: reading from a `:ro` mount can
   fail with `engine_error`.
 - **Exit codes are those of the text commands.** `status`, `usage` and `export`
-  exit 0 when the run exists and 1 otherwise. `run` and `resume` exit as
+  exit 0 when the run exists and 1 otherwise. For an unknown run, `status --json`
+  prints a status object with `state: "not_found"` and exits 1, and the other two
+  print a `run_not_found` error and exit 1. Read `schema` first, then `state` or
+  `code`, and use the exit code only as a second check. `run` and `resume` exit as
   described in [Run the flow](./installation.md#step-5--run-the-flow-with-conduit-run).
+- **An object that could not be written exits nonzero**, for example when stdout is
+  a file on a full disk. The reason is on stderr.
 - **`resume --json` needs `--run`**, because a bare resume can drive several runs.
 - **Times are ISO-8601 UTC strings** in fields that end in `_at`.
 - **Token fields mean the same thing everywhere.** `input_tokens_total` is

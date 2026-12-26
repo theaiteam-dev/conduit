@@ -233,7 +233,7 @@ sig = "10a931cd4d3ba8e7"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "8e0ebe1027a7435e"
+sig = "fda1c78b70c0b376"
 
 [[bindings]]
 doc = "docs/installation.md"

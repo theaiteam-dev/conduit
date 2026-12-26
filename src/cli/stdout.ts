@@ -8,17 +8,25 @@
  */
 
 const pending = new Set<Promise<void>>();
+let failure: Error | undefined;
 
 export function writeStdout(text: string): void {
   const write = new Promise<void>((resolve) => {
-    // The callback also runs when the reader has gone (EPIPE), and there is nobody left to tell.
-    process.stdout.write(text, () => resolve());
+    process.stdout.write(text, (err) => {
+      // EPIPE: the reader has gone (`| head`), and there is nobody left to tell.
+      if (err != null && (err as NodeJS.ErrnoException).code !== 'EPIPE') failure ??= err;
+      resolve();
+    });
   });
   pending.add(write);
   void write.then(() => pending.delete(write));
 }
 
-/** Resolves once the reader's pipe has taken everything {@link writeStdout} was given. */
-export async function flushStdout(): Promise<void> {
+/**
+ * Resolves once stdout has taken everything {@link writeStdout} was given, with the error of a
+ * write that failed, such as a full disk behind a redirect.
+ */
+export async function flushStdout(): Promise<Error | undefined> {
   while (pending.size > 0) await Promise.all(pending);
+  return failure;
 }

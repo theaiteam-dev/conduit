@@ -16,7 +16,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startHarnessFlow, type CliResult, type HarnessFlow } from "./harness/harness-flow";
@@ -202,6 +202,15 @@ describe("JSON run objects journey", () => {
     await proc.exited;
     expect(out.length).toBeGreaterThan(100_000);
     expect(JSON.parse(out)).toMatchObject({ schema: "conduit.error/v1", code: "invalid_run_id" });
+
+    // A write that fails must not look like success. Linux's /dev/full refuses every write.
+    if (existsSync("/dev/full")) {
+      const full = Bun.spawn(["sh", "-c", `"$0" "$1" run export --run export > /dev/full`, process.execPath, ENTRY], {
+        env: f.env, cwd: f.root, stdout: "ignore", stderr: "pipe",
+      });
+      expect(await new Response(full.stderr).text()).toContain("cannot write to stdout");
+      expect(await full.exited).toBe(1);
+    }
   }, TIMEOUT_MS);
 
   test("the read commands change neither database file and need no engine configuration", async () => {

@@ -4314,9 +4314,12 @@ if (import.meta.main) {
   if (process.argv[2] === '__worker') {
     startWorkerMain(process.argv.slice(3));
   } else {
-    void runBinary(process.argv.slice(2)).then(async (code) => {
-      await flushStdout();
-      process.exit(code);
+    const args = process.argv.slice(2);
+    void runBinary(args).then(async (code) => {
+      const failed = await flushStdout();
+      if (failed !== undefined) process.stderr.write(`fatal: cannot write to stdout: ${failed.message}\n`);
+      // The exit codes of the text commands describe the run (the listener reads them), so only a lost JSON object changes one.
+      process.exit(failed !== undefined && code === 0 && wantsJson(args) ? 1 : code);
     });
   }
 }
