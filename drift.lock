@@ -153,7 +153,7 @@ sig = "f12b1e731995d7e7"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/ingress/scheduler.ts#createScheduler"
-sig = "dd7d88db40ab3f14"
+sig = "db47453a0fd0b3e6"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -363,7 +363,7 @@ sig = "f12b1e731995d7e7"
 [[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/ingress/scheduler.ts#createScheduler"
-sig = "dd7d88db40ab3f14"
+sig = "db47453a0fd0b3e6"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"

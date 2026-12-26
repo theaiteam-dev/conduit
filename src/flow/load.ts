@@ -958,12 +958,18 @@ function validateCheck(stationId: string, check: RawCheckConfig, errors: FlowVal
   }
 }
 
+/** `security.bash.allow`. A value that is not a list allows nothing. */
+function commandAllowlist(yaml: RawYaml): string[] | undefined {
+  const allow = yaml.security?.bash?.allow;
+  return allow === undefined || Array.isArray(allow) ? allow : [];
+}
+
 /** A schedule binding (issue #219). Its poll script runs under the flow's own command allowlist. */
 function validateSchedule(yaml: RawYaml): FlowValidationError[] {
   const parsed = parseIngressBinding(yaml.channels?.ingress);
   if (!parsed.ok) return [{ code: parsed.error.code, message: `channels.ingress: ${parsed.error.message}` }];
   const poll = parsed.binding.type === 'schedule' ? parsed.binding.poll : undefined;
-  if (poll === undefined || yaml.security?.bash?.allow?.includes(poll.command)) return [];
+  if (poll === undefined || commandAllowlist(yaml)?.includes(poll.command)) return [];
   return [{
     code: 'INVALID_POLL',
     message: `channels.ingress: poll command '${poll.command}' is not in security.bash.allow`,
@@ -1846,7 +1852,7 @@ function collectErrors(
   //
   // Stations without a `next` field are not yet wired into the declared topology
   // and therefore skip these validations (preserves pre-WI-351 fixture compatibility).
-  const bashAllowList = yaml.security?.bash?.allow;
+  const bashAllowList = commandAllowlist(yaml);
 
   // 15a. Every declared output schema, whatever the station's kind or `next`.
   for (const station of stations) {

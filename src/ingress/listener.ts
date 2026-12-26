@@ -71,7 +71,7 @@ import { resumeInterruptedRuns } from './interrupted';
 import { resumeDueParkedRuns } from './parked';
 import { drainKeyedRuns, type KeyedRunDeps } from './keyed-runs';
 import type { Schedule } from './schedule';
-import { createScheduler, type ScheduledFlow, type SchedulerDeps } from './scheduler';
+import { createScheduler, type ScheduledFlow, type Scheduler, type SchedulerDeps } from './scheduler';
 import { dirname, resolve } from 'node:path';
 import type { ConduitDB } from '../persistence/db';
 import type { LoadFlowResult } from '../flow/load';
@@ -661,7 +661,7 @@ export async function startListener(
   // Phase 3 can still have quarantined a scheduled flow.
   const served = new Set(loadedFlows.map(({ flowName }) => flowName));
   const servedSchedules = scheduled.filter(({ flowId }) => served.has(flowId));
-  const scheduler = createScheduler({
+  const newScheduler = () => createScheduler({
     db: deps.db,
     slots: runSlots,
     spawnDeps: sharedSpawnDeps,
@@ -672,6 +672,7 @@ export async function startListener(
     requestSweep: () => periodicRedrive?.kick(),
     ...(deps.scheduleTimer !== undefined && { timer: deps.scheduleTimer }),
   }, servedSchedules);
+  let scheduler: Scheduler | null = null;
 
   // ── Phase 5: Boot re-drive (WI-407) — must complete before serving ────────
   // Slot-gated (the original listener-backpressure work): a backlog of recoverable events re-drives at most
@@ -701,7 +702,7 @@ export async function startListener(
       }
     }
     await drainKeyedRuns(keyedDeps);
-    scheduler.startPolls();
+    scheduler?.startPolls();
   };
   if (!config.validateOnly) {
     await redriveOnBoot({
@@ -799,10 +800,13 @@ export async function startListener(
           ...(deps.onRedriveSweep !== undefined && { onSweep: deps.onRedriveSweep }),
           afterSweep,
         });
+        // A stopped scheduler stays stopped, so that its cancelled polls start nothing.
+        if (runSlots.closed) return;
+        scheduler = newScheduler();
         scheduler.start();
       },
       stop: () => {
-        scheduler.stop();
+        scheduler?.stop();
         periodicRedrive?.stop();
         periodicRedrive = null;
       },

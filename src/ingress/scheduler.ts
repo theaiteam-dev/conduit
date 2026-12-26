@@ -97,7 +97,8 @@ const realTimer: NonNullable<SchedulerDeps['timer']> = (wake, ms) => {
   return { cancel: () => clearTimeout(id) };
 };
 
-const eventIdFor = (flowId: string, id: string): string => `schedule:${flowId}:${id}`;
+/** `--flows` takes any name, so it is encoded: a ':' in it could otherwise make two flows share an id. */
+const eventIdFor = (flowId: string, id: string): string => `schedule:${encodeURIComponent(flowId)}:${id}`;
 
 export function createScheduler(deps: SchedulerDeps, flows: readonly ScheduledFlow[]): Scheduler {
   const { db, slots, now } = deps;
@@ -117,7 +118,10 @@ export function createScheduler(deps: SchedulerDeps, flows: readonly ScheduledFl
     `).run(flowId, schedule.cron, schedule.timezone, lastDue);
   };
 
-  /** Save a poll's result. True when the flow's failing state changed. */
+  /**
+   * Save a poll's result. True when the flow's failing state changed. It clears
+   * the last set time, so a flow that stops polling starts as a new schedule.
+   */
   const savePoll = (flow: ScheduledFlow, items: number | null): boolean => state.transaction(() => {
     const failing = items === null ? 1 : 0;
     const before = state.query('SELECT poll_failing FROM ingress_schedules WHERE flow_id = ?')
@@ -134,10 +138,11 @@ export function createScheduler(deps: SchedulerDeps, flows: readonly ScheduledFl
   /** Why the flow's previous scheduled run still blocks a new one, or null. Held and halted runs wait for a person. */
   const previousRunBlocks = (flowId: string): string | null => {
     const prefix = eventIdFor(flowId, '');
+    const end = `${prefix.slice(0, -1)};`; // ';' follows ':', so the range is every id with the prefix.
     const event = state.query(`
-      SELECT * FROM ingress_events WHERE flow_id = ? AND substr(event_id, 1, ?) = ?
+      SELECT * FROM ingress_events WHERE flow_id = ? AND event_id >= ? AND event_id < ?
       ORDER BY received_at DESC, event_id DESC LIMIT 1
-    `).get(flowId, prefix.length, prefix) as IngressEventRecord | null;
+    `).get(flowId, prefix, end) as IngressEventRecord | null;
     if (event === null || event.run_id === null) return null;
     const previous = `the previous scheduled run '${event.run_id}'`;
     if (slots.holdsRun(event.run_id) || hasLiveDriver(db, event.run_id)) return `${previous} is still running`;

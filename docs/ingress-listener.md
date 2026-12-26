@@ -701,6 +701,9 @@ clock, to decide which day a report covers, because a run can start late. A
 | Halted, for example on its budget, or its automatic recovery stopped | Starts |
 | Finished | Starts |
 
+A run whose driver is still working counts as running, also when one of its cards
+already waits for a person.
+
 Whether an interrupted run still blocks depends on the listener's
 [automatic recovery](#crash-recovery). A resume gets only what is left of the
 run's [budget](#the-budget-of-an-automatic-resume). Once the budget is spent, or
@@ -751,7 +754,8 @@ first, and its logs to stderr. An empty array means there is no work.
   `max_concurrent_runs`, `--max-concurrent-runs` or `CONDUIT_MAX_CONCURRENT_RUNS`.
 - **When the script runs.** At each `cron` time, once when the listener starts,
   and when a slot frees after an earlier poll left items behind. It does not start while every slot is
-  busy, and one flow never runs two polls at once. Saved work, such as a queued
+  busy, and one flow never runs two polls at once: a `cron` time that comes while
+  the flow's script is running is dropped. Saved work, such as a queued
   webhook, takes a free slot before a poll does. When several flows wait, the
   one that has waited longest polls first. A webhook can take the last slot
   while a script runs. The items are then left for the next poll.
@@ -764,8 +768,9 @@ first, and its logs to stderr. An empty array means there is no work.
   shown only when it fails.
 - **`run_key` and `max_passes`** work as for a [webhook](#one-run-per-subject-run_key),
   with one difference: while the item's run is in flight, parked or waiting for a
-  person, the item is left unsaved instead of joining a pending pass. A later poll
-  finds it again and starts the next pass. An item that the run refuses, for
+  person, the item is left unsaved instead of joining a pending pass. The end of
+  that run does not start a poll by itself: the next poll, at the latest at the
+  next `cron` time, finds the item again and starts the next pass. An item that the run refuses, for
   example at `max_passes`, is saved as refused and not tried again.
 - **An item without a usable id** (a non-empty string or a number, at most 512
   characters) is skipped and logged as `rejected_malformed`. One without a run
@@ -1270,7 +1275,8 @@ The listener is **optional**—CLI seeding still works. A flow can be triggered 
 
 1. Add the `schedule` binding. A script that looked for work and called
    `conduit run` per item becomes the poll script: print the items instead of
-   starting the runs, and drop its own list of finished items.
+   starting the runs. If it keeps its own list of finished items, leave that in
+   place for now (step 5).
 2. Copy the timezone. A systemd timer and a cron job use the host's timezone
    unless told otherwise, and Conduit always needs one named. `OnCalendar=*-*-* 07:30`
    is `cron: "30 7 * * *"`.
@@ -1279,8 +1285,10 @@ The listener is **optional**—CLI seeding still works. A flow can be triggered 
 4. Disable the timer (`systemctl disable --now <name>.timer`) **before** you
    restart the listener. A run started by the timer has another run id, so with
    both active the work is done twice.
-5. The first poll sees every item the script prints as new, also those the old
-   job already handled. Let the script leave them out.
+5. The first poll takes every item the script prints as new, also those the old
+   job already handled, so the script must leave those out. From then on the
+   listener remembers what it started. Remove the script's list only when it can
+   no longer print an item from before the move.
 
 A set time behaves like a timer with `Persistent=true`: after downtime it runs
 once. It does not run at the first start.

@@ -913,7 +913,8 @@ the first minute after the gap, and a time that occurs twice runs the first time
 hour field that starts with `*` is an interval: it runs at every real minute whose local
 time matches, so it keeps its pace through both changes.
 
-*Set times.* Without `poll`, each due time is one event, `schedule:<flow>:<time in UTC>`,
+*Set times.* Without `poll`, each due time is one event, `schedule:<flow>:<time in UTC>`
+(the flow's name percent-encoded),
 with the body `{ "scheduled_for": <time> }`. Save the last handled time per flow
 (`ingress_schedules`, §11). For a flow seen first, or with a changed `cron` or `timezone`,
 record the current time and run nothing earlier. Of several missed times run only the
@@ -930,7 +931,8 @@ cannot start, because the next poll decides the order again. A flow that left it
 again when a slot frees, after saved work and longest-waiting flow first. Do not start a
 script while every slot is busy, or two for one flow. A poll also runs when the listener
 starts. The binding needs a limit on concurrent runs. An id is remembered for good. A
-keyed item (`run_key`) whose run cannot take a pass yet is left unsaved, not coalesced. A
+keyed item (`run_key`) whose run cannot take a pass yet is left unsaved, not coalesced,
+and waits for the next poll. Drop a due time that comes during the flow's own poll. A
 non-zero exit, a timeout, more than 1 MiB of output, output of another shape or a script
 that cannot start is a failed poll: it starts nothing, is logged `poll_failed`, and never
 stops the listener. Alert on the first failure in a row and on recovery, across restarts.

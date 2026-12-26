@@ -242,6 +242,28 @@ describe('set times', () => {
     expect(wake).toBeFunction();
   });
 
+  it('goes on after redrive.stop() and start(), but not after shutdown.begin()', async () => {
+    const listener = await boot({ digest: daily });
+    listener.redrive.stop();
+    expect(timer).toBeNull();
+    listener.redrive.start();
+    advanceTo('2026-01-15T12:30Z');
+    await waitFor('the launch', () => launches.length === 1);
+
+    listener.shutdown.begin();
+    listener.redrive.start();
+    expect(timer).toBeNull();
+  });
+
+  it('sees the previous run of a flow whatever its name', async () => {
+    await boot({ '\u{1F600}': daily });
+    advanceTo('2026-01-15T12:30Z');
+    await waitFor('the launch', () => launches.length === 1);
+    advanceTo('2026-01-16T12:30Z');
+    expect(log()).toContain('skipped_overlap');
+    expect(events()).toHaveLength(1);
+  });
+
   it('starts nothing from --validate', async () => {
     (await boot({ digest: daily })).shutdown.begin();
     clock += 2 * DAY;
@@ -350,6 +372,24 @@ describe('polls', () => {
     await boot({ a: polling(), b: polling(), c: polling(undefined, undefined, { event_id: { from: 'content_hash' } }) }, { maxConcurrentRuns: 9 });
     await waitFor('three runs', () => launches.length === 3);
     expect(events().toSorted()).toEqual(['schedule:a:7', 'schedule:b:7', expect.stringMatching(/^schedule:c:[0-9a-f]{64}$/)]);
+  });
+
+  it('polls again after redrive.stop() and start()', async () => {
+    setItems();
+    const listener = await boot({ work: polling() }, one);
+    await waitFor('the first poll', () => schedule('work') !== null);
+    listener.redrive.stop();
+    setItems(...ids('A'));
+    listener.redrive.start();
+    await waitFor('the run', () => launches.length === 1);
+  });
+
+  it('keeps ids apart when a flow name contains a colon', async () => {
+    writeFileSync(join(dir, 'other.json'), JSON.stringify(ids('c')));
+    setItems(...ids('b:c'));
+    await boot({ a: polling(), 'a:b': polling(['other.json']) }, { maxConcurrentRuns: 5 });
+    await waitFor('both runs', () => launches.length === 2);
+    expect(events().toSorted()).toEqual(['schedule:a%3Ab:c', 'schedule:a:b:c']);
   });
 
   it('skips items without a usable id or key, and logs each kind once per poll', async () => {

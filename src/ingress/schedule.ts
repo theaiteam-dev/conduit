@@ -90,7 +90,7 @@ function instantOf(zone: Zone, wall: number): number {
   return high;
 }
 
-/** An IANA name. `Intl` also takes offsets such as `+05:00`, which have no clock changes. */
+/** An IANA name. `Intl` also takes offsets such as `+05:00`. They are refused, because they ignore clock changes. */
 function isTimezone(raw: unknown): raw is string {
   if (typeof raw !== 'string' || !/^[A-Za-z]/.test(raw)) return false;
   try {
