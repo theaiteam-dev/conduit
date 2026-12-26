@@ -31,6 +31,16 @@ target = "src/run/run-cost.ts#runCost"
 sig = "108aa1c5b5cb05d2"
 
 [[bindings]]
+doc = "CLAUDE.md"
+target = "src/worker/harness-session-store.ts#copySessionForBackup"
+sig = "3f1bdc5fd07b4506"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/backup/backup.ts#createBackup"
+sig = "7779cb9271ca6a0f"
+
+[[bindings]]
 doc = "SPEC.md"
 target = "src/checkpoint/checkpoint.ts#computeBindingStamp"
 sig = "c285309b07a9de1d"
@@ -307,6 +317,11 @@ sig = "70e4c8e4fb1d5c1a"
 
 [[bindings]]
 doc = "SPEC.md"
+target = "src/worker/harness-session-store.ts#copySessionForBackup"
+sig = "3f1bdc5fd07b4506"
+
+[[bindings]]
+doc = "SPEC.md"
 target = "src/worker/host-lock.ts#tryHostLock"
 sig = "c461368c55b16a13"
 
@@ -344,6 +359,26 @@ sig = "44d31ecc5fc1da0c"
 doc = "docs/agent-sdk-structured-output.md"
 target = "src/worker/structured-output.ts#validateStructuredOutput"
 sig = "a36ad25495879f38"
+
+[[bindings]]
+doc = "docs/backup.md"
+target = "src/backup/backup.ts#createBackup"
+sig = "7779cb9271ca6a0f"
+
+[[bindings]]
+doc = "docs/backup.md"
+target = "src/backup/destination.ts#openDestination"
+sig = "c5cafa1dced14708"
+
+[[bindings]]
+doc = "docs/backup.md"
+target = "src/backup/verify.ts#verifyBackup"
+sig = "af7e691ce70be630"
+
+[[bindings]]
+doc = "docs/backup.md"
+target = "src/cli/backup.ts#cmdBackup"
+sig = "a3d9db83920ee329"
 
 [[bindings]]
 doc = "docs/harness-containment.md"
@@ -433,7 +468,7 @@ sig = "d700190944be8d82"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "066e48959520eaa2"
+sig = "c0f972aa90ebbb24"
 
 [[bindings]]
 doc = "docs/installation.md"

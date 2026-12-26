@@ -430,11 +430,15 @@ export function checkKeepSwitchCapabilities(
  * the spawn before setpriv switches users, so a helper can start inside a
  * directory of the kernel's that the target user can search but could not
  * reach by path (issue #182: a keyed session's directory). `env` adds to the
- * helper's fixed PATH and HOME.
+ * helper's fixed PATH and HOME. With `stdoutFd` the helper writes to that open
+ * file of the kernel's and no stdout is returned. `timeoutMs` replaces the
+ * default of 30 seconds.
  */
 export interface RunAsHelperOptions {
   cwd?: string;
   env?: Record<string, string>;
+  stdoutFd?: number;
+  timeoutMs?: number;
 }
 
 /** Run a short helper as the target user. Synchronous, so a finally block can call it. */
@@ -452,8 +456,8 @@ export const defaultRunAsHelper: RunAsHelper = (spec, argv, input, options = {})
       cwd: options.cwd ?? '/',
       env: { ...options.env, PATH: '/usr/bin:/bin', HOME: spec.user.home },
       ...(input !== undefined ? { input } : {}),
-      stdio: [input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-      timeout: 30_000,
+      stdio: [input !== undefined ? 'pipe' : 'ignore', options.stdoutFd ?? 'pipe', 'pipe'],
+      timeout: options.timeoutMs ?? 30_000,
     });
     return {
       status: result.status,

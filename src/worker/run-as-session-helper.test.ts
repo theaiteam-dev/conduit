@@ -450,6 +450,8 @@ describe('the run_as session helper refuses bad arguments before touching anythi
     [['stage', '1000', ID, 'relative/config'], 'absolute path'],
     [['persist', '1000', ID], 'takes a slot, a session id and a config dir'],
     [['probe', '1000', 'extra'], 'probe takes a slot'],
+    [['export', '1000'], 'export takes a slot and a session id'],
+    [['export', '1000', '../x'], 'the session id'],
     [['remove', '1000'], "unknown operation 'remove'"],
   ])('%p', (args, message) => {
     const { code, errors } = run(args);

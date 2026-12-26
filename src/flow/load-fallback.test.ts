@@ -134,4 +134,13 @@ describe('worker.fallback (issue #234)', () => {
     const low = load(GOOD, { head }, { settings: { set: new Map([['tries', '1']]) } });
     expect(low.ok ? [] : low.errors).toContainEqual(rejected('INVALID_FALLBACK', 'above max_execution_attempts 1'));
   });
+
+  // The check read an absolute project_root as it stands, and the run then joined it to the flow's folder.
+  it('compares its file with the output under the project root the run uses, an absolute one included', () => {
+    const head = (path: string) => `project_root: ${path}\nbudgets: { per_card: { max_execution_attempts: 3 } }`;
+    expect(errors(GOOD, { head: head('/fallbacks'), outputs: '[empty.json]' })).toContainEqual(rejected('INVALID_FALLBACK', "is also the station's output"));
+    const elsewhere = load(GOOD, { head: head(join(dir, 'fallbacks')), outputs: '[empty.json]' });
+    if (!elsewhere.ok) throw new Error(JSON.stringify(elsewhere.errors));
+    expect(elsewhere.flow.project_root).toBe(join(dir, dir, 'fallbacks'));
+  });
 });

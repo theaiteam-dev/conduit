@@ -34,17 +34,17 @@ export class HostLockHold {
 }
 
 const LOCK_EX_NB = 2 | 4;
-const EWOULDBLOCK = 11;
+export const EWOULDBLOCK = 11;
 
 // glibc first (the oven/bun image), then musl.
 const LIBC_NAMES = ['libc.so.6', `libc.musl-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}.so.1`];
 
-/** Lock `fd` without waiting. Returns 0 or the errno. */
 let libcFlock: ((fd: number) => number) | undefined;
 
-function flock(fd: number): number {
+/** Lock `fd` without waiting. Returns 0 or the errno. */
+export function flock(fd: number): number {
   if (libcFlock === undefined) {
-    // Imported lazily: bun:ffi is only needed for a flow that uses a host lock.
+    // Imported lazily: bun:ffi is only needed for a flow that uses a host lock and for a backup.
     const { dlopen, FFIType, read } = require('bun:ffi') as typeof import('bun:ffi');
     const errors: string[] = [];
     for (const name of LIBC_NAMES) {

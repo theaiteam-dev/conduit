@@ -54,6 +54,9 @@
  * process of the login can name it, and a third user cannot either. The
  * baseline stays with the kernel because billing is the kernel's record: a
  * login that could write it could lower what its next call is billed.
+ *
+ * `conduit backup` (issue #232) copies a session with `copySessionForBackup`,
+ * in the same layout, every copy owned by the kernel's user.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -62,9 +65,10 @@ import {
   readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { unpackSessionStream } from './session-stream';
 import {
   callRunAsHelper, ensureRunAsOwnedDirs, fchmodKeepingSetgid, removeRunAsOwnedTree, resolveRunAsByUid, RUN_AS_FAILED_CODE,
-  type RunAsSpec,
+  type RunAsResolution, type RunAsSpec,
 } from './run-as';
 
 /** Name of the directory, next to the state DB, that holds every key's session files. */
@@ -219,17 +223,18 @@ function copyRegularFile(src: string, dst: string): boolean {
 
 /**
  * Copy the real directories and regular files under `src` to a new directory
- * `dst` (mode 0700). Links and special files are skipped.
+ * `dst` (mode 0700). Links and special files are skipped. `onSkip` hears of
+ * every entry that was not copied, a file that could not be opened included.
  */
-function copyRealTree(src: string, dst: string): void {
+function copyRealTree(src: string, dst: string, onSkip?: (path: string) => void): void {
   mkdirSync(dst, { mode: 0o700 });
   chmodSync(dst, 0o700);
   for (const entry of readdirSync(src)) {
     const from = join(src, entry);
     const to = join(dst, entry);
     const st = lstatSync(from, { throwIfNoEntry: false });
-    if (st?.isDirectory()) copyRealTree(from, to);
-    else if (st?.isFile()) copyRegularFile(from, to);
+    if (st?.isDirectory()) copyRealTree(from, to, onSkip);
+    else if (st?.isFile() !== true || !copyRegularFile(from, to)) onSkip?.(from);
   }
 }
 
@@ -478,8 +483,11 @@ export function ensureRunAsSessionSlot(dir: string, spec: RunAsSpec): string {
 }
 
 /** Run the session helper as the login, in `run-as/`. */
-function runHelper(dir: string, spec: RunAsSpec, args: readonly string[]): { status: number | null; stderr: string } {
+function runHelper(
+  dir: string, spec: RunAsSpec, args: readonly string[], options: { stdoutFd?: number; timeoutMs?: number } = {},
+): { status: number | null; stderr: string } {
   return callRunAsHelper(spec, [process.execPath, HELPER_SCRIPT, ...args], undefined, {
+    ...options,
     cwd: runAsSessionParent(dir),
     // The helper is small; a transpiler cache would be written under the login's HOME.
     env: { BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' },
@@ -655,4 +663,88 @@ export function checkRunAsSessionStore(
     reason = reason === undefined ? left : `${reason}; ${left}`;
   }
   return reason;
+}
+
+// ---------------------------------------------------------------------------
+// Backup (issue #232)
+// ---------------------------------------------------------------------------
+
+/** A long transcript on a slow disk takes longer than the helper's usual 30 seconds. */
+const EXPORT_TIMEOUT_MS = 10 * 60_000;
+
+/**
+ * Copy the files of the key's session `sessionId` to a new directory `dst`,
+ * in the layout of the store. Call it while holding the key's lease. Only the
+ * place that holds the session's transcript is copied: the kernel's own
+ * `session/`, or the directory of the run_as login that has it, which the
+ * login's helper reads out. 'absent' when no place has it; the live key
+ * would start a fresh session too. Throws when a file that belongs to the
+ * session could not be copied, or when a login's directory could not be read
+ * and the session was found nowhere else. `dst` may then be half written.
+ */
+export function copySessionForBackup(
+  dir: string, sessionId: string, dst: string, resolveByUid: (uid: number) => RunAsResolution = resolveRunAsByUid,
+): 'copied' | 'absent' {
+  recoverInterruptedSwap(dir);
+  const begin = (): void => {
+    mkdirSync(dst, { recursive: true, mode: 0o700 });
+    copyOwnFile(join(dir, 'key.json'), join(dst, 'key.json'));
+  };
+  if (storedSessionPresent(dir, sessionId)) {
+    begin();
+    copyRealTree(join(dir, SESSION_SUBDIR), join(dst, SESSION_SUBDIR), (path) => {
+      throw new Error(`could not copy '${path}'`);
+    });
+    return 'copied';
+  }
+
+  const parent = runAsSessionParent(dir);
+  if (!isRealDir(parent)) return 'absent';
+  let failure: Error | undefined;
+  for (const name of readdirSync(parent)) {
+    const st = lstatSync(join(parent, name), { throwIfNoEntry: false });
+    // The slot of the login with uid N is a directory named N that it owns. Nothing else is one.
+    if (st?.isDirectory() !== true || name !== String(st.uid)) continue;
+    const resolved = resolveByUid(st.uid);
+    if (!resolved.ok) {
+      failure ??= runAsFailure(`cannot read '${join(parent, name)}' as its owner, uid ${st.uid}: ${resolved.reason}`);
+      continue;
+    }
+    // As before a call: after a restore, `run-as/` is not open to the login yet.
+    try {
+      ensureRunAsSessionSlot(dir, resolved.spec);
+    } catch (err) {
+      failure ??= runAsFailure((err as Error).message.replace(/^run_as: /, ''));
+      continue;
+    }
+    // The login cannot reach the backup, so the helper writes to a file that the kernel opened for it.
+    mkdirSync(dst, { recursive: true, mode: 0o700 });
+    const streamPath = join(dst, 'run-as.stream');
+    const fd = openSync(streamPath, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL, 0o600);
+    try {
+      const result = runHelper(dir, resolved.spec, ['export', name, sessionId], { stdoutFd: fd, timeoutMs: EXPORT_TIMEOUT_MS });
+      if (result.status === HELPER_EXIT_ABSENT) continue;
+      if (result.status !== 0) {
+        failure ??= helperError('read the stored session', resolved.spec, result);
+        continue;
+      }
+      begin();
+      mkdirSync(runAsSessionParent(dst), { mode: 0o700 });
+      mkdirSync(runAsSessionSlot(dst, st.uid), { mode: 0o700 });
+      unpackSessionStream(fd, join(runAsSessionSlot(dst, st.uid), SESSION_SUBDIR));
+      if (isRegularFile(join(dir, RUN_AS_BASELINE_FILE))) {
+        copyOwnFile(join(dir, RUN_AS_BASELINE_FILE), join(dst, RUN_AS_BASELINE_FILE));
+      }
+      return 'copied';
+    } finally {
+      closeSync(fd);
+      rmSync(streamPath, { force: true });
+    }
+  }
+  if (failure !== undefined) throw failure;
+  return 'absent';
+}
+
+function copyOwnFile(src: string, dst: string): void {
+  if (!copyRegularFile(src, dst)) throw new Error(`could not copy '${src}'`);
 }

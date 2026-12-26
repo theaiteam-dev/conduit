@@ -1952,6 +1952,17 @@ write-lock contention at batch scale (rev-1 M1).
 - **Retention (rev-1 M2):** journal rows compact to summaries after N runs; large tool
   i/o goes to content-addressed blobs with the journal holding refs. The journal has a
   size budget.
+- **Backup** (issue #232). `conduit backup` copies the state DB, then the journal, each as
+  one moment, with SQLite's `VACUUM INTO`, and then every keyed session (§7) that the state
+  copy names, under that session's lease. State first: the kernel journals before it moves a
+  card, so the journal copy has the rows behind every card in the state copy. It never migrates a
+  database, holds no write lock while it copies and takes no run slot. A session that is in
+  use or cannot be read is left out and named, and the backup is then not reported as
+  complete. The backup has a manifest with the size and SHA-256 of every file, and it
+  replaces the previous one only when all of it is written and checked. Run folders are not
+  in it. A restored state DB does not know the effects (§5) that ran after the backup, so
+  the operator must look for them before the listener resumes runs:
+  [`docs/backup.md`](docs/backup.md).
 - **Secret handling (rev-1 L2):** prefer *not logging* secrets (allowlist what reaches the
   journal; never put raw env into worker context) over regex masking, which has guaranteed
   false negatives. Masking is defense-in-depth.

@@ -14,7 +14,9 @@ on:
       - ".github/workflows/docker.yml"
       - "native/**"
       - "container/**"
+      - "docs/backup.md"
       - "scripts/run-as-container-test.sh"
+      - "scripts/test-container-backup.sh"
       - "scripts/test-container-entry.sh"
       - "scripts/test-container-init.sh"
       - "scripts/test-container-restart.sh"
@@ -143,6 +145,9 @@ jobs:
 
       - name: The same under rootless Podman
         run: scripts/test-container-entry.sh conduit-run-as-test podman
+
+      - name: Back up beside a running listener and restore as docs/backup.md says
+        run: scripts/test-container-backup.sh
 
       - name: Start the Compose example and run a signed event
         run: scripts/test-deploy-compose.sh

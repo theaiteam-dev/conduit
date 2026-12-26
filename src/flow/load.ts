@@ -2564,9 +2564,9 @@ function collectErrors(
   // In `declared` mode an attempt limit that comes from a setting has no value yet.
   const attemptLimit = yaml.budgets?.per_card?.max_execution_attempts as unknown;
   const maxAttempts = attemptLimit === undefined && options?.settings?.mode === 'declared' ? null : attemptLimit ?? DEFAULT_MAX_EXECUTION_ATTEMPTS;
-  const declaredRoot = resolve(flowDir, typeof yaml.project_root === 'string' ? yaml.project_root : '.');
+  const projectRoot = resolve((typeof yaml.project_root === 'string' ? declaredProjectRoot(flowDir, yaml.project_root) : undefined) ?? flowDir);
   for (const station of stations) {
-    if (station.worker?.fallback !== undefined) errors.push(...validateFallback(station, flowDir, declaredRoot, maxAttempts));
+    if (station.worker?.fallback !== undefined) errors.push(...validateFallback(station, flowDir, projectRoot, maxAttempts));
   }
 
   // ── overlap: true (issue #30, ADR-0012) ───────────────────────────────────
@@ -2771,6 +2771,14 @@ function validateHostLock(station: RawStation): FlowValidationError[] {
     return bad(`wait_seconds '${String(wait)}' must be a whole number above 0`);
   }
   return [];
+}
+
+/**
+ * The project root a flow declares, relative to the flow file's directory.
+ * An absolute path is joined to that directory too.
+ */
+function declaredProjectRoot(flowDir: string, declared: string | undefined): string | undefined {
+  return declared === undefined ? undefined : join(flowDir, declared);
 }
 
 /**
@@ -3434,7 +3442,7 @@ export function loadFlow(
     channels: yaml.channels,
     back_edges: backEdges.length > 0 ? backEdges : undefined,
     happyPathNext,
-    project_root: yaml.project_root !== undefined ? join(flowDir, yaml.project_root) : undefined,
+    project_root: declaredProjectRoot(flowDir, yaml.project_root),
     defaults: flowDefaults,
     prerequisites: Object.freeze(Array.isArray(yaml.prerequisites) ? (yaml.prerequisites as string[]) : []) as string[],
   };
