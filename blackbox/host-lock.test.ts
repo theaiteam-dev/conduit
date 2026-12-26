@@ -196,7 +196,7 @@ test("a run refuses to start without a usable folder, and doctor says so", async
     const flow = makeFlow("one", { env });
     const { exitCode, stderr } = await flow.run();
     expect(exitCode).toBe(1);
-    expect(stderr).toContain("station 'render' declares worker.host_lock");
+    expect(stderr).toContain("worker.host_lock at station(s) 'render' cannot be used");
     expect(stderr).toContain(reason);
     const doctor = await flow.conduit(["doctor", flow.flowPath]);
     expect(doctor.stdout + doctor.stderr).toMatch(new RegExp(`host-lock.*${reason}`));

@@ -34,7 +34,6 @@ export class HostLockHold {
 }
 
 const LOCK_EX_NB = 2 | 4;
-const EINTR = 4;
 const EWOULDBLOCK = 11;
 
 // glibc first (the oven/bun image), then musl.
@@ -60,7 +59,7 @@ function flock(fd: number): number {
           for (let tries = 1; ; tries++) {
             if (symbols.flock(f, LOCK_EX_NB) === 0) return 0;
             const errno = read.i32(symbols.__errno_location()!, 0);
-            if (errno === EWOULDBLOCK || (errno !== EINTR && tries >= 5)) return errno;
+            if (errno === EWOULDBLOCK || tries >= 5) return errno;
           }
         };
         break;

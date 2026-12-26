@@ -648,7 +648,7 @@ function refuseWithoutHostLockDir(deps: CliDeps, flow: FlowConfig): boolean {
   const stations = flowHostLockStations(flow);
   const dir = stations.length > 0 ? resolveHostLockDir() : null;
   if (dir === null || dir.ok) return false;
-  refuse(deps, 'preflight_failed', `error: station '${stations[0]}' declares worker.host_lock and ${dir.reason}`);
+  refuse(deps, 'preflight_failed', `error: worker.host_lock at station(s) ${stations.map((id) => `'${id}'`).join(', ')} cannot be used: ${dir.reason}`);
   return true;
 }
 
