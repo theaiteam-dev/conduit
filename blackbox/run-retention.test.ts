@@ -179,7 +179,7 @@ test("the listener cleans once a day, alerts when the folders stay over the size
   start("bad2", { fail: true });
   expect(start("good").code).toBe(0);
   const first = await listen();
-  await until("the cleanup and its alert", first, () => files("good") === null && first.out.includes("over max_size_gb"));
+  await until("the cleanup and its alert", first, () => files("good") === null && first.out.includes("retention: run folders still use"));
   // Failed runs never go early, so what is left is still over the limit.
   expect([files("bad")?.length, files("bad2")?.length]).toEqual([6, 6]);
   expect(first.out).toMatch(/retention: run folders still use .* First kept run: 'bad' \(within_limit/);
