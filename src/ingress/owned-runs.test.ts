@@ -20,7 +20,7 @@ function alive(pid: number): boolean {
 }
 
 /** A process that owns one detached run, signalled once it has started it. */
-async function signalled(signal: NodeJS.Signals, { ignore = '', ownHandler = false } = {}) {
+async function signalled(signal: NodeJS.Signals, { ignore = '', ownHandler = false, survives = false } = {}) {
   const setup = ignore && `trap '' ${ignore}; `;
   // SIGQUIT dumps core, which takes seconds for a Bun process. A limit of 1 byte skips it.
   const proc = Bun.spawn(['prlimit', '--core=1:1', '/bin/sh', '-c', `${setup}exec "$0" -e "$1"`, process.execPath, LISTENER], {
@@ -31,9 +31,8 @@ async function signalled(signal: NodeJS.Signals, { ignore = '', ownHandler = fal
   const run = Number(await line());
   try {
     proc.kill(signal);
-    // Only a process that survives the signal prints or stays up.
     const said = ownHandler ? await line() : null;
-    await Promise.race([proc.exited, Bun.sleep(ignore || ownHandler ? 300 : 10_000)]);
+    await Promise.race([proc.exited, Bun.sleep(survives ? 300 : 4_000)]);
     if (proc.signalCode !== null) for (let i = 0; i < 100 && alive(run); i++) await Bun.sleep(20);
     return { said, endedBy: proc.signalCode, runAlive: alive(run) };
   } finally {
@@ -50,11 +49,11 @@ describe.skipIf(process.platform !== 'linux')('signals to a listener that owns r
   }
 
   it('leaves the runs to the listener when it handles the signal itself', async () => {
-    expect(await signalled('SIGTERM', { ownHandler: true })).toEqual({ said: 'own handler', endedBy: null, runAlive: true });
+    expect(await signalled('SIGTERM', { ownHandler: true, survives: true })).toEqual({ said: 'own handler', endedBy: null, runAlive: true });
   });
 
   it('keeps ignoring SIGHUP under nohup, and still acts on SIGTERM', async () => {
-    expect(await signalled('SIGHUP', { ignore: 'HUP' })).toEqual({ said: null, endedBy: null, runAlive: true });
+    expect(await signalled('SIGHUP', { ignore: 'HUP', survives: true })).toEqual({ said: null, endedBy: null, runAlive: true });
     expect(await signalled('SIGTERM', { ignore: 'HUP' })).toMatchObject({ endedBy: 'SIGTERM', runAlive: false });
   });
 });

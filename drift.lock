@@ -268,7 +268,7 @@ sig = "bd240b0922e20e22"
 [[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/ingress/drain.ts#drainRuns"
-sig = "3e9f798bacca66ca"
+sig = "35c9b5142f296673"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"

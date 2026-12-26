@@ -181,6 +181,20 @@ test("with no live run the listener exits at once", async () => {
   expect(h.listenerStderr()).not.toContain("waiting up to");
 }, TIMEOUT_MS);
 
+test("it does not wait for or end a run that an earlier listener left behind", async () => {
+  await start(60);
+  const { id, kernel, command } = await working();
+  await h.killListener();
+  await h.restartListener();
+  h.signalListener("SIGTERM");
+  expect(await exits(3_000)).toBe(0);
+  expect(h.listenerStderr()).not.toContain("waiting up to");
+  expect(alive(kernel) && alive(command)).toBe(true);
+  release();
+  await complete(id);
+  expect(lines("slow")).toHaveLength(1);
+}, TIMEOUT_MS);
+
 test.each([undefined, 0])("with the setting at %p the listener exits at once and leaves the run alone, as before", async (grace) => {
   await start(grace);
   const { id, kernel } = await working();

@@ -286,6 +286,13 @@ describe('which runs are worth waiting for', () => {
   });
 });
 
+it('counts a run whose state cannot be read as working', () => {
+  const slots = createRunSlots();
+  slots.tryAcquire('e', { runId: 'r' });
+  const broken = { getStateDb: () => { throw new Error('disk I/O error'); } } as unknown as ConduitDB;
+  expect(listLiveRuns(broken, slots, NOW_S)).toEqual([{ runId: 'r', flow: 'unknown', stations: [], waiting: false }]);
+});
+
 describe('drainRuns', () => {
   const live = (over: Partial<LiveRun> = {}): LiveRun => ({ runId: 'r', flow: 'f', stations: ['work'], waiting: false, ...over });
   /** A clock that moves only when the wait sleeps. */
@@ -324,8 +331,10 @@ describe('drainRuns', () => {
   it('stops at the limit and lists the runs still going', async () => {
     const { outcome, seconds, lines } = await drain(10, () => [live(), live({ runId: 'limited', waiting: true })]);
     expect({ outcome, seconds }).toEqual({ outcome: 'timeout', seconds: 10 });
-    expect(lines.at(-2)).toContain('stopping 1 live run(s)');
-    expect(lines.at(-1)).toContain('run r (flow f, station work)');
+    // The rate-limited run was not waited for, but it is ended too.
+    expect(lines.at(-3)).toContain('stopping 2 live run(s)');
+    expect(lines.at(-2)).toContain('run r (flow f, station work)');
+    expect(lines.at(-1)).toContain('run limited (flow f, station work)');
   });
 
   it('does not wait for a run that only waits on a rate limit, from the start or later', async () => {

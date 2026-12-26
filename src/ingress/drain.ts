@@ -130,8 +130,8 @@ export async function drainRuns(options: DrainOptions): Promise<'drained' | 'tim
     }
     const at = now();
     if (at >= deadline) {
-      log(`conduit listen: shutdown_grace_seconds (${graceSeconds}) is over, stopping ${working.length} live run(s). The next start resumes them:`);
-      for (const run of working) log(`conduit listen:   ${describe(run)}`);
+      log(`conduit listen: shutdown_grace_seconds (${graceSeconds}) is over, stopping ${live.length} live run(s). The next start resumes them:`);
+      for (const run of live) log(`conduit listen:   ${describe(run)}`);
       return 'timeout';
     }
     if (at >= nextReport) {
