@@ -8,9 +8,13 @@ describe('exitFailureCode', () => {
     'setpriv: setresuid failed: Operation not permitted',
     'llexec: landlock_restrict_self: Operation not permitted',
   ])('%s means the CLI never ran', (stderr) => {
-    expect(exitFailureCode(stderr)).toBe('harness-launch-failed');
+    expect(exitFailureCode(stderr, 1)).toBe('harness-launch-failed');
+  });
+  it.each([126, 127])('exit %d means a program could not be started', (exitCode) => {
+    expect(exitFailureCode('', exitCode)).toBe('harness-launch-failed');
   });
   it.each(['', 'auth error', 'warning\nsetpriv: later in the output'])('%p is the CLI failing', (stderr) => {
-    expect(exitFailureCode(stderr)).toBe('harness-nonzero-exit');
+    expect(exitFailureCode(stderr, 1)).toBe('harness-nonzero-exit');
+    expect(exitFailureCode(stderr, undefined)).toBe('harness-nonzero-exit');
   });
 });

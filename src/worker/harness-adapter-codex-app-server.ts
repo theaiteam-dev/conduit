@@ -1145,7 +1145,7 @@ export function createCodexAppServerHarnessAdapter(config: CodexAppServerHarness
           authFailed
             ? `authentication failed: ${finalError?.message ?? detailText}`
             : `${detailText}${outcome.kind !== 'turn' && tail !== '' ? `: ${tail.slice(-300)}` : ''}`,
-          exitFailureCode(st.stderrTail),
+          usage === undefined ? exitFailureCode(st.stderrTail, exitCode) : 'harness-nonzero-exit',
           { ...withUsage, ...(exitCode !== undefined ? { exitCode } : {}) },
         );
       } finally {

@@ -1234,7 +1234,7 @@ export function createOpenCodeHarnessAdapter(config: OpenCodeHarnessAdapterConfi
           finalError !== undefined && isAuthError(finalError)
             ? `authentication failed: ${finalError.message || finalError.name}`
             : `${detail}${outcome.kind === 'exit' && tail !== '' ? `: ${tail.slice(-300)}` : ''}`,
-          exitFailureCode(st.outputTail),
+          usage === undefined ? exitFailureCode(st.outputTail, exitCode) : 'harness-nonzero-exit',
           { ...withUsage, ...(exitCode !== undefined ? { exitCode } : {}) },
         );
       } finally {

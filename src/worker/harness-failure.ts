@@ -15,13 +15,15 @@ export const HARNESS_INVALID_STRUCTURED_OUTPUT_CODE = 'harness-invalid-structure
 export const HARNESS_LAUNCH_FAILED_CODE = 'harness-launch-failed';
 
 /**
- * The code of a call that ended with a nonzero exit, from what it printed on
- * stderr. The programs the engine puts before the CLI (the cgroup join,
- * setpriv, llexec) print their name first when they fail, and then the CLI
- * never ran. A CLI that prints such a line itself only loses its fallback.
+ * The code of a call that ended with a nonzero exit and gave no result. Two
+ * things say the CLI never ran. The programs the engine puts before it (the
+ * cgroup join, setpriv, llexec) print their name first when they fail. And 126
+ * and 127 are what a shell and `env` exit with when they cannot execute or find
+ * a program, such as the interpreter a CLI script names. A CLI that does either
+ * itself only loses its fallback.
  */
-export function exitFailureCode(stderr: string): 'harness-launch-failed' | 'harness-nonzero-exit' {
-  return /^\s*(?:conduit: could not join containment cgroup|setpriv: |llexec: )/.test(stderr)
+export function exitFailureCode(stderr: string, exitCode: number | undefined): 'harness-launch-failed' | 'harness-nonzero-exit' {
+  return exitCode === 126 || exitCode === 127 || /^\s*(?:conduit: could not join containment cgroup|setpriv: |llexec: )/.test(stderr)
     ? HARNESS_LAUNCH_FAILED_CODE
     : 'harness-nonzero-exit';
 }

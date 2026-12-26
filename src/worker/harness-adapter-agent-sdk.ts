@@ -916,7 +916,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           const usage = buildKnownUsage(result, rateLimit, pricing);
           fail(
             `exited${exitCode !== undefined ? ` with code ${exitCode}` : ''}: ${detail}`,
-            st.launchFailed ? HARNESS_LAUNCH_FAILED_CODE : result === null ? exitFailureCode(st.stderrTail) : 'harness-nonzero-exit',
+            st.launchFailed ? HARNESS_LAUNCH_FAILED_CODE : result === null ? exitFailureCode(st.stderrTail, exitCode) : 'harness-nonzero-exit',
             { ...(exitCode !== undefined ? { exitCode } : {}), ...(usage !== undefined ? { usage } : {}) },
           );
         }

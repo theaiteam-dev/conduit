@@ -371,7 +371,7 @@ export function createCodexHarnessAdapter(config: CodexHarnessAdapterConfig): Ha
       if (spawnResult.exitCode !== 0) {
         fail(
           `exited with code ${spawnResult.exitCode}: ${spawnResult.stderr.slice(0, 500)}`,
-          exitFailureCode(spawnResult.stderr),
+          billedUsage === undefined ? exitFailureCode(spawnResult.stderr, spawnResult.exitCode) : 'harness-nonzero-exit',
           { exitCode: spawnResult.exitCode, ...(billedUsage !== undefined ? { usage: billedUsage } : {}) },
         );
       }

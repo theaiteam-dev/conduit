@@ -652,7 +652,7 @@ and any cause added later, gets none.
 | A run or wave budget is spent, also by the failed attempts themselves | The run stops or the subtree is scrapped (§8). The fallback is not used. |
 | A write outside the owned paths, also by an attempt that then failed | Held (`integrity_violation`). |
 | A tool gate `hold` | Held (`tool_gate_hold`). |
-| The station cannot start as configured: a missing file, agent, login, capability or service, or a CLI that could not be started | As without a fallback: held, or scrapped after the last attempt. |
+| The station cannot start as configured: a missing file, agent, login, capability or service, or a CLI that could not be started (also one that ends with exit code 126 or 127 and no result, as a script does whose interpreter is missing) | As without a fallback: held, or scrapped after the last attempt. |
 
 - **The count is per visit.** A visit is one arrival at the station: a rework that brings the
   card back starts a new one with its full number of attempts. A wait for a rate limit or a

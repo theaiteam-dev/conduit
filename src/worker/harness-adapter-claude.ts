@@ -674,7 +674,7 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
         const crashUsage = buildKnownUsage(payload, rateLimit, pricing);
         fail(
           `exited with code ${spawnResult.exitCode}: ${detail}`,
-          payload === null ? exitFailureCode(spawnResult.stderr) : 'harness-nonzero-exit',
+          payload === null ? exitFailureCode(spawnResult.stderr, spawnResult.exitCode) : 'harness-nonzero-exit',
           { exitCode: spawnResult.exitCode, ...(crashUsage !== undefined ? { usage: crashUsage } : {}) },
         );
       }
