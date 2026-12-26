@@ -127,6 +127,7 @@ const START: StartWorkMessage = {
   station: 'draft',
   attempt: 0,
   inputRefs: ['inputs/brief.md'],
+  run: { command: 'true', args: [], allowlist: ['true'] },
 };
 
 // ---------------------------------------------------------------------------

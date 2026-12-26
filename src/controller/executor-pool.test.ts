@@ -797,3 +797,73 @@ describe('runExecutor pool — pooled worker tokens trip the consumption andon (
     expect(doneCount).toBeLessThan(3); // halted before completing the batch
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #240: the worker runs what the kernel sends, from the flow it loaded
+// ---------------------------------------------------------------------------
+
+describe('runExecutor pool — START_WORK carries the command (issue #240)', () => {
+  async function runPool(flow: FlowConfig) {
+    db = openDb();
+    seedCard(db, 'c1', 'work');
+    const { io, lines } = makeIO();
+    const fake = makeFakeSpawn(db);
+    await runExecutor({
+      db, flow, now: SECONDS(1000), adapter: noopAdapter, io, concurrency: 2, spawn: fake.spawn, projectRoot: projectDir,
+    } as RunEngineArgs);
+    return { fake, lines, card: db.getCard(DEFAULT_RUN_ID, 'c1')! };
+  }
+
+  it("sends the station's command, args and timeout, and the commands of every deterministic station", async () => {
+    const flow = setupPoolFlow(projectDir, 1);
+    const work = flow.stations['work']!;
+    flow.stations['other'] = { ...work, command: 'echo' };
+    flow.stations['work'] = { ...work, command: 'sh', args: ['a.sh'], timeout_seconds: 1.5 };
+    const { fake } = await runPool(flow);
+    expect(fake.startWorks.map((m) => m.run)).toEqual([
+      { command: 'sh', args: ['a.sh'], allowlist: ['sh', 'echo'], timeoutMs: 1500 },
+    ]);
+  });
+
+  it('sends no timeout when the station declares none', async () => {
+    const { fake } = await runPool(setupPoolFlow(projectDir, 1));
+    expect(fake.startWorks[0]!.run).toEqual({ command: 'true', args: [], allowlist: ['true'] });
+  });
+
+  it('holds the card, with no worker and no attempt spent, when the message is malformed', async () => {
+    const flow = setupPoolFlow(projectDir, 1);
+    flow.stations['work'] = { ...flow.stations['work']!, args: ['private-arg', 5 as unknown as string] };
+    const { fake, lines, card } = await runPool(flow);
+    expect(fake.spawns).toHaveLength(0);
+    expect(card).toMatchObject({ lane: 'work', status: 'held', attempt: 0 });
+    const log = JSON.stringify(db!.getCardLog('c1')) + lines.join('\n');
+    expect(log).toContain("cannot send the work of station 'work' to a worker: START_WORK: run.args must be an array of strings");
+    expect(log).not.toContain('private-arg');
+  });
+
+  const longArgs = (count: number) => Array.from({ length: count }, () => 'x'.repeat(1_000));
+
+  it('sends a long argument list to a worker', async () => {
+    const flow = setupPoolFlow(projectDir, 1);
+    flow.stations['work'] = { ...flow.stations['work']!, args: longArgs(1_000) };
+    const { fake, card } = await runPool(flow);
+    expect(fake.startWorks.map((m) => m.run.args.length)).toEqual([1_000]);
+    expect(card).toMatchObject({ lane: 'done', status: 'complete' });
+  });
+
+  it('holds a card whose message is too large to send', async () => {
+    const flow = setupPoolFlow(projectDir, 1);
+    flow.stations['work'] = { ...flow.stations['work']!, args: longArgs(9_000) };
+    const { fake, card } = await runPool(flow);
+    expect(fake.spawns).toHaveLength(0);
+    expect(card).toMatchObject({ lane: 'work', status: 'held', attempt: 0 });
+  });
+
+  it('holds a card whose station has no command, however long its arguments', async () => {
+    const flow = setupPoolFlow(projectDir, 1);
+    flow.stations['work'] = { ...flow.stations['work']!, command: undefined, args: longArgs(1_000) };
+    const { fake, card } = await runPool(flow);
+    expect(fake.spawns).toHaveLength(0);
+    expect(card).toMatchObject({ lane: 'work', status: 'held', attempt: 0 });
+  });
+});

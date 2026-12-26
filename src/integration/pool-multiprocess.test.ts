@@ -114,7 +114,7 @@ describe('live pool — real subprocess workers complete a deterministic flow', 
     for (let i = 0; i < 5; i++) seed(db, `c${i}`, 'work');
     const { io } = makeIO();
 
-    const pool = buildWorkerPool({ flowPath, projectRoot: dir }, io);
+    const pool = buildWorkerPool({ projectRoot: dir }, io);
     try {
       await runExecutor({
         db,
@@ -148,7 +148,7 @@ describe('live pool — real subprocess workers complete a deterministic flow', 
     seed(db, 'c1', 'work');
     const { io } = makeIO();
 
-    const pool = buildWorkerPool({ flowPath, projectRoot: dir }, io);
+    const pool = buildWorkerPool({ projectRoot: dir }, io);
     try {
       await runExecutor({
         db,

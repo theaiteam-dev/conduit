@@ -3,18 +3,18 @@
  *
  * Drives runWorkerProcess through injected IO seams (no real subprocess): a
  * START_WORK in → the deterministic station runs → exactly one MARK_DONE out,
- * then self-exit. Also pins the fail-closed paths (bad flow, non-runnable
- * station) and the NFR-3 property that the worker module imports no state DB.
+ * then self-exit. Also pins the fail-closed paths (a refused command, a
+ * malformed message) and the NFR-3 property that the worker module imports no state DB.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { join } from 'node:path';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 import { runWorkerProcess, type WorkerProcessIO } from './worker-entry';
 import { serializeWorkerMessage, parseWorkerMessage } from './ipc-protocol';
-import type { WorkerMessage } from './ipc-protocol';
+import type { StartWorkCommand, WorkerMessage } from './ipc-protocol';
 import {
   CONTAINMENT_FIXTURE,
   containmentFixtureExitArgs,
@@ -60,49 +60,30 @@ function makeIO() {
   };
 }
 
-const FLOW = `
-flow: worker-entry-test
-project_root: .
-flow_version: 1
-budgets:
-  run: { wall_clock_minutes: 10, max_tokens: 1000 }
-  per_card: { max_execution_attempts: 2 }
-  liveness: { no_progress_minutes: 3 }
-defaults: { cap_policy: scrap, on_dep_scrap: hold }
-terminal_lanes: [done, scrap, hold]
-security:
-  bash:
-    allow: ["true", "false"]
-stations:
-  - id: ok
-    worker: { kind: deterministic, command: "true" }
-    next: done
-  - id: bad
-    worker: { kind: deterministic, command: "false" }
-    next: done
-`;
+/** The run payload of each station these tests use. */
+const RUN: Record<string, StartWorkCommand> = {
+  ok: { command: 'true', args: [], allowlist: ['true', 'false'] },
+  bad: { command: 'false', args: [], allowlist: ['true', 'false'] },
+};
 
 let dir: string;
-let flowPath: string;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'conduit-worker-'));
-  flowPath = join(dir, 'flow.yaml');
-  writeFileSync(flowPath, FLOW);
 });
 
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function start(cardId: string, station: string, attempt = 0): string {
-  return serializeWorkerMessage({ type: 'START_WORK', cardId, station, attempt, inputRefs: [] });
+function start(cardId: string, station: string, attempt = 0, run = RUN[station]!): string {
+  return serializeWorkerMessage({ type: 'START_WORK', cardId, station, attempt, inputRefs: [], run });
 }
 
 describe('runWorkerProcess — runs a deterministic station and reports MARK_DONE', () => {
   it('refuses to dispatch outside the driver cgroup', async () => {
     const h = makeIO();
-    runWorkerProcess({ flowPath, projectRoot: dir, cgroupParent: '/unavailable' }, h.io);
+    runWorkerProcess({ projectRoot: dir, cgroupParent: '/unavailable' }, h.io);
     h.deliver(start('c1', 'ok'));
     for (let n = 0; n < 100 && !h.sent.length; n++) await Bun.sleep(10);
     expect(h.sent[0]).toMatchObject({ type: 'MARK_DONE', outcome: 'scrap' });
@@ -111,7 +92,7 @@ describe('runWorkerProcess — runs a deterministic station and reports MARK_DON
 
   it('reports success for a station whose command exits 0, echoing the attempt', async () => {
     const h = makeIO();
-    runWorkerProcess({ flowPath, projectRoot: dir }, h.io);
+    runWorkerProcess({ projectRoot: dir }, h.io);
     h.deliver(start('c1', 'ok', 3));
     // The command runs async (Bun.spawn); let it settle.
     await new Promise((r) => setTimeout(r, 50));
@@ -129,7 +110,7 @@ describe('runWorkerProcess — runs a deterministic station and reports MARK_DON
 
   it("reports 'failed' with diagnostic detail when the command exits non-zero (the original deterministic failure-reporting work: the KERNEL applies the attempt cap)", async () => {
     const h = makeIO();
-    runWorkerProcess({ flowPath, projectRoot: dir }, h.io);
+    runWorkerProcess({ projectRoot: dir }, h.io);
     h.deliver(start('c1', 'bad'));
     await new Promise((r) => setTimeout(r, 50));
 
@@ -142,34 +123,40 @@ describe('runWorkerProcess — runs a deterministic station and reports MARK_DON
     expect(done.failure?.exitCode).toBe(1);
   });
 
-  it('scraps fail-closed when the station is not a runnable deterministic station', async () => {
+  it('refuses a command that is not on the allowlist it was sent, before spawning it', async () => {
     const h = makeIO();
-    runWorkerProcess({ flowPath, projectRoot: dir }, h.io);
-    h.deliver(start('c1', 'does-not-exist'));
-    await new Promise((r) => setTimeout(r, 50));
+    const marker = join(dir, 'ran');
+    runWorkerProcess({ projectRoot: dir }, h.io);
+    h.deliver(start('c1', 'ok', 0, { command: 'touch', args: [marker], allowlist: ['true'] }));
+    for (let n = 0; n < 100 && !h.sent.length; n++) await Bun.sleep(10);
+    expect(h.sent[0]).toMatchObject({ type: 'MARK_DONE', outcome: 'scrap' });
+    expect(existsSync(marker)).toBe(false);
+  });
 
-    const done = h.sent[0]!;
-    if (done.type !== 'MARK_DONE') throw new Error('wrong variant');
-    expect(done.outcome).toBe('scrap');
+  it('applies the timeout it was sent', async () => {
+    const h = makeIO();
+    runWorkerProcess({ projectRoot: dir }, h.io);
+    h.deliver(start('c1', 'ok', 0, { command: 'sleep', args: ['30'], allowlist: ['sleep'], timeoutMs: 50 }));
+    for (let n = 0; n < 500 && !h.sent.length; n++) await Bun.sleep(10);
+    expect(h.sent[0]).toMatchObject({ outcome: 'failed', failure: { timedOut: true } });
   });
 
   it('ignores a malformed IPC payload without throwing', () => {
     const h = makeIO();
-    runWorkerProcess({ flowPath, projectRoot: dir }, h.io);
+    runWorkerProcess({ projectRoot: dir }, h.io);
     h.deliver('not json');
     expect(h.sent).toHaveLength(0);
     expect(h.errs.some((e) => e.includes('rejected IPC'))).toBe(true);
   });
 
-  it('replies scrap to every START_WORK when the flow fails to load (fail-closed)', () => {
+  it('sends no verdict for a START_WORK whose command is malformed, and does not print it', () => {
     const h = makeIO();
-    runWorkerProcess({ flowPath: join(dir, 'nonexistent.yaml'), projectRoot: dir }, h.io);
-    h.deliver(start('c1', 'ok'));
-    expect(h.sent).toHaveLength(1);
-    const done = h.sent[0]!;
-    if (done.type !== 'MARK_DONE') throw new Error('wrong variant');
-    expect(done.outcome).toBe('scrap');
-    expect(h.exitCode).toBe(0);
+    runWorkerProcess({ projectRoot: dir }, h.io);
+    h.deliver(
+      JSON.stringify({ type: 'START_WORK', cardId: 'c1', station: 'ok', attempt: 0, inputRefs: [], run: { command: 'true', args: ['private-arg', 5], allowlist: ['true'] } }),
+    );
+    expect(h.sent).toHaveLength(0);
+    expect(h.errs).toEqual(['worker: rejected IPC message: START_WORK: run.args must be an array of strings']);
   });
 });
 
@@ -179,7 +166,7 @@ describe('worker-entry — PATCH 2: pooled deterministic station gets per-card e
   // plain-pure deterministic station (which is pool-eligible) would see these
   // vars only at concurrency=1 and get empty strings under `--concurrency K>1`,
   // silently breaking a verdict station's reviewer-flag-at-cap logic.
-  function writeEnvFlow(outFile: string): string {
+  function envRun(outFile: string): StartWorkCommand {
     const script = join(dir, 'echo-env.sh');
     // Emit the injected vars as JSON to a file the test reads back.
     writeFileSync(
@@ -188,36 +175,16 @@ describe('worker-entry — PATCH 2: pooled deterministic station gets per-card e
     );
     // Executable bit so the script itself can be the allowlisted command.
     require('node:fs').chmodSync(script, 0o755);
-    const yaml = `
-flow: worker-entry-env-test
-project_root: .
-flow_version: 1
-budgets:
-  run: { wall_clock_minutes: 10, max_tokens: 1000 }
-  per_card: { max_execution_attempts: 4 }
-  liveness: { no_progress_minutes: 3 }
-defaults: { cap_policy: scrap, on_dep_scrap: hold }
-terminal_lanes: [done, scrap, hold]
-security:
-  bash:
-    allow: ["${script}"]
-stations:
-  - id: gen
-    worker: { kind: deterministic, command: "${script}" }
-    next: done
-`;
-    const p = join(dir, 'env-flow.yaml');
-    writeFileSync(p, yaml);
-    return p;
+    return { command: script, args: [], allowlist: [script] };
   }
 
   it('injects the START_WORK reworkCount/attempt into the spawned command env', async () => {
     const outFile = join(dir, 'seen.json');
-    const envFlow = writeEnvFlow(outFile);
+    const run = envRun(outFile);
     const h = makeIO();
-    runWorkerProcess({ flowPath: envFlow, projectRoot: dir }, h.io);
+    runWorkerProcess({ projectRoot: dir }, h.io);
     // Non-zero, non-default values a hard-coded constant could never fake.
-    h.deliver(serializeWorkerMessage({ type: 'START_WORK', cardId: 'c1', station: 'gen', attempt: 2, reworkCount: 3, inputRefs: [] }));
+    h.deliver(serializeWorkerMessage({ type: 'START_WORK', cardId: 'c1', station: 'gen', attempt: 2, reworkCount: 3, inputRefs: [], run }));
     await new Promise((r) => setTimeout(r, 50));
 
     const done = h.sent[0]!;
@@ -230,11 +197,11 @@ stations:
 
   it('coalesces a missing reworkCount to "0" (optional field on the message)', async () => {
     const outFile = join(dir, 'seen0.json');
-    const envFlow = writeEnvFlow(outFile);
+    const run = envRun(outFile);
     const h = makeIO();
-    runWorkerProcess({ flowPath: envFlow, projectRoot: dir }, h.io);
+    runWorkerProcess({ projectRoot: dir }, h.io);
     // No reworkCount on the message → consumer defaults to 0.
-    h.deliver(serializeWorkerMessage({ type: 'START_WORK', cardId: 'c1', station: 'gen', attempt: 0, inputRefs: [] }));
+    h.deliver(serializeWorkerMessage({ type: 'START_WORK', cardId: 'c1', station: 'gen', attempt: 0, inputRefs: [], run }));
     await new Promise((r) => setTimeout(r, 50));
 
     const seen = JSON.parse(require('node:fs').readFileSync(outFile, 'utf-8'));
@@ -252,32 +219,10 @@ describe('worker-entry #17: a pooled deterministic station reaps its descendants
     // The containment fixture backgrounds a grandchild that touches a sentinel,
     // waits for its first touch, then exits 0. It writes into its cwd, which
     // the worker sets to the project root.
-    const args = [CONTAINMENT_FIXTURE, ...containmentFixtureExitArgs(0)].map((a) => JSON.stringify(a));
-    const reapFlow = join(dir, 'reap-flow.yaml');
-    writeFileSync(
-      reapFlow,
-      `
-flow: worker-entry-reap-test
-project_root: .
-flow_version: 1
-budgets:
-  run: { wall_clock_minutes: 10, max_tokens: 1000 }
-  per_card: { max_execution_attempts: 1 }
-  liveness: { no_progress_minutes: 3 }
-defaults: { cap_policy: scrap, on_dep_scrap: hold }
-terminal_lanes: [done, scrap, hold]
-security:
-  bash:
-    allow: ["sh"]
-stations:
-  - id: spawner
-    worker: { kind: deterministic, command: "sh", args: [${args.join(', ')}] }
-    next: done
-`,
-    );
+    const run = { command: 'sh', args: [CONTAINMENT_FIXTURE, ...containmentFixtureExitArgs(0)], allowlist: ['sh'] };
     const h = makeIO();
-    runWorkerProcess({ flowPath: reapFlow, projectRoot: dir }, h.io);
-    h.deliver(start('c1', 'spawner'));
+    runWorkerProcess({ projectRoot: dir }, h.io);
+    h.deliver(start('c1', 'spawner', 0, run));
 
     const deadline = Date.now() + 10_000;
     while (h.sent.length === 0 && Date.now() < deadline) {
@@ -299,5 +244,10 @@ describe('worker-entry — NFR-3: the worker module does no state-DB I/O', () =>
     const src = await Bun.file(new URL('./worker-entry.ts', import.meta.url)).text();
     expect(src).not.toContain('persistence/db');
     expect(src).not.toMatch(/from '\.\.\/persistence/);
+  });
+
+  it('does not import the flow loader (issue #240)', async () => {
+    const src = await Bun.file(new URL('./worker-entry.ts', import.meta.url)).text();
+    expect(src).not.toMatch(/from '\.\.\/flow\//);
   });
 });

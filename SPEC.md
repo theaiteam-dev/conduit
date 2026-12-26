@@ -1521,6 +1521,27 @@ be resident:
   finished → re-plan) and to lease/timer events, with a slow periodic safety tick as
   backstop — lower latency and less idle churn than polling.
 
+**A run uses one version of `flow.yaml`.** The kernel reads and validates it when the run
+starts, and nothing the run dispatches reads it again
+([#240](https://github.com/theaiteam-dev/conduit/issues/240)). A pooled worker never opens
+the file. `START_WORK` carries the station's command, arguments, timeout and the run's
+command allowlist, all from the flow the kernel validated, and the worker applies the
+allowlist again before it spawns. Editing, breaking or removing `flow.yaml` during a run
+therefore changes nothing that run executes. This covers `flow.yaml` only: scripts, prompt
+files and a subflow's own `flow.yaml` are read when a station that uses them starts.
+
+The kernel validates every `START_WORK` before it claims the card. A malformed one holds the
+card with the invalid field named, spends no execution attempt and is never a scrap. A
+`START_WORK` message may be up to 8 MiB, more than the longest argument list Linux accepts,
+and a larger one holds the card in the same way. A worker's own messages stay limited to
+64 KiB. A worker that receives a message it cannot validate runs nothing and reports no
+outcome, so the card returns to `ready` when its lease expires.
+
+`conduit resume` starts a new kernel process, so it reads `flow.yaml` again and uses that
+version, for its workers too. It refuses a file that does not validate, or whose
+`flow_version` differs from the run's pin without `--rebind` (§5), before it changes any
+card. An edit that keeps `flow_version` is not detected and takes effect on resume.
+
 **But the database is the authority, not process memory.** The §10 tick stays *stateless* —
 each cycle recomputes the plan from SQLite (idempotent action IDs and all). The daemon is a
 *convenience over the DB*, not the source of truth. If the host dies mid-run,

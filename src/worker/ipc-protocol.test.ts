@@ -64,15 +64,19 @@
 import { describe, it, expect } from 'bun:test';
 import {
   MAX_IPC_MESSAGE_BYTES,
+  MAX_START_WORK_BYTES,
   MAX_STDERR_TAIL,
   sanitizeStderrTail,
   serializeWorkerMessage,
   parseWorkerMessage,
   type WorkerMessage,
+  type StartWorkCommand,
   type StartWorkMessage,
   type MarkDoneMessage,
   type HeartbeatMessage,
 } from './ipc-protocol';
+
+const RUN: StartWorkCommand = { command: 'sh', args: ['a.sh', '-n'], allowlist: ['sh', 'true'], timeoutMs: 1500 };
 
 // ---------------------------------------------------------------------------
 // Round-trip: well-formed messages serialize and parse back to the same object
@@ -86,6 +90,7 @@ describe('parseWorkerMessage — well-formed round-trips (AC2)', () => {
       station: 'draft',
       attempt: 0,
       inputRefs: ['inputs/brief.md', 'inputs/style.json'],
+      run: RUN,
     };
 
     const parsed = parseWorkerMessage(serializeWorkerMessage(msg));
@@ -271,6 +276,7 @@ describe('parseWorkerMessage — well-formed round-trips (AC2)', () => {
       attempt: 2,
       reworkCount: 3,
       inputRefs: [],
+      run: RUN,
     };
 
     const parsed = parseWorkerMessage(serializeWorkerMessage(msg));
@@ -284,7 +290,7 @@ describe('parseWorkerMessage — well-formed round-trips (AC2)', () => {
 
   it('omits reworkCount on parse when absent (optional field, not defaulted into the message)', () => {
     const parsed = parseWorkerMessage(
-      JSON.stringify({ type: 'START_WORK', cardId: 'c1', station: 's1', attempt: 0, inputRefs: [] }),
+      JSON.stringify({ type: 'START_WORK', cardId: 'c1', station: 's1', attempt: 0, inputRefs: [], run: RUN }),
     );
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) throw new Error('expected ok');
@@ -295,7 +301,7 @@ describe('parseWorkerMessage — well-formed round-trips (AC2)', () => {
   it('rejects a START_WORK whose reworkCount is negative or non-integer', () => {
     for (const bad of [-1, 2.5]) {
       const parsed = parseWorkerMessage(
-        JSON.stringify({ type: 'START_WORK', cardId: 'c1', station: 's1', attempt: 0, reworkCount: bad, inputRefs: [] }),
+        JSON.stringify({ type: 'START_WORK', cardId: 'c1', station: 's1', attempt: 0, reworkCount: bad, inputRefs: [], run: RUN }),
       );
       expect(parsed.ok).toBe(false);
       if (parsed.ok) throw new Error('expected failure');
@@ -512,6 +518,7 @@ describe('parseWorkerMessage — START_WORK rejects embedded artifact content (A
       station: 's1',
       attempt: 0,
       inputRefs: ['inputs/brief.md'],
+      run: RUN,
       artifactBytes: 'PD94bWwgdmVyc2lvbj0i', // base64-looking inline blob
     });
     expect(Buffer.byteLength(smuggled, 'utf8')).toBeLessThanOrEqual(MAX_IPC_MESSAGE_BYTES);
@@ -519,7 +526,7 @@ describe('parseWorkerMessage — START_WORK rejects embedded artifact content (A
     const parsed = parseWorkerMessage(smuggled);
     expect(parsed.ok).toBe(false);
     if (parsed.ok) throw new Error('expected failure');
-    expect(parsed.error).toMatch(/artifact|blob|unexpected|unknown field|inputRefs/i);
+    expect(parsed.error).toMatch(/unexpected field "artifactBytes"/);
   });
 
   it('rejects an inputRef that inlines artifact bytes instead of a path', () => {
@@ -548,6 +555,7 @@ describe('parseWorkerMessage — START_WORK rejects embedded artifact content (A
       station: 's1',
       attempt: 0,
       inputRefs: ['inputs/brief.md', 'shared/style.json'],
+      run: RUN,
     };
 
     const parsed = parseWorkerMessage(serializeWorkerMessage(ok));
@@ -563,7 +571,7 @@ describe('parseWorkerMessage — START_WORK rejects embedded artifact content (A
 
 describe('serializeWorkerMessage — inverse of parse for all variants (AC1)', () => {
   const cases: WorkerMessage[] = [
-    { type: 'START_WORK', cardId: 'c1', station: 's1', attempt: 0, inputRefs: ['a.md'] },
+    { type: 'START_WORK', cardId: 'c1', station: 's1', attempt: 0, inputRefs: ['a.md'], run: RUN },
     { type: 'MARK_DONE', cardId: 'c1', station: 's1', attempt: 3, outcome: 'rework' },
     { type: 'HEARTBEAT', cardId: 'c1', station: 's1' },
   ];
@@ -577,4 +585,42 @@ describe('serializeWorkerMessage — inverse of parse for all variants (AC1)', (
       expect(parsed.message).toEqual(msg);
     },
   );
+});
+
+describe('parseWorkerMessage — START_WORK run (issue #240)', () => {
+  const base = { type: 'START_WORK', cardId: 'c1', station: 's1', attempt: 0, inputRefs: [] };
+  const parse = (run: unknown) => parseWorkerMessage(JSON.stringify({ ...base, run }));
+
+  it('keeps an absent timeout absent', () => {
+    const parsed = parse({ command: 'sh', args: [], allowlist: ['sh'] });
+    expect(parsed).toMatchObject({ ok: true, message: { run: { command: 'sh', args: [], allowlist: ['sh'] } } });
+    if (parsed.ok && parsed.message.type === 'START_WORK') expect('timeoutMs' in parsed.message.run).toBe(false);
+  });
+
+  it.each([
+    ['run must be an object', undefined],
+    ['run must be an object', null],
+    ['run must be an object', ['sh']],
+    ['run.command must be a non-empty string', { ...RUN, command: undefined }],
+    ['run.command must be a non-empty string', { ...RUN, command: '' }],
+    ['run.args must be an array of strings', { ...RUN, args: undefined }],
+    ['run.args must be an array of strings', { ...RUN, args: ['private-arg', 5] }],
+    ['run.allowlist must be an array of strings', { ...RUN, allowlist: 'sh' }],
+    ['run.allowlist must be an array of strings', { ...RUN, allowlist: undefined }],
+    ['run.timeoutMs must be a positive number', { ...RUN, timeoutMs: 0 }],
+    ['run.timeoutMs must be a positive number', { ...RUN, timeoutMs: '5' }],
+    ['run has unexpected field "cwd"', { ...RUN, cwd: '/' }],
+  ])('refuses a malformed run: %s (%#)', (error, run) => {
+    expect(parse(run)).toEqual({ ok: false, error: `START_WORK: ${error}` });
+  });
+
+  it('allows START_WORK its own, larger size and refuses one over it', () => {
+    const sized = (length: number) => JSON.stringify({ ...base, run: { ...RUN, args: ['x'.repeat(length)] } });
+    const room = MAX_START_WORK_BYTES - Buffer.byteLength(sized(0), 'utf8');
+    expect(parseWorkerMessage(sized(room)).ok).toBe(true);
+    expect(parseWorkerMessage(sized(room + 1))).toEqual({
+      ok: false,
+      error: `Message size ${MAX_START_WORK_BYTES + 1} exceeds limit of ${MAX_START_WORK_BYTES} bytes`,
+    });
+  });
 });
