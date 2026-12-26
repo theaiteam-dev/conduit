@@ -43,6 +43,14 @@ historical context, not public releases or public repository history.
   the same by hand, with `--dry-run` and `--json`. Without the block nothing is
   deleted. The state database moves to schema version 20.
 - `conduit run status --json` has `files_removal_started_at` and `files_removed_at`.
+- Deployment examples in [`examples/deploy/`](./examples/deploy/README.md)
+  ([#233](https://github.com/theaiteam-dev/conduit/issues/233)): a listener as a
+  Compose file and as Quadlet units, with a read-only root filesystem, limits, a
+  health check and a stop timeout; an egress proxy with a domain allowlist, with
+  nftables rules by user id for programs that ignore it; and a Dockerfile that
+  adds a pinned Claude Code CLI to the engine image. No published image contains
+  the CLI. The engine image has a new directory `/project`, owned by `conduit`,
+  so that a volume mounted there is writable under Docker.
 - `worker.fallback` on a harness station
   ([#234](https://github.com/theaiteam-dev/conduit/issues/234)): `{ file,
   after_attempts }` names a JSON file that becomes the station's output once

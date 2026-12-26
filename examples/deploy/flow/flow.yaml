@@ -1,0 +1,32 @@
+# A small flow for trying the deployment. Replace it with your own.
+flow: example
+flow_version: 1
+# The project volume, mounted at /project. This directory is mounted read-only at
+# /flows. The path is relative to this file: an absolute one is also read that way.
+project_root: ../project
+defaults:
+  workspace: per_run    # each run writes below /project/.conduit/runs/<run id>
+terminal_lanes: [done, scrap, hold]
+
+stations:
+  - id: record
+    next: done
+    worker:
+      kind: deterministic
+      role: record
+      command: /bin/sh
+      args: [/flows/record.sh]
+    wip: 1
+    inputs: [event.json]
+    outputs: [received.json]
+
+channels:
+  ingress:
+    type: webhook
+    route: /example
+    auth: { type: hmac, secret_env: EXAMPLE_WEBHOOK_SECRET }
+    event_id: { from: header, name: x-delivery }
+
+security:
+  bash: { allow: [/bin/sh], deny_shell_metachars: true }
+  network_egress: deny

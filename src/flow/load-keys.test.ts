@@ -313,7 +313,7 @@ it('loads the shipped flows without unknown keys', () => {
   for (const folder of ['examples', 'triage', 'fixtures/flows']) {
     const paths = [...new Bun.Glob('**/*.{yaml,yml}').scanSync({ cwd: join(root, folder) })]
       .filter(path => !path.startsWith('invalid/') &&
-        (/flow/i.test(path) || /^stations:/m.test(readFileSync(join(root, folder, path), 'utf8'))));
+        (/flow[^/]*$/i.test(path) || /^stations:/m.test(readFileSync(join(root, folder, path), 'utf8'))));
     expect(paths.length).toBeGreaterThan(0);
     for (const path of paths) {
       const result = loadFlow(join(root, folder, path));

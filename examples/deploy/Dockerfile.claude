@@ -1,0 +1,28 @@
+# The engine image with a pinned Claude Code CLI, for `claude-headless` and
+# `agent-sdk` harness stations. The CLI is not open source: read its licence terms
+# before you give the image to anyone or push it to a registry others can read.
+#
+#   docker build -f Dockerfile.claude --build-arg CONDUIT_IMAGE=<pinned engine image> -t conduit-claude .
+#
+# To change the version, set all three values. The checksums are in
+# https://downloads.claude.ai/claude-code-releases/<version>/manifest.json
+# under linux-x64 and linux-arm64.
+ARG CONDUIT_IMAGE
+
+FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 AS claude
+ARG CLAUDE_VERSION=2.1.352
+ARG CLAUDE_SHA256_AMD64=8bc94a846d365351c589c3e249b3c15de0f4fa7b17e32b903ad137d9cfdfa2fa
+ARG CLAUDE_SHA256_ARM64=c8cb45c2b0d99c8ff8c8d5c82bee3164a367da500de74635afb656278edf8588
+RUN case "$(uname -m)" in \
+      x86_64) platform=linux-x64 sha256=$CLAUDE_SHA256_AMD64 ;; \
+      aarch64) platform=linux-arm64 sha256=$CLAUDE_SHA256_ARM64 ;; \
+      *) echo "no Claude Code CLI for $(uname -m)" >&2; exit 1 ;; \
+    esac && \
+    wget -q -O /claude "https://downloads.claude.ai/claude-code-releases/$CLAUDE_VERSION/$platform/claude" && \
+    echo "$sha256  /claude" | sha256sum -c -
+
+FROM ${CONDUIT_IMAGE}
+COPY --from=claude --chmod=0755 /claude /usr/local/bin/claude
+# The version is the one above until you rebuild.
+ENV DISABLE_AUTOUPDATER=1
+RUN HOME=/tmp/claude-check claude --version && rm -rf /tmp/claude-check
