@@ -752,6 +752,18 @@ export interface FlowDefaults {
   workspace?: 'per_run' | 'shared';
 }
 
+/** The flow's `retention` block (issue #222), checked by the loader. Absent: nothing is ever removed. */
+export interface FlowRetention {
+  /** Days after its last activity. Absent: a completed run is never removed by age. */
+  completedDays?: number;
+  /** The same for a halted, scrapped or failed run. */
+  failedDays?: number;
+  maxSizeBytes?: number;
+  /** Glob patterns relative to the run folder. Matching files stay. */
+  keep: string[];
+  confirm?: { command: string; args: string[]; timeoutSeconds: number };
+}
+
 export type SettingType = 'string' | 'integer' | 'number' | 'boolean';
 export type SettingValue = string | number | boolean;
 export type SettingSource = 'set' | 'env' | 'manifest' | 'default';
@@ -830,6 +842,8 @@ export interface FlowConfig {
    * a real flow.yaml is loaded (defaults to 'scrap'/'scrap' when omitted).
    */
   defaults?: FlowDefaults;
+  /** When the run folders of this flow are cleaned (issue #222). Absent: never. */
+  retention?: FlowRetention;
   /**
    * System package names a flow's stations need at runtime, from the optional
    * top-level `prerequisites:` list in flow.yaml (WI-434). Validated fail-closed

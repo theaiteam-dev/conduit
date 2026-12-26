@@ -1,7 +1,7 @@
 /**
  * The versioned JSON objects a program reads a run through (issue #216):
- * `conduit.run-status/v1`, `conduit.run-usage/v1`, `conduit.run-export/v1` and
- * `conduit.error/v1`. docs/run-json.md documents every field.
+ * `conduit.run-status/v1`, `conduit.run-usage/v1`, `conduit.run-export/v1`,
+ * `conduit.runs-prune/v1` and `conduit.error/v1`. docs/run-json.md documents every field.
  *
  * This is the only module that builds them, so `conduit run --json` and
  * `conduit run status --json` cannot differ. The field names and types are a
@@ -15,6 +15,8 @@
 import { DEFAULT_RUN_ID, type ConduitDB, type StoredCardLogEntry, type StoredHarnessEvent, type StoredJournalSpan } from '../persistence/db';
 import { deriveKeyedIngressRunId } from '../ingress/run-id';
 import { readFlowBudgetView } from './budget-usage';
+import { getRunCleanup, isRunCleaned } from './run-cleanup';
+import type { PruneResult } from './retention';
 import { readRunSettings } from './run-settings';
 import type { ResolvedSetting } from '../types/kernel';
 import { hostLockWaits } from './host-lock-waits';
@@ -28,6 +30,7 @@ import { parseStopCause, type CardStopCause, type RunStopCause } from './stop-ca
 export const RUN_STATUS_SCHEMA = 'conduit.run-status/v1';
 export const RUN_USAGE_SCHEMA = 'conduit.run-usage/v1';
 export const RUN_EXPORT_SCHEMA = 'conduit.run-export/v1';
+export const RUNS_PRUNE_SCHEMA = 'conduit.runs-prune/v1';
 export const ERROR_SCHEMA = 'conduit.error/v1';
 
 // ---------------------------------------------------------------------------
@@ -103,6 +106,8 @@ export interface RunStatusJson {
   outcome: 'complete' | 'halted' | 'parked' | null;
   created_at: string | null;
   driven: boolean;
+  /** When the flow's retention rules removed the run's files (issue #222). Such a run cannot be resumed. */
+  files_removed_at: string | null;
   release_at: string | null;
   /** Why the run stopped. Null for a run that completed or that a live process drives. */
   cause: RunStopCause | null;
@@ -190,7 +195,7 @@ function buildPasses(db: ConduitDB, runId: string, driven: boolean, now: number)
   if (!appendable.ok) return blocked(appendable.state, appendable.detail);
   // `conduit run --append-pass` refuses these two on its own.
   if (runId === DEFAULT_RUN_ID) return blocked('default_run', 'the default run cannot take passes; use --run-id');
-  if (db.getStateDb().query('SELECT 1 FROM runs WHERE run_id = ? AND resume_stopped = 1').get(runId)) {
+  if (!isRunCleaned(db, runId) && db.getStateDb().query('SELECT 1 FROM runs WHERE run_id = ? AND resume_stopped = 1').get(runId)) {
     return blocked('recovery_stopped', 'automatic recovery stopped; review the run before resuming manually');
   }
   return { last, can_append: true, blocked_by: null, detail: null };
@@ -238,6 +243,7 @@ export function buildRunStatus(
     const holder = peekRunLeaseHolder(db, runId);
     const driven = holder !== null && isLeaseHolderAlive(holder, liveness);
     const cards = cardRows(db, runId);
+    const cleanup = getRunCleanup(db, runId);
     const counts = { total: cards.length, done: 0, scrapped: 0, held: 0, unfinished: 0 };
     const stopped: StoppedCardJson[] = [];
     for (const card of cards) {
@@ -254,6 +260,7 @@ export function buildRunStatus(
       outcome: !driven && run?.outcome != null && OUTCOMES.has(run.outcome) ? (run.outcome as RunStatusJson['outcome']) : null,
       created_at: run === null ? null : isoSeconds(run.created_at),
       driven,
+      files_removed_at: cleanup === null ? null : isoSeconds(cleanup.startedAt),
       release_at: state.status === 'parked' ? formatReleaseAt(state.releaseAt) : null,
       cause: getRunStopCause(db, runId, liveness),
       cards: counts,
@@ -433,6 +440,68 @@ export function formatRunUsage(usage: RunUsageJson): string[] {
   ].filter((text) => text !== '');
   if (missing.length > 0) lines.push(`not in the figures above: ${missing.join(', ')}`);
   return lines;
+}
+
+// ---------------------------------------------------------------------------
+// Prune (issue #222)
+// ---------------------------------------------------------------------------
+
+export interface PrunedRunJson {
+  run_id: string;
+  /** Which limit applied: `completed` or `failed`. */
+  kind: 'completed' | 'failed';
+  last_active_at: string;
+  removed_files: number;
+  kept_files: number;
+  freed_bytes: number;
+  /** False when kept files, or files that could not go, are still in it. */
+  folder_removed: boolean;
+}
+
+export interface KeptRunJson {
+  run_id: string;
+  reason: PruneResult['kept'][number]['reason'];
+  detail: string;
+  last_active_at: string;
+  past_limit: boolean;
+}
+
+export interface RunsPruneJson {
+  schema: typeof RUNS_PRUNE_SCHEMA;
+  flow_path: string;
+  dry_run: boolean;
+  /** What was removed, or on a dry run what would be. */
+  removed: PrunedRunJson[];
+  kept: KeptRunJson[];
+  /** Folders that belong to no recorded run. Nothing removes them. */
+  unknown_folders: string[];
+  freed_bytes: number;
+  /** Null unless the flow sets `max_size_gb`. */
+  size_bytes_before: number | null;
+  size_bytes_after: number | null;
+  max_size_bytes: number | null;
+  alert: string | null;
+}
+
+export function buildRunsPrune(result: PruneResult, flowPath: string): RunsPruneJson {
+  return {
+    schema: RUNS_PRUNE_SCHEMA,
+    flow_path: flowPath,
+    dry_run: result.dryRun,
+    removed: result.removed.map(({ runId, kind, lastActiveAt, report }) => ({
+      run_id: runId, kind, last_active_at: isoSeconds(lastActiveAt), removed_files: report.removedFiles, kept_files: report.keptFiles,
+      freed_bytes: report.freedBytes, folder_removed: report.gone,
+    })),
+    kept: result.kept.map(({ runId, reason, detail, lastActiveAt, pastLimit }) => ({
+      run_id: runId, reason, detail, last_active_at: isoSeconds(lastActiveAt), past_limit: pastLimit,
+    })),
+    unknown_folders: result.unknownFolders,
+    freed_bytes: result.removed.reduce((n, { report }) => n + report.freedBytes, 0),
+    size_bytes_before: result.sizeBefore,
+    size_bytes_after: result.sizeAfter,
+    max_size_bytes: result.maxSizeBytes,
+    alert: result.alert,
+  };
 }
 
 // ---------------------------------------------------------------------------

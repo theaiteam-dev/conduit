@@ -63,7 +63,8 @@ export function startCostAllowance(db: ConduitDB, runId: string): void {
 
 /**
  * Save the time this process drives `runId`, every DRIVE_SAVE_SECONDS and once
- * more when the returned function is called. The caller holds the run lease,
+ * more when the returned function is called. It also records when the run was
+ * last active, which its retention is counted from (issue #222). The caller holds the run lease,
  * and a process that lost it writes nothing. A failed periodic save is made up
  * by the next one, since each writes the whole time so far.
  *
@@ -83,7 +84,7 @@ export function trackDriveTime(
   const startedAt = now();
   // MAX: a clock set back must not return time already counted.
   const save = () => db.getStateDb().query(`
-    UPDATE runs SET driven_seconds = MAX(driven_seconds, ?) WHERE run_id = ? AND holder_pid = ?
+    UPDATE runs SET driven_seconds = MAX(driven_seconds, ?), last_active_at = unixepoch() WHERE run_id = ? AND holder_pid = ?
   `).run(before + now() - startedAt, runId, process.pid);
   const trySave = () => {
     try { save(); } catch { /* The next save covers this one. */ }

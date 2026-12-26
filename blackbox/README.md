@@ -33,6 +33,11 @@ user or CI consumer actually sees, not internal implementation details.
   slots, a listener restart, a failing poll script, a set time missed while the
   listener was down, SIGTERM during a poll with and without a grace, and
   `--validate`. It never waits for a clock minute.
+- `run-retention.test.ts` cleans up the folders of real runs (#222): a flow
+  without a `retention` block loses nothing, `--dry-run` changes nothing, the
+  history and usage stay the same, a resume is refused and a new pass works,
+  `confirm` decides per run, links are not followed, and the listener cleans once
+  a day and alerts once when the folders stay over `max_size_gb`.
 - `host-lock.test.ts` runs two flows with their own state databases that share
   a `worker.host_lock` (#230), at `--concurrency` 1 and 2: their commands never
   overlap, `flock(1)` takes part, a SIGKILL of the kernel keeps the lock until

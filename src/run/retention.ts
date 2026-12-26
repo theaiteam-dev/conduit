@@ -1,0 +1,517 @@
+/**
+ * Which run folders a flow's `retention` block removes, and one pass over them
+ * (issue #222, SPEC §5A). A flow without the block is never looked at.
+ *
+ * A folder is removed only when every rule says so. A state that cannot be
+ * read, or that this code does not know, keeps the run. The rules are checked
+ * twice: once to choose, before `confirm` runs, and again in the write
+ * transaction that takes the leases (src/run/run-cleanup.ts).
+ *
+ * A subflow child works in its parent's folder and has none of its own. So the
+ * folder is judged by every run that uses it: while any of them is live, held,
+ * parked, queued or waiting to resume, the folder stays, and its age is counted
+ * from the last activity of all of them.
+ */
+import { realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import type { ConduitDB, RunRecord } from '../persistence/db';
+import { withBusyRetry } from '../persistence/busy-retry';
+import type { FlowConfig, FlowRetention, Status } from '../types/kernel';
+import { pendingListenerWork } from '../ingress/pending-work';
+import { settingsEnv } from '../flow/settings';
+import { runDeterministic } from '../worker/deterministic';
+import { beginRunCleanup, finishRunCleanup, getRunCleanup, isRunCleaned, RunInUseError, undoRunCleanup } from './run-cleanup';
+import { cleanRunFolder, listRunFolders, openRunFolder, RUNS_DIR, type FolderReport } from './run-folder';
+import { deadDriverIsClear } from './interruption';
+import { isLeaseHolderAlive, leaseClaimFor, leaseClock, peekRunLeaseHolder } from './run-lock';
+import { readRunSettings } from './run-settings';
+import { getRunState } from './run-state';
+import { safeErrorText } from './stop-cause';
+
+const DAY_SECONDS = 86_400;
+/** `confirm` exits with this for "not yet". */
+export const CONFIRM_NOT_YET = 10;
+const MAX_CONFIRM_STDOUT_BYTES = 1024 * 1024;
+/** After this many `confirm` failures in a row the pass stops asking, so a broken command cannot hold it for hours. */
+const MAX_CONFIRM_FAILURES = 10;
+/** More blocked runs than this, with nothing removed, is worth an alert. */
+const BLOCKED_ALERT_THRESHOLD = 10;
+
+export type RetentionKind = 'completed' | 'failed';
+
+export type KeepReason =
+  | 'live_process'
+  | 'held'
+  | 'parked'
+  | 'queued'
+  | 'pending_pass'
+  | 'waiting_for_resume'
+  | 'within_limit'
+  | 'confirm_not_yet'
+  | 'confirm_failed'
+  | 'unknown_state'
+  | 'folder_refused'
+  | 'nothing_to_remove'
+  | 'not_removable'
+  | 'changed';
+
+/** Reasons that are the rules working as written, not something in the way of a run past its limit. */
+const NOT_BLOCKED: ReadonlySet<KeepReason> = new Set<KeepReason>(['within_limit', 'nothing_to_remove']);
+
+export interface Keep {
+  reason: KeepReason;
+  detail: string;
+}
+
+export interface RemovedRun {
+  runId: string;
+  kind: RetentionKind;
+  lastActiveAt: number;
+  report: FolderReport;
+}
+
+export interface KeptRun extends Keep {
+  runId: string;
+  lastActiveAt: number;
+  pastLimit: boolean;
+}
+
+export interface PruneResult {
+  dryRun: boolean;
+  /** Removed, or on a dry run what would be. */
+  removed: RemovedRun[];
+  kept: KeptRun[];
+  /** Folders that belong to no recorded run. They are left alone. */
+  unknownFolders: string[];
+  /** Size of the flow's run folders. Null when the flow sets no `max_size_gb`, since measuring reads every folder. */
+  sizeBefore: number | null;
+  sizeAfter: number | null;
+  maxSizeBytes: number | null;
+  /** What to tell the flow's alert channel, or null. */
+  alert: string | null;
+}
+
+export type ConfirmVerdict = { verdict: 'yes' } | { verdict: 'not_yet' } | { verdict: 'failed'; detail: string };
+
+export interface ConfirmInput {
+  run_id: string;
+  event_id: string | null;
+  outcome: RetentionKind;
+}
+
+export interface RetentionDeps {
+  db: ConduitDB;
+  /** Epoch seconds. */
+  now: () => number;
+  /** The listener's CONDUIT_REDRIVE_CAP: a failed event under it will be launched again. */
+  redriveCap: number;
+  /** This process's station cgroup (`cgroupIdentity`), or null. */
+  cgroup: string | null;
+  /** Test seams. */
+  confirm?: (confirm: NonNullable<FlowRetention['confirm']>, input: ConfirmInput, cwd: string, env: Record<string, string>, signal?: AbortSignal) => Promise<ConfirmVerdict>;
+  clean?: typeof cleanRunFolder;
+  /** Ends the pass: kills a running `confirm`, and starts no other cleanup. */
+  signal?: AbortSignal;
+}
+
+// ---------------------------------------------------------------------------
+// One run's state
+// ---------------------------------------------------------------------------
+
+const CARD_STATUSES: ReadonlySet<string> = new Set<Status>([
+  'waiting', 'ready', 'claimed', 'working', 'done_pending_ack', 'interrupted', 'held', 'awaiting_children', 'complete', 'scrapped',
+]);
+const RUN_STATUSES: ReadonlySet<string> = new Set(['running', 'done', 'halted']);
+const RUN_OUTCOMES: ReadonlySet<string | null> = new Set([null, 'complete', 'halted', 'parked']);
+
+type RunVerdict = { kind: RetentionKind } | { keep: Keep };
+
+const keep = (reason: KeepReason, detail: string): { keep: Keep } => ({ keep: { reason, detail } });
+
+/** Has this run ended for good, and how? Every other answer keeps it. */
+function judgeRun(deps: RetentionDeps, run: RunRecord): RunVerdict {
+  const { db } = deps;
+  const runId = run.run_id;
+  const state = db.getStateDb();
+
+  const holder = peekRunLeaseHolder(db, runId);
+  if (holder !== null && isLeaseHolderAlive(holder)) return keep('live_process', `process ${holder.holderPid} holds its lease`);
+  const workers = state.query('SELECT pid AS holderPid, pid_start_time AS holderStartTime FROM active_workers WHERE run_id = ? AND pid IS NOT NULL')
+    .all(runId) as Array<{ holderPid: number; holderStartTime: number | null }>;
+  const worker = workers.find((w) => isLeaseHolderAlive(w));
+  if (worker !== undefined) return keep('live_process', `worker process ${worker.holderPid} is still running`);
+
+  if (!RUN_STATUSES.has(run.status) || !RUN_OUTCOMES.has(run.outcome)) {
+    return keep('unknown_state', `its recorded status is '${run.status}' with outcome '${run.outcome}'`);
+  }
+  const cards = state.query('SELECT id, lane, status FROM cards WHERE run_id = ?').all(runId) as Array<{ id: string; lane: string; status: string }>;
+  const strange = cards.find((c) => !CARD_STATUSES.has(c.status));
+  if (strange !== undefined) return keep('unknown_state', `card '${strange.id}' has the unknown status '${strange.status}'`);
+  const held = cards.find((c) => c.status === 'held' || c.lane === 'hold');
+  if (held !== undefined) return keep('held', `card '${held.id}' waits for a person`);
+
+  const pending = pendingListenerWork(db, runId, deps.redriveCap);
+  if (pending !== null) return keep(pending.reason, pending.detail);
+
+  const current = getRunState(db, runId, deps.now());
+  if (current.status === 'parked' || run.outcome === 'parked') return keep('parked', 'it waits for a provider rate limit to clear');
+  if (current.status === 'halted' && current.recovery === 'pending') return keep('waiting_for_resume', 'the listener will resume it');
+  // Its last command can outlive a driver that died, and still write to the folder.
+  if (!deadDriverIsClear(state, runId, deps.cgroup)) {
+    return keep('live_process', `its driver (pid ${holder?.holderPid}) died, and a command it started may still be running`);
+  }
+  switch (current.status) {
+    case 'halted':
+    case 'launch_failed':
+      if (run.status !== 'done') return { kind: 'failed' };
+      break;
+    case 'terminal':
+      if (run.status === 'done' && run.outcome === 'complete') return { kind: 'completed' };
+      // 'running' here: the driver died after the last card and before it recorded how the run ended.
+      if (run.status === 'halted' || (run.status === 'running' && holder !== null)) return { kind: 'failed' };
+  }
+  return keep('unknown_state', `it is recorded as '${run.status}', and no process drives it`);
+}
+
+/** Epoch seconds. */
+function lastActivity(db: ConduitDB, runId: string): number {
+  const run = db.getStateDb().query(`
+    SELECT MAX(created_at, COALESCE(last_active_at, 0), COALESCE(lease_acquired_at, 0),
+      COALESCE((SELECT MAX(received_at) FROM ingress_events e WHERE e.run_id = r.run_id), 0) / 1000) AS at
+    FROM runs r WHERE run_id = ?
+  `).get(runId) as { at: number };
+  return Math.max(run.at, db.getHarnessTimingsForRun(runId).lastSpanAt ?? 0);
+}
+
+// ---------------------------------------------------------------------------
+// One folder's state
+// ---------------------------------------------------------------------------
+
+interface FolderVerdict {
+  verdict: RunVerdict;
+  /** How the run counts for the limits: a run that has not ended counts as failed. */
+  limitKind: RetentionKind;
+  lastActiveAt: number;
+  /** Every run that worked in the folder and has not been cleaned already. */
+  runs: string[];
+}
+
+/** Every run that can use a folder, with the real path of its recorded project root. */
+type RunRoots = Array<{ runId: string; root: string }>;
+
+function realPathOf(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+function readRunRoots(db: ConduitDB): RunRoots {
+  const rows = db.getStateDb().query(`
+    SELECT run_id AS runId, project_root AS root FROM runs r
+    WHERE project_root IS NOT NULL AND NOT EXISTS (SELECT 1 FROM run_cleanups c WHERE c.run_id = r.run_id)
+  `).all() as RunRoots;
+  const real = new Map<string, string | null>();
+  for (const { root } of rows) if (!real.has(root)) real.set(root, realPathOf(root));
+  return rows.flatMap(({ runId, root }) => (real.get(root) === null ? [] : [{ runId, root: real.get(root)! }]));
+}
+
+/** The other runs that work in the folder or in something inside it: its subflow children. */
+function otherRunsIn(db: ConduitDB, folder: string, runId: string, roots: RunRoots): RunRecord[] {
+  return roots
+    .filter((r) => r.runId !== runId && (r.root === folder || r.root.startsWith(`${folder}/`)))
+    .flatMap((r) => db.getRun(r.runId) ?? []);
+}
+
+function judgeFolder(deps: RetentionDeps, run: RunRecord, folder: string, roots: RunRoots): FolderVerdict {
+  const { db } = deps;
+  const others = otherRunsIn(db, folder, run.run_id, roots);
+  let verdict: RunVerdict;
+  let limitKind: RetentionKind = run.status === 'done' && run.outcome === 'complete' ? 'completed' : 'failed';
+  try {
+    verdict = judgeRun(deps, run);
+    if ('kind' in verdict) {
+      limitKind = verdict.kind;
+      for (const other of others) {
+        const child = judgeRun(deps, other);
+        if ('kind' in child) continue;
+        verdict = keep(child.keep.reason, `run '${other.run_id}' works in its folder: ${child.keep.detail}`);
+        break;
+      }
+    }
+  } catch (err) {
+    verdict = keep('unknown_state', `its state could not be read (${safeErrorText(err)})`);
+  }
+  const runs = [run.run_id, ...others.map((o) => o.run_id)];
+  return { verdict, limitKind, runs, lastActiveAt: Math.max(...runs.map((id) => lastActivity(db, id))) };
+}
+
+// ---------------------------------------------------------------------------
+// confirm
+// ---------------------------------------------------------------------------
+
+function confirmInput(db: ConduitDB, runId: string, outcome: RetentionKind): ConfirmInput {
+  const event = db.getStateDb().query('SELECT event_id FROM ingress_events WHERE run_id = ? ORDER BY received_at DESC, event_id DESC LIMIT 1')
+    .get(runId) as { event_id: string } | null;
+  return { run_id: runId, event_id: event?.event_id ?? null, outcome };
+}
+
+const runConfirm: NonNullable<RetentionDeps['confirm']> = async (confirm, input, cwd, env, signal) => {
+  try {
+    const result = await runDeterministic(
+      { command: confirm.command, args: confirm.args },
+      { allowlist: [confirm.command], cwd, env, stdin: JSON.stringify(input), maxStdoutBytes: MAX_CONFIRM_STDOUT_BYTES, timeoutMs: confirm.timeoutSeconds * 1000, ...(signal !== undefined && { signal }) },
+    );
+    if (result.timedOut === true) return { verdict: 'failed', detail: `it did not finish in ${confirm.timeoutSeconds} seconds` };
+    if (result.stdoutTooLong === true) return { verdict: 'failed', detail: 'it printed more than 1 MiB to stdout' };
+    if (result.exitCode === 0) return { verdict: 'yes' };
+    if (result.exitCode === CONFIRM_NOT_YET) return { verdict: 'not_yet' };
+    const said = result.stderr.trim().split('\n').at(-1)!;
+    return { verdict: 'failed', detail: `it exited with ${result.exitCode}${said === '' ? '' : `: ${safeErrorText(said)}`}` };
+  } catch (err) {
+    return { verdict: 'failed', detail: `it could not run: ${safeErrorText(err)}` };
+  }
+};
+
+// ---------------------------------------------------------------------------
+// One pass
+// ---------------------------------------------------------------------------
+
+/** The folder that holds `.conduit/runs` for this flow. */
+export function retentionProjectRoot(flow: FlowConfig, flowPath: string): string {
+  return flow.project_root ?? dirname(flowPath);
+}
+
+interface Candidate extends FolderVerdict {
+  run: RunRecord;
+  path: string;
+  /** What a removal would do, from a walk that changes nothing. */
+  plan: FolderReport | null;
+}
+
+/**
+ * Remove what the flow's `retention` block allows. The caller holds the flow's
+ * prune lock, except for a dry run, which writes nothing.
+ */
+export async function pruneRunFolders(
+  deps: RetentionDeps, flow: FlowConfig, flowPath: string, dryRun: boolean,
+): Promise<PruneResult> {
+  const { db } = deps;
+  const rules = flow.retention;
+  if (rules === undefined) throw new Error('the flow has no retention block');
+  const projectRoot = retentionProjectRoot(flow, resolve(flowPath));
+  const result: PruneResult = {
+    dryRun, removed: [], kept: [], unknownFolders: [], sizeBefore: null, sizeAfter: null, maxSizeBytes: rules.maxSizeBytes ?? null, alert: null,
+  };
+  const measured = rules.maxSizeBytes !== undefined;
+  let size = 0;
+  const roots = readRunRoots(db);
+  const limitDays = (kind: RetentionKind): number | undefined => (kind === 'completed' ? rules.completedDays : rules.failedDays);
+  const isPastLimit = (f: FolderVerdict): boolean => {
+    const days = limitDays(f.limitKind);
+    return days !== undefined && deps.now() - f.lastActiveAt >= days * DAY_SECONDS;
+  };
+  const keepRun = (c: Pick<Candidate, 'run' | 'lastActiveAt'>, why: Keep, pastLimit: boolean): void => {
+    result.kept.push({ runId: c.run.run_id, lastActiveAt: c.lastActiveAt, pastLimit, ...why });
+  };
+
+  const runs = db.getStateDb().query('SELECT run_id FROM runs WHERE flow = ? ORDER BY created_at, run_id').all(resolve(flowPath)) as Array<{ run_id: string }>;
+  const due: Candidate[] = [];
+  const early: Candidate[] = [];
+
+  for (const { run_id } of runs) {
+    const run = db.getRun(run_id);
+    if (run === null) continue;
+    const opened = openRunFolder(projectRoot, run_id);
+    const cleanup = getRunCleanup(db, run_id);
+    if (opened.status === 'missing') {
+      // A process died after the last file went and before it recorded that.
+      if (cleanup !== null && cleanup.finishedAt === null && !dryRun) finishIfFree(deps, projectRoot, run_id);
+      continue;
+    }
+    const lastActiveAt = lastActivity(db, run_id);
+    if (opened.status === 'refused') {
+      keepRun({ run, lastActiveAt }, { reason: 'folder_refused', detail: opened.reason }, cleanup === null && isPastLimit(judgeFolder(deps, run, join(projectRoot, ...RUNS_DIR, run_id), roots)));
+      continue;
+    }
+    const { folder } = opened;
+    try {
+      if (cleanup !== null) {
+        // Cleaned before. What is left is what `keep` matches, or a removal that did not finish.
+        const left = (deps.clean ?? cleanRunFolder)(folder, cleanup.keep, true);
+        size += left.totalBytes;
+        if (measured) result.sizeBefore = (result.sizeBefore ?? 0) + left.totalBytes;
+        if (cleanup.finishedAt !== null) continue;
+        const kind: RetentionKind = run.status === 'done' && run.outcome === 'complete' ? 'completed' : 'failed';
+        const report = dryRun ? left : finishIfFree(deps, projectRoot, run_id);
+        if ('reason' in report) keepRun({ run, lastActiveAt }, report, true);
+        else {
+          size -= report.freedBytes;
+          settle(result, { run, lastActiveAt }, kind, report, dryRun);
+        }
+        continue;
+      }
+
+      const recorded = run.project_root === null ? null : realPathOf(run.project_root);
+      const judged = judgeFolder(deps, run, folder.path, roots);
+      const plan = measured || 'kind' in judged.verdict ? (deps.clean ?? cleanRunFolder)(folder, rules.keep, true) : null;
+      size += plan?.totalBytes ?? 0;
+      if (measured) result.sizeBefore = (result.sizeBefore ?? 0) + plan!.totalBytes;
+      const candidate: Candidate = { ...judged, run, path: folder.path, plan };
+      const pastLimit = isPastLimit(judged);
+      if (recorded !== folder.path) {
+        keepRun(candidate, { reason: 'folder_refused', detail: `the run is recorded with the project root '${run.project_root}'` }, pastLimit);
+      } else if ('keep' in judged.verdict) {
+        keepRun(candidate, judged.verdict.keep, pastLimit);
+      } else if (plan!.removedFiles === 0 && !plan!.gone && plan!.left.count === 0) {
+        keepRun(candidate, { reason: 'nothing_to_remove', detail: 'every file matches a keep pattern' }, pastLimit);
+      } else {
+        (pastLimit ? due : early).push(candidate);
+      }
+    } finally {
+      folder.close();
+    }
+  }
+
+  const oldestFirst = (a: Candidate, b: Candidate): number => a.lastActiveAt - b.lastActiveAt;
+  let confirmFailures = 0;
+  const remove = async (c: Candidate, pastLimit: boolean): Promise<void> => {
+    deps.signal?.throwIfAborted();
+    const kind = c.limitKind;
+    if (rules.confirm !== undefined) {
+      if (confirmFailures >= MAX_CONFIRM_FAILURES) {
+        return keepRun(c, { reason: 'confirm_failed', detail: `not asked: confirm failed for ${MAX_CONFIRM_FAILURES} runs in a row` }, pastLimit);
+      }
+      const answer = await (deps.confirm ?? runConfirm)(
+        rules.confirm, confirmInput(db, c.run.run_id, kind), c.path, settingsEnv(readRunSettings(db.getStateDb(), c.run.run_id) ?? []), deps.signal,
+      );
+      deps.signal?.throwIfAborted();
+      confirmFailures = answer.verdict === 'failed' ? confirmFailures + 1 : 0;
+      if (answer.verdict === 'not_yet') return keepRun(c, { reason: 'confirm_not_yet', detail: 'confirm answered not yet' }, pastLimit);
+      if (answer.verdict === 'failed') return keepRun(c, { reason: 'confirm_failed', detail: `confirm failed: ${answer.detail}` }, pastLimit);
+    }
+    if (dryRun) {
+      size -= c.plan!.freedBytes;
+      return settle(result, c, kind, c.plan!, true);
+    }
+
+    const { run_id } = c.run;
+    const begun = beginRunCleanup<Keep>(deps, run_id, rules.keep, () => {
+      const run = db.getRun(run_id);
+      if (run === null || isRunCleaned(db, run_id)) return { refused: { reason: 'changed', detail: 'it changed during this pass' } };
+      const again = judgeFolder(deps, run, c.path, readRunRoots(db));
+      if ('keep' in again.verdict) return { refused: again.verdict.keep };
+      if (again.limitKind !== kind || again.lastActiveAt !== c.lastActiveAt) return { refused: { reason: 'changed', detail: 'it was active during this pass' } };
+      return { runs: again.runs };
+    });
+    if ('refused' in begun) return keepRun(c, begun.refused, pastLimit);
+    const report = finishRunCleanup(deps, projectRoot, run_id, { ...(deps.clean !== undefined && { clean: deps.clean }) });
+    if (report.removedFiles === 0 && report.left.count > 0) undoRunCleanup(db, run_id);
+    size -= report.freedBytes;
+    settle(result, c, kind, report, false);
+  };
+
+  for (const c of due.sort(oldestFirst)) await remove(c, true);
+  // Over the limit, completed runs go before their age limit. Failed ones never do.
+  for (const c of early.sort(oldestFirst)) {
+    if (measured && size > rules.maxSizeBytes! && c.limitKind === 'completed' && c.plan!.freedBytes > 0) await remove(c, false);
+    else keepRun(c, { reason: 'within_limit', detail: describeLimit(c.limitKind, limitDays(c.limitKind)) }, false);
+  }
+
+  result.unknownFolders = listRunFolders(projectRoot).filter((name) => db.getRun(name) === null);
+  if (measured) {
+    result.sizeBefore ??= 0;
+    result.sizeAfter = size;
+  }
+  result.kept.sort((a, b) => a.lastActiveAt - b.lastActiveAt);
+  result.alert = alertText(result);
+  return result;
+}
+
+function describeLimit(kind: RetentionKind, days: number | undefined): string {
+  return days === undefined ? `the flow sets no ${kind}_days` : `${kind}_days is ${days}`;
+}
+
+/** Finish an earlier process's cleanup, unless another live process has one of the runs. */
+function finishIfFree(deps: RetentionDeps, projectRoot: string, runId: string): FolderReport | Keep {
+  try {
+    return finishRunCleanup(deps, projectRoot, runId, { ...(deps.clean !== undefined && { clean: deps.clean }) });
+  } catch (err) {
+    if (!(err instanceof RunInUseError)) throw err;
+    return { reason: 'live_process', detail: err.message };
+  }
+}
+
+/** File one cleanup's result: files that could not go keep the run on the list. */
+function settle(
+  result: PruneResult, c: Pick<Candidate, 'run' | 'lastActiveAt'>, kind: RetentionKind, report: FolderReport, dryRun: boolean,
+): void {
+  const { run, lastActiveAt } = c;
+  if (report.left.count > 0) {
+    const { count, samples } = report.left;
+    result.kept.push({
+      runId: run.run_id, lastActiveAt, pastLimit: true, reason: 'not_removable',
+      detail: `${count} entr${count === 1 ? 'y' : 'ies'} ${dryRun ? 'cannot' : 'could not'} be removed: ${samples.join(', ')}${count > samples.length ? ', ...' : ''}`,
+    });
+  }
+  if (report.removedFiles > 0 || report.gone) result.removed.push({ runId: run.run_id, kind, lastActiveAt, report });
+}
+
+function gigabytes(bytes: number): string {
+  return `${(bytes / 1e9).toFixed(bytes < 1e8 ? 3 : 1)} GB`;
+}
+
+function alertText(result: PruneResult): string | null {
+  const blocked = result.kept.filter((k) => k.pastLimit && !NOT_BLOCKED.has(k.reason));
+  const problems: string[] = [];
+  if (result.removed.length === 0 && blocked.length > BLOCKED_ALERT_THRESHOLD) {
+    problems.push(`${blocked.length} runs are past their retention limit and none could be removed`);
+  }
+  if (result.sizeAfter !== null && result.maxSizeBytes !== null && result.sizeAfter > result.maxSizeBytes) {
+    problems.push(`run folders still use ${gigabytes(result.sizeAfter)}, over max_size_gb (${gigabytes(result.maxSizeBytes)})`);
+  }
+  if (problems.length === 0) return null;
+  const first = blocked[0] ?? result.kept[0];
+  return `${problems.join('. ')}.${first === undefined ? '' : ` First kept run: '${first.runId}' (${first.reason}: ${first.detail}).`}`;
+}
+
+// ---------------------------------------------------------------------------
+// One pass at a time, once a day
+// ---------------------------------------------------------------------------
+
+/** Take the flow's prune lock. Returns the pid of the live process that has it, or null when it is ours. */
+export function takePruneLock(db: ConduitDB, flowPath: string, now: number): number | null {
+  const state = db.getStateDb();
+  const claim = leaseClaimFor(process.pid, now);
+  return withBusyRetry(() => state.transaction(() => {
+    const row = state.query(`SELECT holder_pid AS holderPid, holder_start_time AS holderStartTime, holder_clock AS holderClock
+      FROM retention_passes WHERE flow = ?`).get(flowPath) as { holderPid: number | null; holderStartTime: number | null; holderClock: string | null } | null;
+    if (row !== null && row.holderPid !== null && row.holderPid !== process.pid && isLeaseHolderAlive({ ...row, holderPid: row.holderPid })) return row.holderPid;
+    state.query(`INSERT INTO retention_passes (flow, holder_pid, holder_start_time, holder_clock) VALUES (?1, ?2, ?3, ?4)
+      ON CONFLICT(flow) DO UPDATE SET holder_pid = ?2, holder_start_time = ?3, holder_clock = ?4`)
+      .run(flowPath, claim.pid, claim.startTime, leaseClock());
+    return null;
+  }).immediate());
+}
+
+export function releasePruneLock(db: ConduitDB, flowPath: string): void {
+  withBusyRetry(() => db.getStateDb().query(`
+    UPDATE retention_passes SET holder_pid = NULL, holder_start_time = NULL, holder_clock = NULL WHERE flow = ? AND holder_pid = ?
+  `).run(flowPath, process.pid));
+}
+
+/** Is the listener's daily pass over this flow due? Answers yes once a day, across restarts. */
+export function claimDailyPass(db: ConduitDB, flowPath: string, now: number): boolean {
+  // A time in the future is from a clock that was set back since.
+  return withBusyRetry(() => db.getStateDb().query(`
+    INSERT INTO retention_passes (flow, last_pass_at) VALUES (?1, ?2)
+    ON CONFLICT(flow) DO UPDATE SET last_pass_at = ?2
+      WHERE last_pass_at IS NULL OR last_pass_at <= ?2 - ${DAY_SECONDS} OR last_pass_at > ?2
+  `).run(flowPath, now)).changes > 0;
+}
+
+/** The listener stopped before the pass ended, so the next start runs it again. */
+export function forgetDailyPass(db: ConduitDB, flowPath: string): void {
+  withBusyRetry(() => db.getStateDb().query('UPDATE retention_passes SET last_pass_at = NULL WHERE flow = ?').run(flowPath));
+}

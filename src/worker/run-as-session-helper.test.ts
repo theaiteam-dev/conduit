@@ -18,9 +18,10 @@ import {
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { removeAt, type AnchoredDeps } from './anchored-fs';
 import {
-  HELPER_EXIT_ABSENT, removeAt, HELPER_EXIT_USAGE, openConfigDir, openSlot, persistSessionToSlot, recoverSlot, runSessionHelper,
-  stageSession, type AnchoredDeps,
+  HELPER_EXIT_ABSENT, HELPER_EXIT_USAGE, openConfigDir, openSlot, persistSessionToSlot, recoverSlot, runSessionHelper,
+  stageSession,
 } from './run-as-session-helper';
 
 const ID = '0f6c2d1e-1111-4222-8333-944455556666';

@@ -84,7 +84,7 @@ export function parseColumn(cardId: string, column: string, raw: string): unknow
 // Schema version — stored as PRAGMA user_version on the state DB.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 19;
+export const SCHEMA_VERSION = 20;
 
 export const DEFAULT_RUN_ID = 'default';
 
@@ -253,6 +253,9 @@ CREATE TABLE IF NOT EXISTS runs (
   -- the listener starts. See src/run/run-allowance.ts.
   driven_seconds INTEGER NOT NULL DEFAULT 0,
   tokens_before_allowance REAL NOT NULL DEFAULT 0,
+  -- v20 (issue #222): when a process last drove the run, in epoch seconds. NULL
+  -- on a run last driven before v20.
+  last_active_at INTEGER,
   -- v18 (issue #236): the same for the reported cost, in dollars. Calls that reported none are not in it.
   cost_before_allowance REAL NOT NULL DEFAULT 0
 );
@@ -2800,6 +2803,7 @@ class ConduitDBImpl implements ConduitDB {
       this.stateDb.prepare('DELETE FROM pending_hitl_resumes WHERE run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM resume_notices WHERE run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM run_settings WHERE run_id = $r').run({ $r: runId });
+      this.stateDb.prepare('DELETE FROM run_cleanups WHERE run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM subflow_holds WHERE run_id = $r OR child_run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM runs WHERE run_id = $r').run({ $r: runId });
     })();
@@ -3431,6 +3435,34 @@ export function openConduitDB({
     )
   `);
 
+  if (user_version >= 2 && user_version < 20) {
+    // v20 (issue #222). No backfill: src/run/retention.ts reads the journal's times for an older run.
+    try {
+      stateDb.exec('ALTER TABLE runs ADD COLUMN last_active_at INTEGER');
+    } catch (err) {
+      if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
+    }
+  }
+
+  // v20 (issue #222), on new and upgraded databases alike.
+  // run_cleanups: a run whose folder was cleaned. The row is written before the
+  // first file goes. folder_run_id is the run the folder is named after, which
+  // differs for a subflow child, whose files are in its parent's folder.
+  // finished_at is NULL while files that should go are left.
+  // prior_lease_json is the lease the run had before the cleanup took it.
+  // retention_passes: one row per flow, with when the listener last started a
+  // pass and the lease of the process cleaning that flow now.
+  stateDb.exec(`
+    CREATE TABLE IF NOT EXISTS run_cleanups (
+      run_id TEXT PRIMARY KEY, folder_run_id TEXT NOT NULL, started_at INTEGER NOT NULL,
+      finished_at INTEGER, keep_json TEXT NOT NULL, prior_lease_json TEXT
+    );
+    CREATE TABLE IF NOT EXISTS retention_passes (
+      flow TEXT PRIMARY KEY, last_pass_at INTEGER,
+      holder_pid INTEGER, holder_start_time INTEGER, holder_clock TEXT
+    );
+  `);
+
   if (user_version >= 2 && user_version < SCHEMA_VERSION) {
     // The only stamp on the migration ladder. Every migratable DB passes through this branch, and stamping in an
     // earlier branch would mark the DB current before the later migrations ran, so an interrupted upgrade would
@@ -3710,10 +3742,24 @@ const READ_ONLY_BUSY_TIMEOUT_MS = 5000;
  *
  * Calling a write method of the ConduitDB passed to `read` throws.
  */
-export function withReadOnlyConduitDB<T>(
-  { stateDbPath, journalDbPath }: { stateDbPath: string; journalDbPath: string },
-  read: (db: ConduitDB) => T,
-): T {
+export function withReadOnlyConduitDB<T>(paths: DatabasePaths, read: (db: ConduitDB) => T): T {
+  return readOnly(paths, (db) => ({ db, result: read(db) }), true).result;
+}
+
+/**
+ * The same read-only opening for a command that awaits something between its
+ * reads, such as `conduit runs prune --dry-run` running `confirm`. It takes no
+ * snapshot, which would stop the engine's WAL from being checkpointed for that
+ * long. The caller closes the databases.
+ */
+export function openReadOnlyConduitDB(paths: DatabasePaths): ConduitDB {
+  return readOnly(paths, (db) => ({ db }), false).db;
+}
+
+interface DatabasePaths { stateDbPath: string; journalDbPath: string }
+
+function readOnly<T>({ stateDbPath, journalDbPath }: DatabasePaths, read: (db: ConduitDB) => T, once: boolean): T {
+  let keepOpen = false;
   const opened: Database[] = [];
   const open = (path: string, label: string): Database => {
     const db = openReadOnly(path, label, READ_ONLY_BUSY_TIMEOUT_MS);
@@ -3725,7 +3771,7 @@ export function withReadOnlyConduitDB<T>(
     const stateDb = open(stateDbPath, 'state database');
     journalDb = open(journalDbPath, 'journal database');
     // A deferred transaction takes its snapshot at its first read of a page.
-    stateDb.exec('BEGIN');
+    if (once) stateDb.exec('BEGIN');
     const { user_version: found } = stateDb.query('PRAGMA user_version').get() as { user_version: number };
     stateDb.query('SELECT COUNT(*) FROM sqlite_master').get();
     if (found !== SCHEMA_VERSION) {
@@ -3734,9 +3780,11 @@ export function withReadOnlyConduitDB<T>(
           `${SCHEMA_VERSION}. Read it with the image that runs the engine. Nothing was changed.`,
       );
     }
-    journalDb.exec('BEGIN');
+    if (once) journalDb.exec('BEGIN');
     journalDb.query('SELECT COUNT(*) FROM sqlite_master').get();
-    return read(new ConduitDBImpl(stateDb, journalDb));
+    const result = read(new ConduitDBImpl(stateDb, journalDb));
+    keepOpen = !once;
+    return result;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     // Only a journal that does lack something is a mismatch. Otherwise the query is wrong.
@@ -3748,6 +3796,6 @@ export function withReadOnlyConduitDB<T>(
     }
     throw err;
   } finally {
-    for (const db of opened) db.close();
+    if (!keepOpen) for (const db of opened) db.close();
   }
 }

@@ -1,0 +1,279 @@
+/**
+ * Measuring and removing the files of one `defaults.workspace: per_run` run
+ * folder (issue #222): `<project root>/.conduit/runs/<run id>`.
+ *
+ * This decides nothing about which run may be cleaned; src/run/retention.ts
+ * does. What it guarantees is where files are removed:
+ *
+ *   - The folder is opened from the real path of the project root, one
+ *     component at a time, each through its parent's descriptor and without
+ *     following a link. Its real path must then be the expected one.
+ *   - Everything inside is reached through descriptors too
+ *     (src/worker/anchored-fs.ts). A link is removed and never followed, also
+ *     when an entry is replaced by one while the walk runs.
+ *   - A directory on another mount is left alone.
+ *
+ * Whatever cannot be removed is reported as left and not counted as freed.
+ */
+import { accessSync, closeSync, constants as C, fchmodSync, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, unlinkSync, type Stats } from 'node:fs';
+import { join } from 'node:path';
+import { at, errnoOf, lstatAt, openDirAt, removeEntry, type AnchoredDeps, type EntryName } from '../worker/anchored-fs';
+
+/** Where the run folders of a project root are. */
+export const RUNS_DIR = ['.conduit', 'runs'] as const;
+
+export interface RunFolder {
+  /** Its real path, for messages and for a command that runs in it. */
+  path: string;
+  name: string;
+  fd: number;
+  /** The directory that holds it. */
+  parentFd: number;
+  close(): void;
+}
+
+export type OpenedRunFolder =
+  | { status: 'open'; folder: RunFolder }
+  | { status: 'missing' }
+  /** Something is there, and it is not a directory this module may touch. */
+  | { status: 'refused'; reason: string };
+
+function mountId(fd: number): string {
+  const id = /^mnt_id:\s*(\d+)$/m.exec(readFileSync(`/proc/self/fdinfo/${fd}`, 'utf8'))?.[1];
+  if (id === undefined) throw new Error('cannot read the mount of a directory');
+  return id;
+}
+
+/** Open the directory at `parts` below the real path of `projectRoot`. The caller closes every descriptor in `fds`. */
+function openChain(projectRoot: string, parts: readonly string[], fds: number[]): OpenedRunFolder['status'] | { reason: string } {
+  let path: string;
+  try {
+    path = realpathSync(projectRoot);
+  } catch (err) {
+    if (errnoOf(err) === 'ENOENT') return 'missing';
+    throw err;
+  }
+  fds.push(openSync(path, C.O_RDONLY | C.O_NOFOLLOW | C.O_DIRECTORY));
+  for (const part of parts) {
+    const parent = fds.at(-1)!;
+    path = join(path, part);
+    if (lstatAt(parent, part) === undefined) return 'missing';
+    const fd = openDirAt(parent, part);
+    if (fd === undefined) return { reason: `'${path}' is a link or not a directory` };
+    fds.push(fd);
+  }
+  const real = readlinkSync(`/proc/self/fd/${fds.at(-1)}`);
+  if (real !== path) return { reason: `its real path is '${real}', not '${path}'` };
+  return 'open';
+}
+
+/** `name` is a validated run id, so it holds no separator. */
+export function openRunFolder(projectRoot: string, name: string): OpenedRunFolder {
+  if (process.platform !== 'linux') return { status: 'refused', reason: 'removing run folders needs Linux (/proc/self/fd)' };
+  const fds: number[] = [];
+  const close = (): void => { for (const fd of fds.splice(0)) closeSync(fd); };
+  try {
+    const opened = openChain(projectRoot, [...RUNS_DIR, name], fds);
+    if (opened === 'open') {
+      const [parentFd, fd] = fds.slice(-2) as [number, number];
+      if (mountId(fd) === mountId(parentFd)) {
+        return { status: 'open', folder: { path: readlinkSync(`/proc/self/fd/${fd}`), name, fd, parentFd, close } };
+      }
+      close();
+      return { status: 'refused', reason: 'it is a mount' };
+    }
+    close();
+    return opened === 'missing' ? { status: 'missing' } : { status: 'refused', reason: (opened as { reason: string }).reason };
+  } catch (err) {
+    close();
+    return { status: 'refused', reason: `it could not be opened (${errorText(err)})` };
+  }
+}
+
+/** The names in the project root's folder of run folders. Empty when there is none, or when it may not be used. */
+export function listRunFolders(projectRoot: string): string[] {
+  if (process.platform !== 'linux') return [];
+  const fds: number[] = [];
+  try {
+    return openChain(projectRoot, RUNS_DIR, fds) === 'open' ? readdirSync(at(fds.at(-1)!, '.')).sort() : [];
+  } finally {
+    for (const fd of fds) closeSync(fd);
+  }
+}
+
+/** Is the open folder still what its path names? */
+function stillInPlace(folder: RunFolder): boolean {
+  const open = fstatSync(folder.fd);
+  const named = lstatAt(folder.parentFd, folder.name);
+  return named !== undefined && named.dev === open.dev && named.ino === open.ino &&
+    readlinkSync(`/proc/self/fd/${folder.fd}`) === folder.path;
+}
+
+function errorText(err: unknown): string {
+  return errnoOf(err) ?? (err instanceof Error ? err.message : String(err));
+}
+
+/** Compile `retention.keep`. Paths are relative to the run folder. A pattern that matches a directory keeps all of it. */
+export function keepMatcher(patterns: readonly string[]): (path: string) => boolean {
+  const globs = patterns.map((p) => new Bun.Glob(normalizeKeepPattern(p)));
+  return (path) => globs.some((g) => g.match(path));
+}
+
+export function normalizeKeepPattern(pattern: string): string {
+  return pattern.replace(/^(\.\/+)+/, '').replace(/\/+$/, '');
+}
+
+export interface FolderReport {
+  /** Disk space of every file in the folder before the walk, hard links counted once. */
+  totalBytes: number;
+  /** Disk space of the files that went (or would go). A file with a link elsewhere frees nothing. */
+  freedBytes: number;
+  removedFiles: number;
+  keptFiles: number;
+  /** Entries that should go and could not. */
+  left: { count: number; samples: string[] };
+  /** The folder itself went (or would go). */
+  gone: boolean;
+}
+
+const LEFT_SAMPLES = 5;
+
+const myUid = (): number => process.getuid?.() ?? -1;
+
+/**
+ * Remove through `dirFd`. A directory of this user's without write permission,
+ * as the Go module cache makes, gets it first, on the open descriptor.
+ */
+function removeIn(dirFd: number, name: EntryName, remove: (p: EntryName) => void): void {
+  try {
+    removeEntry(at(dirFd, name), remove);
+  } catch (err) {
+    const code = errnoOf(err);
+    if (code !== 'EACCES' && code !== 'EPERM') throw err;
+    const st = fstatSync(dirFd);
+    if (st.uid !== myUid() || (st.mode & 0o300) === 0o300) throw err;
+    fchmodSync(dirFd, (st.mode & 0o7777) | 0o700);
+    removeEntry(at(dirFd, name), remove);
+  }
+}
+
+/** For a dry run: could `removeIn` take an entry out of this directory? */
+function mayRemoveFrom(dirFd: number): boolean {
+  if (fstatSync(dirFd).uid === myUid()) return true;
+  try {
+    accessSync(`/proc/self/fd/${dirFd}`, C.W_OK | C.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Walk the folder and remove every file that no `keep` pattern matches, then
+ * the directories left empty, the folder itself included. With `dryRun`,
+ * change nothing and report what would go. `deps.beforeOpen` is a test hook.
+ */
+export function cleanRunFolder(
+  folder: RunFolder, keep: readonly string[], dryRun: boolean, deps: AnchoredDeps = {},
+): FolderReport {
+  const kept = keepMatcher(keep);
+  const mount = mountId(folder.fd);
+  const report: FolderReport = { totalBytes: 0, freedBytes: 0, removedFiles: 0, keptFiles: 0, left: { count: 0, samples: [] }, gone: false };
+  if (!stillInPlace(folder)) {
+    report.left = { count: 1, samples: ['the folder was replaced'] };
+    return report;
+  }
+  /** Files by inode: how many links they had, and how many of them went. */
+  const inodes = new Map<string, { links: number; gone: number; bytes: number }>();
+  const count = (st: Stats, gone: boolean): void => {
+    const id = `${st.dev}:${st.ino}`;
+    let inode = inodes.get(id);
+    if (inode === undefined) inodes.set(id, (inode = { links: st.nlink, gone: 0, bytes: st.blocks * 512 }));
+    if (gone) inode.gone++;
+  };
+  const leave = (path: string, why: string): void => {
+    report.left.count++;
+    if (report.left.samples.length < LEFT_SAMPLES) report.left.samples.push(`${path} (${why})`);
+  };
+
+  /** Returns whether everything in the directory went. */
+  const walk = (dirFd: number, dir: string, keepAll: boolean): boolean => {
+    let empty = true;
+    const names = readdirSync(at(dirFd, '.'), { encoding: 'buffer' } as never) as unknown as Uint8Array[];
+    const removable = !dryRun || mayRemoveFrom(dirFd);
+    for (const raw of names) {
+      // Bun 1.3 returns plain Uint8Arrays here, whose String() is a list of numbers that no `keep` pattern matches.
+      const name = Buffer.from(raw);
+      const text = name.toString('utf8');
+      const path = dir === '' ? text : `${dir}/${text}`;
+      try {
+        if (!visit(dirFd, name, path, keepAll, removable)) empty = false;
+      } catch (err) {
+        empty = false;
+        if (!keepAll && !kept(path)) leave(path, errorText(err));
+      }
+    }
+    return empty;
+  };
+
+  /** Returns whether the entry went. */
+  const visit = (dirFd: number, name: Buffer, path: string, keepAll: boolean, removable: boolean): boolean => {
+    const st = lstatAt(dirFd, name);
+    if (st === undefined) return true;
+    const keepThis = keepAll || kept(path);
+    if (st.isDirectory()) {
+      const fd = openDirAt(dirFd, name, deps);
+      if (fd !== undefined) {
+        let empty: boolean;
+        try {
+          if (mountId(fd) !== mount) {
+            if (!keepThis) leave(path, 'it is a mount');
+            return false;
+          }
+          empty = walk(fd, path, keepThis);
+        } finally {
+          closeSync(fd);
+        }
+        if (keepThis || !empty) return false;
+        if (!removable) throw new Error('EACCES');
+        if (!dryRun) removeIn(dirFd, name, rmdirSync);
+        return true;
+      }
+      // Replaced since the look. What is there now is judged again below, as an entry of its own.
+      const now = lstatAt(dirFd, name);
+      if (now === undefined) return true;
+      if (now.isDirectory()) throw new Error('it changed during the cleanup');
+      if (keepThis) return false;
+    }
+    if (keepThis) {
+      count(st, false);
+      report.keptFiles++;
+      return false;
+    }
+    let gone = false;
+    try {
+      if (!removable) throw new Error('EACCES');
+      if (!dryRun) removeIn(dirFd, name, unlinkSync);
+      gone = true;
+      report.removedFiles++;
+    } finally {
+      count(st, gone);
+    }
+    return true;
+  };
+
+  try {
+    if (walk(folder.fd, '', false)) {
+      if (dryRun ? !mayRemoveFrom(folder.parentFd) : !stillInPlace(folder)) throw new Error(dryRun ? 'EACCES' : 'the folder was replaced');
+      if (!dryRun) removeIn(folder.parentFd, folder.name, rmdirSync);
+      report.gone = true;
+    }
+  } catch (err) {
+    leave('.', errorText(err));
+  }
+  for (const { links, gone, bytes } of inodes.values()) {
+    report.totalBytes += bytes;
+    if (gone >= links) report.freedBytes += bytes;
+  }
+  return report;
+}

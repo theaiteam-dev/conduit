@@ -689,6 +689,13 @@ it seeds the new pass.
 See [Crash recovery](./ingress-listener.md#crash-recovery) for containment
 requirements and rate limits.
 
+To delete the files of old runs of a flow with `workspace: per_run`, give it a
+[`retention`](../SPEC.md#removing-old-run-folders-retention) block. The listener then cleans
+up once a day, and `conduit runs prune <flow.yaml>` does it by hand (`--dry-run` shows what
+would go and why every other run stays). The history in the databases stays.
+`conduit run status` says when a run's files were removed, and `conduit resume` refuses
+that run.
+
 A `conduit run` that failed after
 registering the run but before seeding its entry card (or was killed during
 seeding) leaves the run on record with no cards, and `run status` reports

@@ -4,7 +4,7 @@
  * the listener waits here for the runs it started.
  */
 import type { ConduitDB } from '../persistence/db';
-import { deriveSubflowRunId } from '../run/run-id';
+import { subflowChildRunId } from '../run/run-cleanup';
 import { hostLockWaits } from '../run/host-lock-waits';
 import { getRunParkedRelease } from '../run/run-state';
 import type { RunSlots } from './run-slots';
@@ -25,7 +25,7 @@ type OpenCard = { id: string; status: string; lane: string; attempt: number; rel
 function subflowChild(db: ConduitDB, runId: string, card: OpenCard): string | null {
   let child: string | null = null;
   for (let attempt = card.attempt; ; attempt++) {
-    const id = deriveSubflowRunId(runId, card.lane, attempt);
+    const id = subflowChildRunId(db, runId, card.lane, attempt);
     if (db.getRun(id) === null) return child;
     child = id;
   }

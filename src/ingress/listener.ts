@@ -71,6 +71,7 @@ import { resumeInterruptedRuns } from './interrupted';
 import { resumeDueParkedRuns } from './parked';
 import { drainKeyedRuns, type KeyedRunDeps } from './keyed-runs';
 import type { Schedule } from './schedule';
+import { createDailyRetention, type DailyRetention, type PruneSeam } from './daily-retention';
 import { createScheduler, type ScheduledFlow, type Scheduler, type SchedulerDeps } from './scheduler';
 import { dirname, resolve } from 'node:path';
 import type { ConduitDB } from '../persistence/db';
@@ -204,6 +205,8 @@ export interface ListenerDeps {
    * the manual-resume instruction instead of relaunching.
    */
   resumeSpawn?: HitlResumeSpawn;
+  /** Runs `conduit runs prune` for the daily cleanup of run folders (issue #222). Absent means no cleanup. */
+  pruneRuns?: PruneSeam;
   /** Flow config loader — injected so tests avoid real disk I/O. `settings` are the manifest's values for the flow. */
   loadFlow(path: string, settings?: Record<string, unknown>): LoadFlowResult;
   /** Webhook HMAC/shared-secret auth seam. */
@@ -673,6 +676,7 @@ export async function startListener(
     ...(deps.scheduleTimer !== undefined && { timer: deps.scheduleTimer }),
   }, servedSchedules);
   let scheduler: Scheduler | null = null;
+  let retention: DailyRetention | null = null;
 
   // ── Phase 5: Boot re-drive (WI-407) — must complete before serving ────────
   // Slot-gated (the original listener-backpressure work): a backlog of recoverable events re-drives at most
@@ -703,6 +707,7 @@ export async function startListener(
     }
     await drainKeyedRuns(keyedDeps);
     scheduler?.startPolls();
+    retention?.tick();
   };
   if (!config.validateOnly) {
     await redriveOnBoot({
@@ -804,9 +809,13 @@ export async function startListener(
         if (runSlots.closed) return;
         scheduler = newScheduler();
         scheduler.start();
+        if (deps.pruneRuns === undefined) return;
+        retention = createDailyRetention({ db: deps.db, prune: deps.pruneRuns, alerts: redriveAlerts, now: deps.now }, loadedFlows);
+        retention.tick();
       },
       stop: () => {
         scheduler?.stop();
+        retention?.stop();
         periodicRedrive?.stop();
         periodicRedrive = null;
       },

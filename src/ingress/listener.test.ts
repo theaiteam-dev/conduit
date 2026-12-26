@@ -402,6 +402,32 @@ describe('periodic re-drive lifecycle (the original ingress-attribution work, FR
     listener.redrive.stop();
   });
 
+  it('cleans the run folders of a flow with a retention block once started, takes no slot, and stops with the listener (issue #222)', async () => {
+    const flow = { ...makeFlow(webhookIngress('/hooks/a'), '#a'), retention: { failedDays: 1, keep: [] } };
+    const flows = { '/flows/a.yaml': flow, '/flows/b.yaml': makeFlow(webhookIngress('/hooks/b'), '#b') };
+    const pruned: string[] = [];
+    let stopped = false;
+    const boot = async () => expectStarted(await startListener(
+      makeDeps({
+        loadFlow: loadFlowFrom(flows), redriveSchedule: () => ({ cancel: () => {} }),
+        pruneRuns: ({ flowPath }, signal) => new Promise((done) => {
+          pruned.push(flowPath);
+          signal.addEventListener('abort', () => { stopped = true; done({ error: 'killed' }); });
+        }),
+      }),
+      baseConfig({ allowlist: { flowA: '/flows/a.yaml', flowB: '/flows/b.yaml' }, maxConcurrentRuns: 1 }),
+    ));
+    const listener = await boot();
+    expect(pruned).toEqual([]);
+    listener.redrive.start();
+    expect(pruned).toEqual(['/flows/a.yaml']);
+    // The one slot is still free.
+    expect((await listener.handleWebhook(webhookReq())).status).toBe(202);
+    expect(spawnCalls).toHaveLength(1);
+    listener.shutdown.begin();
+    expect(stopped).toBe(true);
+  });
+
   it('start() is idempotent and stop() cancels the schedule', async () => {
     let scheduled = 0;
     let cancelled = 0;

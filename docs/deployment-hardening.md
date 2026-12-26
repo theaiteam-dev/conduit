@@ -110,6 +110,14 @@ Three constraints in the current engine affect this rule:
   Docker copies that ownership into a new named volume. For a bind mount, the host
   directory must be owned by the container's `conduit` UID. Rootless Podman gives a new
   named volume the container user's ownership, so it needs neither step.
+- Nothing removes run folders unless the flow has a
+  [`retention`](../SPEC.md#removing-old-run-folders-retention) block, so the
+  `.conduit/runs` volume grows with every run. They hold whatever the workers read and
+  wrote, private code and data included. Set `completed_days` and `failed_days` to the time
+  you need them, and `max_size_gb` below the size of the volume. Check the block with
+  `conduit runs prune <flow.yaml> --dry-run` before the listener serves it. Keep the
+  `confirm` script on the read-only mount with the flow, never in the run folder, where a
+  worker could write it. The folders are deleted, not overwritten.
 - Do not mount a flow checkout at `/app`. The engine image keeps the kernel source there,
   and a mount over it fails at startup with `Module not found "src/cli/main.ts"`. Use a
   path such as `/flows` ([#55](https://github.com/theaiteam-dev/conduit/issues/55)).

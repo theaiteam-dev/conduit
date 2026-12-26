@@ -822,6 +822,25 @@ the flow at fault is quarantined.
 A flow has one ingress and one `cron`. For a flow that also needs a webhook or a
 second schedule, list two flow files.
 
+### Cleaning up run folders (`retention`)
+
+Once a day the listener removes old run folders of each served flow that has a
+[`retention`](../SPEC.md#removing-old-run-folders-retention) block. A flow without the block
+loses nothing. The first pass runs when the listener starts, unless one ran in the last 24
+hours. Each pass is a child process, `conduit runs prune <flow.yaml>`, so a large folder
+does not delay an event. It takes no run slot. Its report goes to the listener's stderr,
+one line per run. When the listener stops, the pass stops too: the folder being removed is
+finished if there is time, and the next start runs the pass again.
+
+The flow's [alert channel](#alerts) gets at most one alert per pass: nothing could be
+removed while more than ten runs are past their limit, the folders still use more than
+`max_size_gb`, or the pass failed. Run `conduit runs prune <flow.yaml> --dry-run` to see why
+each run is kept.
+
+A keyed run whose files were removed still takes its next event as a new pass, with only
+the files that match `keep`. A flow that keeps a checkout between passes must be able to
+create it again.
+
 ## The durability ledger
 
 ### ingress_events table
@@ -1317,6 +1336,9 @@ The ingress listener adds:
   allowance began.
 - Schema v19 adds `ingress_schedules`: per scheduled flow, the last set time that was
   handled, the last poll and its result, and whether the poll is failing.
+- Schema v20 adds `run_cleanups` and `retention_passes` for
+  [`retention`](#cleaning-up-run-folders-retention), and `runs.last_active_at`, from which a
+  run's age counts. A run from before it counts from its last lease, event or journal row.
 
 Migrations are idempotent and additive:
 
