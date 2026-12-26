@@ -21,9 +21,9 @@ import type { RunSlots } from './run-slots';
 import { leaseClaimFor, leaseClock } from '../run/run-lock';
 import { claimIsLive, hasLiveDriver, RESUME_LIMIT } from '../run/interruption';
 
-export function newResumeClaim(parked = false, selection = false): string {
+export function newResumeClaim(parked = false, selection = false, manual = false): string {
   const owner = leaseClaimFor(process.pid, Date.now());
-  return JSON.stringify({ parked, selection, holderPid: owner.pid, holderStartTime: owner.startTime, holderClock: leaseClock(), id: crypto.randomUUID() });
+  return JSON.stringify({ parked, selection, manual, holderPid: owner.pid, holderStartTime: owner.startTime, holderClock: leaseClock(), id: crypto.randomUUID() });
 }
 
 export function hasResumeReservation(db: ConduitDB, runId: string): boolean {
@@ -44,6 +44,8 @@ export function hasPendingSelection(db: ConduitDB, runId: string): boolean {
 export function reserveResume(
   db: ConduitDB, runId: string, source: 'parked' | 'hitl' | 'subflow',
   selection?: { allowedFlows: ReadonlyMap<string, string>; flowPath: string },
+  /** A person resumed the parent of this subflow child. */
+  manual = false,
 ): { claim: string } | { reason: 'busy' | 'stopped' | 'unavailable' | 'consumed' | 'unbound' }
   | { reason: 'limit'; priorClaim: string | null; eventId: string; flowId: string } {
   const state = db.getStateDb();
@@ -78,7 +80,7 @@ export function reserveResume(
         eventId: binding.event_id, flowId: binding.flow_id };
     }
     const parked = source === 'parked';
-    const claim = newResumeClaim(parked, !!selection);
+    const claim = newResumeClaim(parked, !!selection, manual);
     const changed = state.query(`
       UPDATE runs SET resume_claim = ?, resume_attempts = resume_attempts + ?
       WHERE run_id = ? AND resume_stopped = 0 AND resume_attempts < ?

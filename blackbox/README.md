@@ -107,6 +107,11 @@ user or CI consumer actually sees, not internal implementation details.
   pipe's buffer arrives whole, the read commands leave both database files
   byte-identical, and failures are `conduit.error/v1` objects. It runs in the
   `blackbox` job with the rest of the directory.
+- `fault-resume-budget.test.ts`: resumes the listener starts share one run
+  budget (issue #226). A webhook run loses its driver to SIGKILL after every
+  station and stops at its total token budget. A run with no tokens left is not
+  resumed and sends one alert across a listener restart. A run that was down for
+  longer than its wall-clock budget resumes with what is left of it.
 - `stop-causes.test.ts`: a program tells runs that all ended `halted` apart by
   `cause` in `run status --json` (issues #217 and #208). A command that fails
   until its card is scrapped, a command killed for its timeout and one that

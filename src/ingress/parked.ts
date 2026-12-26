@@ -29,6 +29,7 @@
  */
 import type { ConduitDB } from '../persistence/db';
 import { hasLiveDriver, RESUME_LIMIT } from '../run/interruption';
+import { manualResumeGrant } from '../run/run-allowance';
 import { formatReleaseAt, getRunParkedRelease, resumeCommand } from '../run/run-state';
 import type { HitlResumeSpawn } from './adapters/slack-events';
 import {
@@ -387,7 +388,7 @@ export function stopRecovery(
   cause: 'limit' | 'refusal' | 'halt', detail: string,
 ): void {
   const state = deps.db.getStateDb();
-  const reason = `Listener stopped trying to resume run '${run.runId}'. ${detail} Check the run before running ${resumeCommand(run.runId, run.flowPath)}`;
+  const reason = `Listener stopped trying to resume run '${run.runId}'. ${detail} ${manualResumeGrant(deps.db, run.runId)} Check the run before running ${resumeCommand(run.runId, run.flowPath)}`;
   state.transaction(() => {
     if (hasLiveDriver(deps.db, run.runId)) return;
     // The reply can arrive on either side of this transaction.
