@@ -187,7 +187,7 @@ describeLinux('run folder removal (issue #222)', () => {
     chmodSync(join(run, 'locked'), 0o000);
     const report = clean();
     chmodSync(join(run, 'locked'), 0o700);
-    expect(report).toMatchObject({ removedFiles: 1, gone: false, left: { count: 1, samples: ['locked (EACCES)'] } });
+    expect(report).toMatchObject({ removedFiles: 1, gone: false, unread: 1, left: { count: 1, samples: ['locked (EACCES)'] } });
     expect(existsSync(join(run, 'locked/x'))).toBe(true);
   });
 

@@ -846,9 +846,11 @@ for `max_size_gb`; a later change does not exempt a run from it.
 
 **An old state database.** A database restored from a backup can name a run whose folder a
 later pass has filled again since. Because modification times count, those files stay for
-the full age limit from when they were written. The state on record can still be wrong: see
+the full age limit from when they were written, unless the folders are over
+`max_size_gb`: then a run that the database calls completed can go earlier. The state on
+record can still be wrong: see
 [what a restore does](docs/backup.md#what-you-see-after-a-restore). An unfinished cleanup
-removes nothing when a file is newer than its record.
+removes nothing when a file was written after its record, or in the same second.
 
 **`confirm`** starts in the run folder, so a script in the project root is
 `../../../<name>`. Keep it outside the run folder, where a worker could have written it.
@@ -894,7 +896,8 @@ listener. It also refuses a run whose recorded project root does not exist, whic
 restored database without the cleanup's record leads to. `--project-root` overrides that.
 A run whose cards had concluded can still take a new pass (§4A), which starts
 with only the kept files. It first finishes a cleanup that was interrupted, and is refused
-(exit 3) while files that should go cannot be removed. A flow that keeps a checkout or a
+(exit 3) while files that should go cannot be removed, or when the flow no longer has the
+block: nothing is deleted then. A flow that keeps a checkout or a
 cache in the run folder between passes must be able to create it again. A cleaned run with
 unfinished cards takes no pass;
 `conduit run delete` removes its record so that the subject can start over.
@@ -902,7 +905,8 @@ unfinished cards takes no pass;
 
 **Alerts.** The listener sends one alert to the flow's channel when a pass removed nothing
 while more than ten runs are past their limit and blocked, when the folders still use more
-than `max_size_gb` afterwards, or when the pass failed. The first two name the first kept run
+than `max_size_gb` afterwards, when a directory in them could not be read and so was not
+measured, or when the pass failed. The first three name the first kept run
 and the reason. The database records the day's pass, so a restart repeats neither.
 
 ### Skipping a station (`skip_when`)

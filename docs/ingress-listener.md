@@ -838,6 +838,8 @@ these is true:
 
 - It removed nothing, and more than ten runs that are past their limit had to be kept.
 - The folders still use more than `max_size_gb` afterwards.
+- The flow sets `max_size_gb`, and a directory in a run folder could not be read, so its
+  size is not known.
 - It failed.
 
 Run `conduit runs prune <flow.yaml> --dry-run` to see why

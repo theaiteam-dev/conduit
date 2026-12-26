@@ -167,7 +167,7 @@ export function finishRunCleanup(
       const found = clean(opened.folder, keep, true);
       const changed = found.newestEntryMs > (opts.plannedNewestMs ?? Infinity)
         ? `something in the folder changed ${new Date(found.newestEntryMs).toISOString()}, during this pass`
-        : filesNewerThan(Math.max(...rows.map((row) => row.started_at)), found);
+        : opts.plannedNewestMs === undefined ? filesNewerThan(Math.max(...rows.map((row) => row.started_at)), found) : null;
       report = changed === null ? clean(opened.folder, keep, false) : { ...failed(changed), changed };
     }
   } catch (err) {
@@ -182,10 +182,12 @@ export function finishRunCleanup(
 /**
  * Why the files are not the ones that a removal started at `startedAt` was for,
  * or null. The removal itself changes the times of directories, not of files.
+ * The record holds whole seconds, so a file written in that same second counts
+ * as newer.
  */
 export function filesNewerThan(startedAt: number, { newestFileMs }: FolderReport): string | null {
-  if (Math.floor(newestFileMs / 1000) <= startedAt) return null;
-  return `a file was written ${new Date(newestFileMs).toISOString()}, after this removal started, so the state database is older than the folder`;
+  if (newestFileMs < startedAt * 1000) return null;
+  return `a file was written ${new Date(newestFileMs).toISOString()}, after this removal started or in the same second, so the state database is older than the folder`;
 }
 
 /** Why the folder found is not the one the run worked in, or null. Without a folder, the empty place must be the recorded one. */

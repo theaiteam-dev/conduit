@@ -28,7 +28,7 @@ sig = "5a9c280c7a52c1d6"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/run/run-cleanup.ts#finishRunCleanup"
-sig = "de56165dd2519a7c"
+sig = "da7fdc03b880aa9c"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -63,7 +63,7 @@ sig = "748cd281e2354ce2"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/cli/main.ts#cmdRun"
-sig = "c14ca8cbf971f656"
+sig = "f1f6cf5b24ed402a"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -238,7 +238,7 @@ sig = "b9df1d46ce1ee043"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/retention.ts#pruneRunFolders"
-sig = "153fb2dc83f5e591"
+sig = "3aca7e970793adbd"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -258,7 +258,7 @@ sig = "108aa1c5b5cb05d2"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/run-folder.ts#cleanRunFolder"
-sig = "3471457b98e9fc40"
+sig = "8623fb5d52708739"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -498,7 +498,7 @@ sig = "d700190944be8d82"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "aa97b92652c80af9"
+sig = "cd4c4ba3d6b95b15"
 
 [[bindings]]
 doc = "docs/installation.md"

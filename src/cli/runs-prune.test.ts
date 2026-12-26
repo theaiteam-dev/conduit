@@ -274,12 +274,26 @@ ${retention}
     expect(db.getStateDb().query("SELECT resume_stopped FROM runs WHERE run_id = 'r1'").get()).toEqual({ resume_stopped: 0 });
   });
 
-  it('a new pass first finishes a cleanup that was interrupted', async () => {
+  it.each([[[]], [['--project-root']]])('a new pass first finishes a cleanup that was interrupted %j', async (flag) => {
     await oldRun('r1');
     writeFileSync(join(folder('r1'), 'old-checkout.txt'), 'half gone');
+    age('r1');
     db.getStateDb().query("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('r1', 'r1', unixepoch(), '[\"*.md\"]')").run();
-    expect((await cli('run', flowPath, '--run-id', 'r1', '--input-inline', '{"n":2}', '--append-pass')).code).toBe(0);
+    const root = flag.length > 0 ? ['--project-root', folder('r1')] : [];
+    expect((await cli('run', flowPath, '--run-id', 'r1', '--input-inline', '{"n":2}', '--append-pass', ...root)).code).toBe(0);
     expect(files('r1')).toEqual(['in.json', 'out.txt', 'report.md']);
+    expect(getRunCleanup(db, 'r1')).toBeNull();
+  });
+
+  it('a new pass deletes nothing once the flow has no retention block', async () => {
+    await oldRun('r1');
+    db.getStateDb().query("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('r1', 'r1', unixepoch(), '[]')").run();
+    writeFlow('');
+    const pass = await cli('run', flowPath, '--run-id', 'r1', '--input-inline', '{"n":2}', '--append-pass');
+    expect(pass.code).toBe(EXIT_PASS_REFUSED);
+    expect(pass.err).toContain('no longer has a retention block');
+    expect(files('r1')).toEqual(['in.json', 'out.txt', 'report.md']);
+    expect(getRunCleanup(db, 'r1')!.finishedAt).toBeNull();
   });
 
   it('a new pass is refused while old files cannot be removed', async () => {

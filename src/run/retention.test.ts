@@ -68,7 +68,7 @@ describeLinux('run folder retention (issue #222)', () => {
   const live = (id: string) => holder(id, process.ppid, leaseClaimFor(process.ppid, NOW).startTime, leaseClock());
 
   /** Give everything in the run folders, which this test just wrote, an old modification time. */
-  function backdate(at = 1): void {
+  function backdate(at = 0): void {
     const runs = join(root, '.conduit/runs');
     for (const entry of existsSync(runs) ? readdirSync(runs, { recursive: true, withFileTypes: true }) : []) {
       lutimesSync(join(entry.parentPath, entry.name), at, at);
@@ -449,6 +449,20 @@ describeLinux('run folder retention (issue #222)', () => {
       expect(reasons(report)).toEqual({ r: 'live_process' });
       expect(files('r')).toEqual(['out.txt']);
     });
+    it('a run whose recorded path came to lead into the folder while confirm ran keeps it', async () => {
+      run('r');
+      const link = join(base, 'link');
+      const elsewhere = join(base, 'elsewhere');
+      mkdirSync(elsewhere);
+      symlinkSync(elsewhere, link);
+      run('held', { ...halted, cards: [['a', 'held']], root: link, folder: false });
+      const report = await prune({ ...BOTH, confirm: { command: 'x', args: [], timeoutSeconds: 1 } }, {
+        confirm: async () => { rmSync(link); symlinkSync(folder('r'), link); return { verdict: 'yes' }; },
+      });
+      expect(removed(report)).toEqual([]);
+      expect(reasons(report).r).toBe('held');
+      expect(files('r')).toEqual(['out.txt']);
+    });
     it('a run that was active and ended again while confirm ran is kept', async () => {
       run('r');
       const report = await prune({ ...BOTH, confirm: { command: 'x', args: [], timeoutSeconds: 1 } }, {
@@ -641,14 +655,21 @@ describeLinux('run folder retention (issue #222)', () => {
     sql("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('r', 'r', ?, '[]')", NOW - DAY);
     writeFileSync(join(folder('r'), 'old.txt'), '');
     backdate();
-    lutimesSync(join(folder('r'), 'out.txt'), NOW - DAY + 1, NOW - DAY + 1);
+    lutimesSync(join(folder('r'), 'out.txt'), NOW - DAY + 0.5, NOW - DAY + 0.5);
     for (const dryRun of [true, false]) expect(reasons(await prune(BOTH, { asWritten: true, dryRun }))).toEqual({ r: 'folder_newer' });
     expect(finishRunCleanup({ db, now: () => NOW }, root, 'r').left.samples[0]).toContain('the state database is older than the folder');
     expect(files('r')).toEqual(['old.txt', 'out.txt']);
     // The cleanup itself changed the directory, which says nothing about the files.
-    lutimesSync(join(folder('r'), 'out.txt'), NOW - DAY, NOW - DAY);
+    lutimesSync(join(folder('r'), 'out.txt'), NOW - DAY - 1, NOW - DAY - 1);
     lutimesSync(folder('r'), NOW, NOW);
     expect(removed(await prune(BOTH, { asWritten: true }))).toEqual(['r']);
+  });
+
+  it('alerts when a folder could not be measured for max_size_gb', async () => {
+    run('r', { days: 1 });
+    const report = await prune({ maxSizeBytes: 1e9 }, { clean: () => ({ ...emptyReport(), removedFiles: 1, unread: 1 }) });
+    expect(report.alert).toContain('1 directory in the run folders could not be read');
+    expect((await prune(BOTH, { clean: () => ({ ...emptyReport(), unread: 1 }) })).alert).toBeNull();
   });
 
   it('reports files that could not go, does not count them, and tries again', async () => {

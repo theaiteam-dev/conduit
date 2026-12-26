@@ -1858,26 +1858,31 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   try {
     // Issue #222: a cleanup of this run's folder that an earlier process did not
     // finish is finished first, so that the run starts with only the kept files.
-    // The folder can have gone since it was created above, before the lease.
-    if (projectRoot !== resolvedProjectRoot) {
-      if (getRunCleanup(deps.db, effectiveRunId)?.finishedAt === null) {
-        const { left } = finishRunCleanup({ db: deps.db, now: deps.now, cgroup }, resolvedProjectRoot, effectiveRunId, { keepLeaseOf: effectiveRunId });
-        if (left.count > 0) {
-          // The record stays, so the next pass over the flow tries again.
-          const message = `the removal of this run's old files could not be finished: ${left.samples.join(', ')}`;
-          abandonLaunch(message);
-          refuse(deps, appendPass ? 'pass_refused' : 'engine_error', `error: refusing to start run ${JSON.stringify(effectiveRunId)}: ${message}`);
-          return appendPass ? EXIT_PASS_REFUSED : 1;
-        }
+    // An explicit --project-root can name the same folder, so the record decides.
+    const cleanup = getRunCleanup(deps.db, effectiveRunId);
+    if (cleanup?.finishedAt === null) {
+      // Without a retention block nothing is deleted, whatever an older flow file began.
+      const left = flow.retention === undefined
+        ? ["the flow no longer has a retention block; put it back, or remove the run with 'conduit run delete'"]
+        : finishRunCleanup(
+          { db: deps.db, now: deps.now, cgroup }, resolve(projectRoot, '..', '..', '..'), cleanup.folderRunId, { keepLeaseOf: effectiveRunId },
+        ).left.samples;
+      if (left.length > 0) {
+        // The record stays, so the next pass over the flow tries again.
+        const message = `the removal of this run's old files could not be finished: ${left.join(', ')}`;
+        abandonLaunch(message);
+        refuse(deps, appendPass ? 'pass_refused' : 'engine_error', `error: refusing to start run ${JSON.stringify(effectiveRunId)}: ${message}`);
+        return appendPass ? EXIT_PASS_REFUSED : 1;
       }
-      if (seedTargetPath !== undefined && isRunCleaned(deps.db, effectiveRunId)) {
-        // It was read before the lease was taken, so a cleanup may have removed it since. A failed seed must not bring it back.
-        const existed = existsSync(seedTargetPath);
-        seedPriorState = { existed, content: existed ? readFileSync(seedTargetPath) : Buffer.alloc(0) };
-        seedTargetPreStaged &&= existed;
-      }
-      mkdirSync(projectRoot, { recursive: true });
     }
+    if (seedTargetPath !== undefined && cleanup !== null) {
+      // It was read before the lease was taken, so a cleanup may have removed it since. A failed seed must not bring it back.
+      const existed = existsSync(seedTargetPath);
+      seedPriorState = { existed, content: existed ? readFileSync(seedTargetPath) : Buffer.alloc(0) };
+      seedTargetPreStaged &&= existed;
+    }
+    // The folder can have gone since it was created above, before the lease.
+    if (projectRoot !== resolvedProjectRoot || cleanup !== null) mkdirSync(projectRoot, { recursive: true });
     if (seedBuffer !== undefined) {
       // Write the entry artifact to the project root, unless the pre-registration
       // guard above already found a byte-identical pre-staged file there (an

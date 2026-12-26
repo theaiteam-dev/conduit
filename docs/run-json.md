@@ -480,7 +480,7 @@ object when it could not. The text form of the report goes to stderr.
 | `kept[].past_limit` | boolean | Whether the run is past its age limit. |
 | `unknown_folders` | array of strings | Folders that belong to no recorded run. Nothing removes them. |
 | `freed_bytes` | number | The sum over `removed`. |
-| `size_bytes_before`, `size_bytes_after` | number or null | Disk space the flow's run folders use. Null unless the flow sets `max_size_gb`. On a dry run `size_bytes_after` is an estimate. |
+| `size_bytes_before`, `size_bytes_after` | number or null | Disk space the flow's run folders use. Null unless the flow sets `max_size_gb`. On a dry run `size_bytes_after` is an estimate. A directory that cannot be read is not counted, and `alert` says so. |
 | `max_size_bytes` | number or null | The flow's limit. |
 | `alert` | string or null | What the listener would alert about. |
 

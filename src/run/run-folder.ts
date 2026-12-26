@@ -135,6 +135,8 @@ export interface FolderReport {
   keptFiles: number;
   /** Entries that should go and could not. */
   left: { count: number; samples: string[] };
+  /** Directories that could not be opened, so that nothing in them was measured. */
+  unread: number;
   /** The folder itself went (or would go). */
   gone: boolean;
   /** The files with more than one hard link, by inode. Another run folder can hold the other links. */
@@ -153,7 +155,7 @@ export interface LinkedFile {
 }
 
 export function emptyReport(): FolderReport {
-  return { totalBytes: 0, freedBytes: 0, removedFiles: 0, keptFiles: 0, left: { count: 0, samples: [] }, gone: false, linked: new Map(), newestEntryMs: 0, newestFileMs: 0 };
+  return { totalBytes: 0, freedBytes: 0, removedFiles: 0, keptFiles: 0, left: { count: 0, samples: [] }, unread: 0, gone: false, linked: new Map(), newestEntryMs: 0, newestFileMs: 0 };
 }
 
 const LEFT_SAMPLES = 5;
@@ -254,7 +256,13 @@ export function cleanRunFolder(
     report.newestEntryMs = Math.max(report.newestEntryMs, st.mtimeMs);
     if (!st.isDirectory()) report.newestFileMs = Math.max(report.newestFileMs, st.mtimeMs);
     if (st.isDirectory()) {
-      const fd = openDirAt(dirFd, name, deps);
+      let fd: number | undefined;
+      try {
+        fd = openDirAt(dirFd, name, deps);
+      } catch (err) {
+        report.unread++;
+        throw err;
+      }
       if (fd !== undefined) {
         let empty: boolean;
         try {

@@ -211,8 +211,9 @@ interface FolderVerdict {
 /** The runs that work in each run folder or in something inside it, by the folder's name. */
 type RunsByFolder = ReadonlyMap<string, string[]>;
 
-/** `real` keeps the real paths found, for the next call in the same pass. */
-function readRunsByFolder(db: ConduitDB, projectRoot: string, real: Map<string, string>): RunsByFolder {
+/** Reads every path again, because a recorded path that is a link can lead elsewhere later in the same pass. */
+function readRunsByFolder(db: ConduitDB, projectRoot: string): RunsByFolder {
+  const real = new Map<string, string>();
   const byFolder = new Map<string, string[]>();
   const runsDir = realPathOf(join(projectRoot, ...RUNS_DIR));
   if (runsDir === null) return byFolder;
@@ -317,11 +318,13 @@ interface Candidate extends FolderVerdict {
  */
 class DiskUse {
   total = 0;
+  unread = 0;
   /** By inode. */
   private readonly linksLeft = new Map<string, number>();
 
   add(report: FolderReport): void {
     this.total += report.totalBytes;
+    this.unread += report.unread;
     for (const [id, file] of report.linked) {
       if (this.linksLeft.has(id)) this.total -= file.bytes;
       else this.linksLeft.set(id, file.links);
@@ -374,8 +377,7 @@ export async function pruneRunFolders(
   };
   const measured = rules.maxSizeBytes !== undefined;
   const disk = new DiskUse();
-  const realPaths = new Map<string, string>();
-  const byFolder = readRunsByFolder(db, projectRoot, realPaths);
+  const byFolder = readRunsByFolder(db, projectRoot);
   const limitDays = (kind: RetentionKind): number | undefined => (kind === 'completed' ? rules.completedDays : rules.failedDays);
   const isPastLimit = (kind: RetentionKind, lastActiveAt: number): boolean => {
     const days = limitDays(kind);
@@ -485,7 +487,7 @@ export async function pruneRunFolders(
     const begun = beginRunCleanup<Keep>(deps, run_id, rules.keep, () => {
       const run = db.getRun(run_id);
       if (run === null || isRunCleaned(db, run_id)) return { refused: { reason: 'changed', detail: 'it changed during this pass' } };
-      const again = judgeFolder(deps, run, readRunsByFolder(db, projectRoot, realPaths));
+      const again = judgeFolder(deps, run, readRunsByFolder(db, projectRoot));
       if ('keep' in again.verdict) return { refused: again.verdict.keep };
       if (again.limitKind !== kind || again.recordedAt !== c.recordedAt) return { refused: { reason: 'changed', detail: 'it was active during this pass' } };
       return { runs: again.runs };
@@ -511,7 +513,7 @@ export async function pruneRunFolders(
   result.unknownFolders = listRunFolders(projectRoot).filter((name) => db.getRun(name) === null);
   if (measured) result.sizeAfter = disk.total;
   result.kept.sort((a, b) => a.lastActiveAt - b.lastActiveAt);
-  result.alert = alertText(result);
+  result.alert = alertText(result, measured ? disk.unread : 0);
   return result;
 }
 
@@ -548,7 +550,7 @@ function gigabytes(bytes: number): string {
   return `${(bytes / 1e9).toFixed(bytes < 1e8 ? 3 : 1)} GB`;
 }
 
-function alertText(result: PruneResult): string | null {
+function alertText(result: PruneResult, unread: number): string | null {
   const blocked = result.kept.filter((k) => k.pastLimit && !NOT_BLOCKED.has(k.reason));
   const problems: string[] = [];
   if (result.removed.length === 0 && blocked.length > BLOCKED_ALERT_THRESHOLD) {
@@ -557,6 +559,7 @@ function alertText(result: PruneResult): string | null {
   if (result.sizeAfter !== null && result.maxSizeBytes !== null && result.sizeAfter > result.maxSizeBytes) {
     problems.push(`run folders still use ${gigabytes(result.sizeAfter)}, over max_size_gb (${gigabytes(result.maxSizeBytes)})`);
   }
+  if (unread > 0) problems.push(`max_size_gb cannot be checked fully: ${unread} director${unread === 1 ? 'y' : 'ies'} in the run folders could not be read`);
   if (problems.length === 0) return null;
   const first = blocked[0] ?? result.kept[0];
   return `${problems.join('. ')}.${first === undefined ? '' : ` First kept run: '${first.runId}' (${first.reason}: ${first.detail}).`}`;
