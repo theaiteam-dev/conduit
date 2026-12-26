@@ -25,7 +25,6 @@ import { createHash } from 'node:crypto';
 import { Database } from 'bun:sqlite';
 import type { StationOutput } from '../types/kernel';
 import { DEFAULT_RUN_ID } from '../persistence/db';
-import { defaultRunId } from '../run/run-id';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -54,7 +53,7 @@ export interface BindingStampInputs {
 
 /** Composite primary key that locates a checkpoint row. */
 export interface CheckpointKey {
-  run?: string;
+  run: string;
   flow: string;
   card: string;
   station: string;
@@ -74,7 +73,7 @@ export interface FlowGraph {
 
 /** A recorded outbox intent for an effectful station. */
 export interface OutboxIntent {
-  run?: string;
+  run: string;
   flow: string;
   card: string;
   station: string;
@@ -306,13 +305,12 @@ export function ensureCheckpointSchema(db: Database): void {
  * (safe to call again if the kernel re-checkpoints after a rework).
  */
 export function writeCheckpoint(db: Database, key: CheckpointKey, record: CheckpointRecord): void {
-  const runId = key.run ?? defaultRunId();
   db.prepare(
     `INSERT OR REPLACE INTO checkpoints
        (run_id, flow, card, station, attempt, binding_stamp, output_json)
      VALUES ($run_id, $flow, $card, $station, $attempt, $stamp, $output)`,
   ).run({
-    $run_id: runId,
+    $run_id: key.run,
     $flow: key.flow,
     $card: key.card,
     $station: key.station,
@@ -324,7 +322,6 @@ export function writeCheckpoint(db: Database, key: CheckpointKey, record: Checkp
 
 /** Return the stored checkpoint for a key, or null if none exists. */
 export function readCheckpoint(db: Database, key: CheckpointKey): CheckpointRecord | null {
-  const runId = key.run ?? defaultRunId();
   const row = db
     .prepare(
       `SELECT binding_stamp, output_json
@@ -332,7 +329,7 @@ export function readCheckpoint(db: Database, key: CheckpointKey): CheckpointReco
        WHERE run_id = $run_id AND flow = $flow AND card = $card AND station = $station AND attempt = $attempt`,
     )
     .get({
-      $run_id: runId,
+      $run_id: key.run,
       $flow: key.flow,
       $card: key.card,
       $station: key.station,
@@ -394,7 +391,6 @@ export function readLatestCheckpoint(
   db: Database,
   key: Omit<CheckpointKey, 'attempt'>,
 ): CheckpointRecord | null {
-  const runId = key.run ?? defaultRunId();
   const row = db
     .prepare(
       `SELECT binding_stamp, output_json
@@ -404,7 +400,7 @@ export function readLatestCheckpoint(
        LIMIT 1`,
     )
     .get({
-      $run_id: runId,
+      $run_id: key.run,
       $flow: key.flow,
       $card: key.card,
       $station: key.station,
@@ -425,12 +421,11 @@ export function readLatestCheckpoint(
  * cascadeInvalidation identifies downstream stations that must re-run.
  */
 export function invalidateCheckpoint(db: Database, key: CheckpointKey): void {
-  const runId = key.run ?? defaultRunId();
   db.prepare(
     `DELETE FROM checkpoints
      WHERE run_id = $run_id AND flow = $flow AND card = $card AND station = $station AND attempt = $attempt`,
   ).run({
-    $run_id: runId,
+    $run_id: key.run,
     $flow: key.flow,
     $card: key.card,
     $station: key.station,
@@ -535,12 +530,11 @@ export function cascadeInvalidation(graph: FlowGraph, seeds: string[]): string[]
  *   caller must not attempt to write the same intent twice.
  */
 export function writePendingIntent(db: Database, intent: OutboxIntent): void {
-  const runId = intent.run ?? defaultRunId();
   db.prepare(
     `INSERT INTO outbox (run_id, idempotency_key, payload_json, created_at)
      VALUES ($run_id, $key, $payload, unixepoch())`,
   ).run({
-    $run_id: runId,
+    $run_id: intent.run,
     $key: intent.idempotencyKey,
     $payload: JSON.stringify(intent),
   });
@@ -551,18 +545,17 @@ export function writePendingIntent(db: Database, intent: OutboxIntent): void {
  *
  * Sets delivered_at to the current epoch-seconds timestamp.
  */
-export function commitIntent(db: Database, idempotencyKey: string, run?: string): void {
-  const runId = run ?? defaultRunId();
+export function commitIntent(db: Database, idempotencyKey: string, run: string): void {
   const result = db
     .prepare(
       `UPDATE outbox SET delivered_at = unixepoch()
        WHERE run_id = $run_id AND idempotency_key = $key`,
     )
-    .run({ $run_id: runId, $key: idempotencyKey });
+    .run({ $run_id: run, $key: idempotencyKey });
 
   if (result.changes === 0) {
     throw new Error(
-      `commitIntent: no outbox row found for run '${runId}' idempotency_key '${idempotencyKey}'`,
+      `commitIntent: no outbox row found for run '${run}' idempotency_key '${idempotencyKey}'`,
     );
   }
 }
@@ -584,13 +577,12 @@ export function commitIntent(db: Database, idempotencyKey: string, run?: string)
  * @returns true if a pending row was removed, false if no pending row existed
  *   (already committed, or never written).
  */
-export function discardIntent(db: Database, idempotencyKey: string, run?: string): boolean {
-  const runId = run ?? defaultRunId();
+export function discardIntent(db: Database, idempotencyKey: string, run: string): boolean {
   const result = db
     .prepare(
       `DELETE FROM outbox WHERE run_id = $run_id AND idempotency_key = $key AND delivered_at IS NULL`,
     )
-    .run({ $run_id: runId, $key: idempotencyKey });
+    .run({ $run_id: run, $key: idempotencyKey });
   return result.changes > 0;
 }
 
@@ -601,13 +593,12 @@ export function discardIntent(db: Database, idempotencyKey: string, run?: string
  * - 'pending'   — row exists, delivered_at IS NULL (may or may not have fired)
  * - 'committed' — row exists, delivered_at IS NOT NULL (confirmed landed)
  */
-export function getIntentStatus(db: Database, idempotencyKey: string, run?: string): OutboxStatus {
-  const runId = run ?? defaultRunId();
+export function getIntentStatus(db: Database, idempotencyKey: string, run: string): OutboxStatus {
   const row = db
     .prepare(
       `SELECT delivered_at FROM outbox WHERE run_id = $run_id AND idempotency_key = $key`,
     )
-    .get({ $run_id: runId, $key: idempotencyKey }) as { delivered_at: number | null } | undefined;
+    .get({ $run_id: run, $key: idempotencyKey }) as { delivered_at: number | null } | undefined;
 
   if (!row) return 'none';
   return row.delivered_at === null ? 'pending' : 'committed';
@@ -626,14 +617,13 @@ export function getIntentStatus(db: Database, idempotencyKey: string, run?: stri
 export function getPendingIntentPayload(
   db: Database,
   idempotencyKey: string,
-  run?: string,
+  run: string,
 ): Record<string, unknown> | null {
-  const runId = run ?? defaultRunId();
   const row = db
     .prepare(
       `SELECT payload_json, delivered_at FROM outbox WHERE run_id = $run_id AND idempotency_key = $key`,
     )
-    .get({ $run_id: runId, $key: idempotencyKey }) as OutboxRow | undefined;
+    .get({ $run_id: run, $key: idempotencyKey }) as OutboxRow | undefined;
 
   if (!row || row.delivered_at !== null) return null;
 
@@ -665,15 +655,14 @@ export function getPendingIntentPayload(
 export function reconcileOnResume(
   db: Database,
   idempotencyKey: string,
+  run: string,
   reconciler?: Reconciler,
-  run?: string,
 ): OutboxReconcile {
-  const runId = run ?? defaultRunId();
   const row = db
     .prepare(
       `SELECT payload_json, delivered_at FROM outbox WHERE run_id = $run_id AND idempotency_key = $key`,
     )
-    .get({ $run_id: runId, $key: idempotencyKey }) as OutboxRow | undefined;
+    .get({ $run_id: run, $key: idempotencyKey }) as OutboxRow | undefined;
 
   // No prior record → safe to execute the effect for the first time.
   if (!row) {

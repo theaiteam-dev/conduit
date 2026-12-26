@@ -2685,7 +2685,7 @@ function escalatePendingOutboxIntents(db: ConduitDB, io: CliIO, runId: string): 
   let count = 0;
   for (const row of rows) {
     // Fail-closed reconciliation — no reconciler → escalate_hold (never fire).
-    const decision = reconcileOnResume(stateDb, row.idempotency_key);
+    const decision = reconcileOnResume(stateDb, row.idempotency_key, runId);
     if (decision.action === 'skip') continue; // already landed/committed — nothing to do.
 
     let cardId: string | null = null;
