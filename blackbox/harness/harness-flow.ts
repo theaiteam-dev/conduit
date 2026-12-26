@@ -111,6 +111,8 @@ export interface HarnessFlowOptions<R = FakeClaudeRole> {
   roles: R[] | ((ctx: { scratchDir: string }) => R[]);
   /** The agent CLI stand-in. Default: FAKE_CLAUDE_STUB. */
   stub?: HarnessStub;
+  /** Flags for the Bun that runs `conduit`, before the script. The kernel starts in `root`. */
+  bunArgs?: string[];
   /** Extra kernel env, e.g. `CONDUIT_HARNESS_CLAUDE_HEADLESS_MODEL`. */
   env?: Record<string, string>;
   /**
@@ -351,7 +353,7 @@ export function startHarnessFlow<R = FakeClaudeRole>(opts: HarnessFlowOptions<R>
   const live = new Set<ReturnType<typeof Bun.spawn>>();
 
   async function conduit(args: string[], o?: { timeoutMs?: number }): Promise<CliResult> {
-    const proc = Bun.spawn([process.execPath, CONDUIT_ENTRY, ...args], {
+    const proc = Bun.spawn([process.execPath, ...(opts.bunArgs ?? []), CONDUIT_ENTRY, ...args], {
       env,
       cwd: root,
       stdout: "pipe",

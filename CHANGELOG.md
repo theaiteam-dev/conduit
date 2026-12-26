@@ -11,6 +11,40 @@ historical context, not public releases or public repository history.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Before upgrading**, run `conduit explain <flow.yaml>` with the new binary
+  for each flow. Unknown keys and incomplete checks now fail at load
+  ([#218](https://github.com/theaiteam-dev/conduit/issues/218)).
+  - Correct an unknown `output_schema` type, such as `strng` or `integer`
+    (`INVALID_OUTPUT_SCHEMA`, #228). Before, the flow loaded, and the station
+    failed when an answer had the field.
+  - Correct misspellings, move maker timeouts to `worker.timeout_seconds`
+    and expand YAML merge keys (`<<`) explicitly. Each `image_inputs` entry
+    now accepts only `path`. Remove extra fields such as `detail`.
+  - Remove unused keys copied from older examples, including station-level
+    `materialize` and `adapter`, and top-level `output` with `tag_assets`.
+    Use a gate before expensive work and format exports in the assembly worker.
+  - Omit empty `check:` blocks. A gate needs a critic and `on_reject`, a rank
+    check needs one source, and every critic needs `prompt_file`. Use mappings
+    for `worker.params` and `check.critic.params`. Only model gate critics
+    accept `params` and `timeout_ms`. Only harness gate critics accept
+    `timeout_seconds`. Remove both timeout keys from rank critics.
+  - Use positive finite budget limits and YAML booleans for `effectful` and
+    `defaults.enforce_owned_paths`. Only `findings_hash` is supported for
+    `progress_signal`, and `deny_shell_metachars` must be true if set.
+    `network_egress: deny` warns that denial is still unenforced (#173).
+- A flow with an unsafe argument now fails at load. Before, the run stopped
+  when the station started, after every station before it had run
+  ([#229](https://github.com/theaiteam-dev/conduit/issues/229)).
+  - A deterministic station's `command` and `args` may contain only letters,
+    digits and `_ . / : = @ , + -`. `UNSAFE_COMMAND_ARG` names the station, the
+    argument and the characters for every bad entry. The check at the spawn
+    remains, and its message now names them too.
+  - `args` must be a list of strings. Put numbers, booleans and nulls in
+    quotes: `args: ["--threads", "5"]`. These flows ran before, with the value
+    YAML parsed (`1.50` became `1.5`). They now fail with `INVALID_COMMAND_ARG`.
+
 ### Deprecated
 
 - A list or `null` in an `output_schema` field declared `type: object`
@@ -28,6 +62,34 @@ historical context, not public releases or public repository history.
 
   `items` is optional. Older versions refuse `type: array`, so change a flow
   after the upgrade.
+
+### Security
+
+- The engine no longer lets Bun load `.env` files by itself. Bun reads `.env`,
+  `.env.local` and similar files from the folder it starts in, and deterministic
+  stations receive the engine's environment, so values from a file that belongs
+  to another program could reach the commands of a flow.
+- The engine no longer lets Bun load a `bunfig.toml` from the folder it starts
+  in. Such a file can make Bun run code, and a station may be able to write
+  there. `conduit watch` no longer takes settings from a `tsconfig.json` there
+  either.
+
+  The images now start the engine with `bun --no-env-file --config=/dev/null`,
+  and the engine starts all its own processes that way: workers, runs and
+  resumes of the listener, subflow children and helpers.
+
+  What to do:
+  - If you start the engine with your own command, script or service file, add
+    `--no-env-file --config=/dev/null` before `src/cli/main.ts`, or set
+    `BUN_OPTIONS="--no-env-file --config=/dev/null"` in its environment.
+  - If you relied on a `.env` file being found, name it: `--env-file=<file>`. This
+    includes a file mounted at `/app/.env` in a container; use `docker run
+    --env-file` there.
+  - Run `conduit doctor`. Its new `start-folder` line warns when your Bun version
+    accepts a flag but ignores it.
+
+  See [Files Bun reads at start, and what a station
+  receives](./docs/installation.md#files-bun-reads-at-start-and-what-a-station-receives).
 
 ### Added
 
@@ -216,41 +278,10 @@ historical context, not public releases or public repository history.
   Arguments, exit codes and `docker run --init` work as before, and images
   built by `conduit build` inherit it once they are rebuilt. A container that
   sets its own entrypoint does not get the init. End its script with
-  `exec tini -s -- bun src/cli/main.ts "$@"`.
-- A flow with an unsafe argument now fails at load. Before, the run stopped
-  when the station started, after every station before it had run
-  ([#229](https://github.com/theaiteam-dev/conduit/issues/229)).
-  - A deterministic station's `command` and `args` may contain only letters,
-    digits and `_ . / : = @ , + -`. `UNSAFE_COMMAND_ARG` names the station, the
-    argument and the characters for every bad entry. The check at the spawn
-    remains, and its message now names them too.
-  - `args` must be a list of strings. Put numbers, booleans and nulls in
-    quotes: `args: ["--threads", "5"]`. These flows ran before, with the value
-    YAML parsed (`1.50` became `1.5`). They now fail with `INVALID_COMMAND_ARG`.
+  `exec tini -s -- bun --no-env-file --config=/dev/null src/cli/main.ts "$@"`.
 - An `output_schema` field declared `type: number` refuses a number that is too
   large to represent, such as `1e999`. Before, the station accepted it and a
   transform wrote `null` to its output file (#228).
-- **Before upgrading**, run `conduit explain <flow.yaml>` with the new binary
-  for each flow. Unknown keys and incomplete checks now fail at load
-  ([#218](https://github.com/theaiteam-dev/conduit/issues/218)).
-  - Correct an unknown `output_schema` type, such as `strng` or `integer`
-    (`INVALID_OUTPUT_SCHEMA`, #228). Before, the flow loaded, and the station
-    failed when an answer had the field.
-  - Correct misspellings, move maker timeouts to `worker.timeout_seconds`
-    and expand YAML merge keys (`<<`) explicitly. Each `image_inputs` entry
-    now accepts only `path`. Remove extra fields such as `detail`.
-  - Remove unused keys copied from older examples, including station-level
-    `materialize` and `adapter`, and top-level `output` with `tag_assets`.
-    Use a gate before expensive work and format exports in the assembly worker.
-  - Omit empty `check:` blocks. A gate needs a critic and `on_reject`, a rank
-    check needs one source, and every critic needs `prompt_file`. Use mappings
-    for `worker.params` and `check.critic.params`. Only model gate critics
-    accept `params` and `timeout_ms`. Only harness gate critics accept
-    `timeout_seconds`. Remove both timeout keys from rank critics.
-  - Use positive finite budget limits and YAML booleans for `effectful` and
-    `defaults.enforce_owned_paths`. Only `findings_hash` is supported for
-    `progress_signal`, and `deny_shell_metachars` must be true if set.
-    `network_egress: deny` warns that denial is still unenforced (#173).
 
 ### Fixed
 

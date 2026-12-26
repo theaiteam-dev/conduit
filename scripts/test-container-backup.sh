@@ -93,7 +93,7 @@ start_listener() {
     sleep 0.2
   done
 }
-conduit() { docker exec --user conduit "$container" bun src/cli/main.ts "$@"; }
+conduit() { docker exec --user conduit "$container" bun --no-env-file --config=/dev/null src/cli/main.ts "$@"; }
 # conduit with the capabilities of the engine, as docs/backup.md says for run_as.
 entry() { docker exec --user root "$container" conduit-entry "$@"; }
 # expect <exit code> <text in the output> <command>...
@@ -136,7 +136,7 @@ docker exec --user conduit "$container" bun -e '
     .run("probe", "wake", "[\"7\"]", process.argv[1]);' "$id"
 owners >"$scratch/owners"
 
-expect 1 'run the backup as the user that runs the engine' docker exec --user root "$container" bun src/cli/main.ts backup /backup/conduit
+expect 1 'run the backup as the user that runs the engine' docker exec --user root "$container" bun --no-env-file --config=/dev/null src/cli/main.ts backup /backup/conduit
 expect 1 "name a folder inside it, such as '/backup/conduit'" conduit backup /backup
 # The mount table writes the space as \040.
 expect 1 "name a folder inside it, such as '/with space/conduit'" conduit backup '/with space'

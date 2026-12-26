@@ -47,12 +47,12 @@ export CONDUIT_STATE_DB="$CONDUIT_EXAMPLE_DIR/conduit.sqlite"
 export CONDUIT_JOURNAL_DB="$CONDUIT_EXAMPLE_DIR/conduit.journal.sqlite"
 export CONDUIT_PROJECT_ROOT="$PWD/examples/tiktok-shoppable-ideas"
 
-bun run src/cli/main.ts doctor examples/tiktok-shoppable-ideas/flow.yaml
-bun run src/cli/main.ts run examples/tiktok-shoppable-ideas/flow.yaml \
+bun --no-env-file --config=/dev/null src/cli/main.ts doctor examples/tiktok-shoppable-ideas/flow.yaml
+bun --no-env-file --config=/dev/null src/cli/main.ts run examples/tiktok-shoppable-ideas/flow.yaml \
   --input examples/tiktok-shoppable-ideas/request.example.json --run-id marketing-demo
 
-bun run src/cli/main.ts run status --run marketing-demo
-bun run src/cli/main.ts journal inspect entry-marketing-demo --run marketing-demo
+bun --no-env-file --config=/dev/null src/cli/main.ts run status --run marketing-demo
+bun --no-env-file --config=/dev/null src/cli/main.ts journal inspect entry-marketing-demo --run marketing-demo
 ```
 
 The entry step seeds `request.json` and fetches `context.json`. The maker writes
@@ -65,7 +65,7 @@ can finish with rejected work; inspect its status and journal before treating
 To resume an interrupted run with the same environment and state:
 
 ```bash
-bun run src/cli/main.ts resume examples/tiktok-shoppable-ideas/flow.yaml --run marketing-demo
+bun --no-env-file --config=/dev/null src/cli/main.ts resume examples/tiktok-shoppable-ideas/flow.yaml --run marketing-demo
 ```
 
 Use a fresh state directory and run ID for an independent experiment. The example

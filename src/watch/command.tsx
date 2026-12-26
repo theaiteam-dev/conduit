@@ -1,3 +1,4 @@
+/** @jsxRuntime automatic @jsxImportSource @opentui/react */
 /**
  * `conduit watch` (issue #89): open the run's DBs read-only, follow the
  * journal, and render the War Room in the terminal until the user quits.

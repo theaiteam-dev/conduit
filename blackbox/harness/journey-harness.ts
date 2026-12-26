@@ -948,7 +948,8 @@ class SpawnObserver {
       if (this.seen.has(pid)) continue;
       const args = readCmdline(pid);
       if (args.length === 0) continue;
-      const subcommand = args[2];
+      // Bun's own flags stand between the binary and the script.
+      const subcommand = args[args.indexOf(CONDUIT_ENTRY) + 1];
       if (subcommand !== "run" && subcommand !== "resume") continue;
       this.seen.set(pid, { pid, args, subcommand, startedAt: Date.now(), exitCode: null });
     }
@@ -1034,6 +1035,8 @@ export async function startJourneyHarness(opts?: {
   shutdownGraceSeconds?: number;
   /** Serve from an engine manifest with this YAML under `settings:` (#220). It is `engine.yaml`, beside the HTTP anchor flow. */
   manifestSettings?: string;
+  /** Flags for the Bun that runs the listener. With them it starts in the folder above `projectRoot`, not in this checkout. */
+  bunArgs?: string[];
   /** Extra env for the listener and `runConduit`. */
   env?: Record<string, string>;
 }): Promise<Harness> {
@@ -1122,11 +1125,11 @@ settings: ${opts?.manifestSettings ?? "{}"}
 
   const spawnListener = () => {
     const flows = useManifest ? ["--manifest", manifest] : ["--flows", listenFlows];
-    const args = [process.execPath, CONDUIT_ENTRY, "listen", ...flows, "--port", String(listenerPort)];
+    const args = [process.execPath, ...(opts?.bunArgs ?? []), CONDUIT_ENTRY, "listen", ...flows, "--port", String(listenerPort)];
     if (opts?.listenerCgroup) {
       args.unshift("/bin/sh", "-ec", 'echo $$ > "$1/cgroup.procs"; shift; exec "$@"', "listener", opts.listenerCgroup());
     }
-    return Bun.spawn(args, { env, stdout: "pipe", stderr: "pipe", detached: graceful });
+    return Bun.spawn(args, { env, ...(opts?.bunArgs && { cwd: ws.root }), stdout: "pipe", stderr: "pipe", detached: graceful });
   };
   let listenerProc = spawnListener();
 

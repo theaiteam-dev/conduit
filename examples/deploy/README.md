@@ -48,7 +48,7 @@ curl -H 'content-type: application/json' -H 'x-delivery: first' \
   -H "X-Hub-Signature-256: sha256=$signature" -d "$body" http://127.0.0.1:8080/example
 ```
 
-The answer has the run's id. `docker compose exec listener bun src/cli/main.ts run status
+The answer has the run's id. `docker compose exec listener bun --no-env-file --config=/dev/null src/cli/main.ts run status
 --run <id>` shows it, and the run keeps the event as `received.json` below `/project`.
 
 - **Networks.** The listener is only on `inside`, which has no route out and no address

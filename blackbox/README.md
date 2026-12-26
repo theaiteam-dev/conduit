@@ -24,6 +24,13 @@ user or CI consumer actually sees, not internal implementation details.
   during a run with `--concurrency 2` and checks that the workers still run the
   flow from run start. It also checks that `conduit resume` uses the current
   file (#240).
+- `start-folder.test.ts` plants `.env`, `.env.local` and a `bunfig.toml` with a
+  `preload` script in the folder the kernel starts in. With the documented start
+  command, no value reaches a station and the script runs in no process: at
+  `--concurrency` 1 or 2, in a subflow child, in a run of the listener and in the
+  resume after a reply, also when a station writes the `bunfig.toml` during the
+  run. A file named with `--env-file` reaches every station. It runs in the
+  `blackbox` job with the rest of the directory.
 - `run-settings.test.ts` runs one flow file with values from `--set`, the
   environment, the engine manifest and the defaults (#220): bad values start
   nothing, a resume and a listener restart keep the values a run started with,

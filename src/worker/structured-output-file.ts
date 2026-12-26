@@ -4,6 +4,7 @@ import {
   type BigIntStats,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { bunCommand } from './bun-process';
 import { callRunAsHelper, readRunAsOutput, type RunAsSpec } from './run-as';
 
 type Identity = Pick<BigIntStats, 'dev' | 'ino'>;
@@ -48,10 +49,10 @@ export function publishOutputFile(
   // The login may be the only writer of a parent it created. Give the helper
   // only the approved destination and bytes, never the engine's credentials.
   checkGate();
-  const result = callRunAsHelper(runAs, [
-    process.execPath, import.meta.path, root, String(originalRoot.dev), String(originalRoot.ino), destination,
+  const result = callRunAsHelper(runAs, bunCommand(import.meta.path, [
+    root, String(originalRoot.dev), String(originalRoot.ino), destination,
     ...(mode !== undefined ? [mode.toString(8)] : []),
-  ], bytes, { env: { BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' } });
+  ]), bytes, { env: { BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' } });
   if (result.status !== 0) throw new Error(`run_as publication failed: ${result.stderr.slice(0, 500)}`);
   checkGate();
   // A successful exit from a different login is not proof of the result.

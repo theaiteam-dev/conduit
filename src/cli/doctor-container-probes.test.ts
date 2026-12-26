@@ -64,6 +64,7 @@ import {
   buildFlowPrereqsProbe,
   buildModelEndpointProbe,
   buildProcessContainmentProbe,
+  buildStartFolderProbe,
   buildWriteConfinementProbe,
   buildRunAsProbe,
   flowRunAsUsers,
@@ -515,6 +516,32 @@ describe('buildProcessContainmentProbe — containment mechanism (issue #77)', (
     const result = await probe.check();
     expect(result.ok).toBe(true);
     expect(result.detail).toStartWith('warning: process group only (cannot create a cgroup under /sys/fs/cgroup (EROFS))');
+  });
+});
+
+describe('buildStartFolderProbe: which files Bun reads from the folder it starts in', () => {
+  const detail = async (check: Parameters<typeof buildStartFolderProbe>[0]) => {
+    const result = await buildStartFolderProbe(check).check();
+    expect(result.ok).toBe(true);
+    return result.detail;
+  };
+
+  it('passes, and warns when a file is read or nothing could be checked', async () => {
+    expect(await detail(async () => ({ read: [] }))).not.toContain('warning');
+    // An older Bun: the start command is exposed, the engine's own processes are not.
+    expect(await detail(async (flags) => ({ read: flags.includes('--env-file=/dev/null') ? [] : ['.env'] })))
+      .toMatch(/^warning: Bun .* reads \.env from .* Add --env-file=\/dev\/null to that command/);
+    expect(await detail(async () => ({ read: ['.env', 'bunfig.toml'] }))).toMatch(/^warning: Bun .* reads \.env and bunfig\.toml .*own processes too/);
+    expect(await detail(async () => ({ error: 'EROFS' }))).toMatch(/^warning: could not check .*EROFS$/);
+  });
+
+  it('is part of doctor, and not of the checks before a run', async () => {
+    const probe = { name: 'only-doctor', check: () => ({ ok: true }) };
+    await main(['doctor'], { ...makeDeps(), doctorProbes: [probe] });
+    expect(io.lines.join('\n')).toContain('only-doctor: ok');
+    io.lines.length = 0;
+    await main(['run', writeTempFlow(MINIMAL_FLOW_YAML), '--input-inline', '{}'], { ...makeDeps(), doctorProbes: [probe] });
+    expect(io.lines.join('\n')).not.toContain('only-doctor');
   });
 });
 

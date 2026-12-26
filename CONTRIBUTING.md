@@ -20,7 +20,8 @@ bun run typecheck
 one file, or to use one of bun's own flags, call `bun test <file>` directly.
 
 Copy `.env.example` to `.env` only when a test or example needs a real model
-gateway. Never commit credentials, runtime databases, journals, or generated
+gateway, and pass it to the engine by name: `bun --no-env-file --config=/dev/null --env-file=.env
+src/cli/main.ts ...`. Never commit credentials, runtime databases, journals, or generated
 flow artifacts.
 
 Optionally, enable the documentation hook. Some documents in this repo are

@@ -1,3 +1,4 @@
+/** @jsxRuntime automatic @jsxImportSource @opentui/react */
 /**
  * `conduit watch` screen, rendered with @opentui/react (issue #89).
  *

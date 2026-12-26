@@ -66,6 +66,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { unpackSessionStream } from './session-stream';
+import { bunCommand } from './bun-process';
 import {
   callRunAsHelper, ensureRunAsOwnedDirs, fchmodKeepingSetgid, removeRunAsOwnedTree, resolveRunAsByUid, RUN_AS_FAILED_CODE,
   type RunAsResolution, type RunAsSpec,
@@ -487,7 +488,7 @@ export function ensureRunAsSessionSlot(dir: string, spec: RunAsSpec): string {
 function runHelper(
   dir: string, spec: RunAsSpec, args: readonly string[], options: { stdoutFd?: number; timeoutMs?: number } = {},
 ): { status: number | null; stderr: string } {
-  return callRunAsHelper(spec, [process.execPath, HELPER_SCRIPT, ...args], undefined, {
+  return callRunAsHelper(spec, bunCommand(HELPER_SCRIPT, args), undefined, {
     ...options,
     cwd: runAsSessionParent(dir),
     // The helper is small; a transpiler cache would be written under the login's HOME.

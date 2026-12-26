@@ -99,4 +99,4 @@ USER conduit
 # forwards signals to the kernel and exits with the kernel's exit code. `-s`
 # makes it reap orphans, and print no warning, when it is not PID 1, as under
 # `docker run --init`.
-ENTRYPOINT ["/usr/local/bin/tini", "-s", "--", "bun", "src/cli/main.ts"]
+ENTRYPOINT ["/usr/local/bin/tini", "-s", "--", "bun", "--no-env-file", "--config=/dev/null", "src/cli/main.ts"]

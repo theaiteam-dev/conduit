@@ -508,7 +508,7 @@ sig = "d700190944be8d82"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "3d14d43617427968"
+sig = "fdc40026153cb32c"
 
 [[bindings]]
 doc = "docs/installation.md"
