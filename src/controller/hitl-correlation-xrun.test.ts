@@ -59,8 +59,8 @@ test('two runs with identical card/station/attempt each post their ask (no cross
   // The ids MUST differ now — that disjointness is the whole fix.
   expect(corrA).not.toBe(corrB);
 
-  const a = await egressSend(db, transport, { channel: 'C1', text: 'ASK from run A', idempotencyKey: corrA, correlationId: corrA });
-  const b = await egressSend(db, transport, { channel: 'C1', text: 'ASK from run B', idempotencyKey: corrB, correlationId: corrB });
+  const a = await egressSend(db, transport, { runId: 'default', channel: 'C1', text: 'ASK from run A', idempotencyKey: corrA, correlationId: corrA });
+  const b = await egressSend(db, transport, { runId: 'default', channel: 'C1', text: 'ASK from run B', idempotencyKey: corrB, correlationId: corrB });
 
   expect(a.posted).toBe(true);
   expect(b.posted).toBe(true); // before the fix run B silently skipped

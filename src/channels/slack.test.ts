@@ -279,7 +279,7 @@ describe('production SlackTransport — drop-in behind egressSend (AC4)', () => 
     // Compile-time conformance: the factory output satisfies the existing interface.
     const transport: SlackTransport = createSlackTransport({ botToken: BOT_TOKEN, fetchImpl });
 
-    const result = await egressSend(db, transport, {
+    const result = await egressSend(db, transport, { runId: 'default',
       channel: '#content',
       text: 'delivery: final.zip',
       idempotencyKey: 'send-1',
@@ -289,14 +289,14 @@ describe('production SlackTransport — drop-in behind egressSend (AC4)', () => 
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url).toContain('chat.postMessage');
     // The outbox-guarded path committed the intent (resume would not re-post).
-    expect(getIntentStatus(db.getStateDb(), 'send-1')).toBe('committed');
+    expect(getIntentStatus(db.getStateDb(), 'send-1', 'default')).toBe('committed');
   });
 
   it('does not leak the bot token into the journaled outbox payload', async () => {
     const { fetchImpl } = makeFetch({ body: { ok: true, ts: SLACK_OK_TS } });
     const transport = createSlackTransport({ botToken: BOT_TOKEN, fetchImpl });
 
-    await egressSend(db, transport, {
+    await egressSend(db, transport, { runId: 'default',
       channel: '#content',
       text: 'delivery: final.zip',
       idempotencyKey: 'send-1',

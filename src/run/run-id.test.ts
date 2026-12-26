@@ -1,17 +1,16 @@
 /**
- * WI-475 — Run id validation and stable default.
+ * WI-475 — Run id validation.
  *
  * `validateRunId` accepts a caller-supplied run id only if it is within a safe,
  * bounded charset ([A-Za-z0-9_-], length 1..=128) and fails CLOSED (throws) on
  * anything else — path separators, whitespace, SQL metacharacters, control
- * characters, empty, or over-length. `defaultRunId` supplies one stable constant
- * id for back-compat single-run usage, and that default is itself a legal id.
+ * characters, empty, or over-length.
  *
  * Pure string logic, no DB. Mirrors the fail-closed discipline pinned in
  * src/cli/main-sql-injection.test.ts.
  */
 import { describe, it, expect } from 'bun:test';
-import { validateRunId, defaultRunId } from './run-id';
+import { validateRunId } from './run-id';
 
 describe('validateRunId — valid ids', () => {
   it('returns the normalized id for a valid mixed id (alphanumerics, dash, underscore)', () => {
@@ -72,24 +71,5 @@ describe('validateRunId — length and emptiness bounds', () => {
   it('throws for an id exceeding the maximum length bound (129)', () => {
     const overBound = 'a'.repeat(129);
     expect(() => validateRunId(overBound)).toThrow();
-  });
-});
-
-describe('defaultRunId — stable back-compat constant', () => {
-  it('returns the same value on every call', () => {
-    const first = defaultRunId();
-    const second = defaultRunId();
-    const third = defaultRunId();
-    expect(second).toBe(first);
-    expect(third).toBe(first);
-  });
-
-  it('returns a non-empty string', () => {
-    expect(defaultRunId().length).toBeGreaterThan(0);
-  });
-
-  it('produces a default that is itself a legal id (round-trips through validateRunId)', () => {
-    const def = defaultRunId();
-    expect(validateRunId(def)).toBe(def);
   });
 });

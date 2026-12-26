@@ -274,7 +274,7 @@ describe('effectful deterministic station — outbox fire/commit on first run', 
     const row = outboxRow(db, idemKey('entry', 'emit'));
     expect(row).toBeDefined();
     expect(row!.delivered_at).not.toBeNull();
-    expect(getIntentStatus(db.getStateDb(), idemKey('entry', 'emit'))).toBe('committed');
+    expect(getIntentStatus(db.getStateDb(), idemKey('entry', 'emit'), 'default')).toBe('committed');
 
     // Card advanced to the terminal lane.
     expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('done');
@@ -291,7 +291,7 @@ describe('effectful deterministic station — committed intent on resume does NO
 
     // Simulate a prior run that already fired + committed this exact intent.
     const key = idemKey('entry', 'emit');
-    writePendingIntent(db.getStateDb(), {
+    writePendingIntent(db.getStateDb(), { run: 'default',
       flow: '1',
       card: 'entry',
       station: 'emit',
@@ -299,7 +299,7 @@ describe('effectful deterministic station — committed intent on resume does NO
       idempotencyKey: key,
       intent: { kind: 'deterministic', station: 'emit' },
     });
-    commitIntent(db.getStateDb(), key);
+    commitIntent(db.getStateDb(), key, 'default');
 
     const { adapter } = makeStubAdapter();
     const { io } = makeIO();
@@ -323,7 +323,7 @@ describe('effectful deterministic station — pending intent on resume escalates
     seedCard(db, { id: 'entry', lane: 'emit' });
 
     // Simulate a crash mid-effect: PENDING intent, never committed.
-    writePendingIntent(db.getStateDb(), {
+    writePendingIntent(db.getStateDb(), { run: 'default',
       flow: '1',
       card: 'entry',
       station: 'emit',
@@ -401,7 +401,7 @@ describe('effectful transform station — outbox fire/commit on first run', () =
     expect(row!.delivered_at).not.toBeNull();
 
     // Checkpoint written for (flow, card, station, attempt).
-    const checkpoint = readCheckpoint(db.getStateDb(), {
+    const checkpoint = readCheckpoint(db.getStateDb(), { run: 'default',
       flow: '1',
       card: 'entry',
       station: 'ideate',
@@ -433,13 +433,13 @@ describe('effectful transform station — committed intent on resume does NOT re
     };
     writeCheckpoint(
       db.getStateDb(),
-      { flow: '1', card: 'entry', station: 'ideate', attempt: 0 },
+      { run: 'default', flow: '1', card: 'entry', station: 'ideate', attempt: 0 },
       { stamp: 'prior-stamp', output: priorOutput },
     );
 
     // Pre-seed the committed outbox intent for the same key.
     const key = idemKey('entry', 'ideate');
-    writePendingIntent(db.getStateDb(), {
+    writePendingIntent(db.getStateDb(), { run: 'default',
       flow: '1',
       card: 'entry',
       station: 'ideate',
@@ -447,7 +447,7 @@ describe('effectful transform station — committed intent on resume does NOT re
       idempotencyKey: key,
       intent: { kind: 'transform', station: 'ideate', outputs: ['idea.json'] },
     });
-    commitIntent(db.getStateDb(), key);
+    commitIntent(db.getStateDb(), key, 'default');
 
     const { adapter, calls } = makeStubAdapter();
     const { io } = makeIO();
@@ -473,7 +473,7 @@ describe('effectful transform station — pending intent on resume escalates to 
     seedCard(db, { id: 'entry', lane: 'ideate', owned_paths: ['context.json', 'idea.json'] });
 
     // PENDING intent, never committed (crash mid-bill).
-    writePendingIntent(db.getStateDb(), {
+    writePendingIntent(db.getStateDb(), { run: 'default',
       flow: '1',
       card: 'entry',
       station: 'ideate',
@@ -508,7 +508,7 @@ describe('effectful transform station — committed intent but MISSING checkpoin
 
     // Committed outbox row but NO checkpoint — data inconsistency.
     const key = idemKey('entry', 'ideate');
-    writePendingIntent(db.getStateDb(), {
+    writePendingIntent(db.getStateDb(), { run: 'default',
       flow: '1',
       card: 'entry',
       station: 'ideate',
@@ -516,7 +516,7 @@ describe('effectful transform station — committed intent but MISSING checkpoin
       idempotencyKey: key,
       intent: { kind: 'transform', station: 'ideate', outputs: ['idea.json'] },
     });
-    commitIntent(db.getStateDb(), key);
+    commitIntent(db.getStateDb(), key, 'default');
     // Deliberately do NOT write a checkpoint.
 
     const { adapter, calls } = makeStubAdapter();
@@ -587,7 +587,7 @@ describe('pure transform station — outbox untouched; checkpoint skip-on-resume
     };
     writeCheckpoint(
       db.getStateDb(),
-      { flow: '1', card: 'entry', station: 'ideate', attempt: 0 },
+      { run: 'default', flow: '1', card: 'entry', station: 'ideate', attempt: 0 },
       { stamp: matchingStamp, output: priorOutput },
     );
 
@@ -617,7 +617,7 @@ describe('pure transform station — outbox untouched; checkpoint skip-on-resume
     };
     writeCheckpoint(
       db.getStateDb(),
-      { flow: '1', card: 'entry', station: 'ideate', attempt: 0 },
+      { run: 'default', flow: '1', card: 'entry', station: 'ideate', attempt: 0 },
       { stamp: 'stale-stamp-does-not-match', output: priorOutput },
     );
 

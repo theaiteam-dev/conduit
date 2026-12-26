@@ -654,7 +654,7 @@ describe('SlackTransport interface — uploadFile is optional (cross-item compat
     };
     expect(textOnly.uploadFile).toBeUndefined();
 
-    const result = await egressSend(db, textOnly, {
+    const result = await egressSend(db, textOnly, { runId: 'default',
       channel: '#content',
       text: 'text-only delivery notice',
       idempotencyKey: 'text-only-1',
@@ -662,7 +662,7 @@ describe('SlackTransport interface — uploadFile is optional (cross-item compat
 
     expect(result.posted).toBe(true);
     expect(posted).toEqual([{ channel: '#content', text: 'text-only delivery notice' }]);
-    expect(getIntentStatus(db.getStateDb(), 'text-only-1')).toBe('committed');
+    expect(getIntentStatus(db.getStateDb(), 'text-only-1', 'default')).toBe('committed');
   });
 });
 

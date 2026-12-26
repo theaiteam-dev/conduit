@@ -559,7 +559,7 @@ describe('harness output_scope: owned_dir — invalid owned dirs fail closed (is
 
     expect(walker.calls.length).toBe(0);
     expect(db.getCard(DEFAULT_RUN_ID, 'c1')?.lane).toBe('hold');
-    expect(getIntentStatus(db.getStateDb(), '1:c1:walk:0')).toBe('none');
+    expect(getIntentStatus(db.getStateDb(), '1:c1:walk:0', 'default')).toBe('none');
   });
 });
 

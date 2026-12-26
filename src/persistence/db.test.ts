@@ -1375,7 +1375,7 @@ const V5_SCHEMA_VERSION = 5;
 /** Helper: build a minimal v5 state-DB fixture on disk and close it. */
 function buildV5StateFixture(opts: {
   seedCards?: Array<{ id: string; lane: string; status: string }>;
-  seedOutbox?: Array<{ idempotency_key: string }>;
+  seedOutbox?: { idempotency_key: string; payload: object }[];
   seedStationOutputs?: Array<{ card_id: string; station: string; attempt: number; findings_hash: string }>;
   seedActiveWorkers?: Array<{ card_id: string; station: string; worker_id: string; lease_until: number }>;
 } = {}): void {
@@ -1452,8 +1452,8 @@ function buildV5StateFixture(opts: {
       .run({ $id: c.id, $lane: c.lane, $status: c.status });
   }
   for (const o of opts.seedOutbox ?? []) {
-    raw.prepare("INSERT INTO outbox (idempotency_key, payload_json) VALUES ($k, '{}')")
-      .run({ $k: o.idempotency_key });
+    raw.prepare('INSERT INTO outbox (idempotency_key, payload_json) VALUES ($k, $p)')
+      .run({ $k: o.idempotency_key, $p: JSON.stringify(o.payload) });
   }
   for (const s of opts.seedStationOutputs ?? []) {
     raw.prepare(
@@ -1948,7 +1948,8 @@ describe('WI-474 AC-6: v5→v6 migration backfills DEFAULT_RUN_ID with no data l
 
   it('pre-existing outbox rows are backfilled with DEFAULT_RUN_ID and row count is unchanged', () => {
     buildV5StateFixture({
-      seedOutbox: [{ idempotency_key: 'key-1' }, { idempotency_key: 'key-2' }],
+      seedCards: [{ id: 'c1', lane: 'done', status: 'complete' }],
+      seedOutbox: ['key-1', 'key-2'].map((key) => ({ idempotency_key: key, payload: { flow: '1', card: 'c1', station: 'ship', attempt: 0 } })),
     });
     db = openConduitDB({ stateDbPath, journalDbPath });
     closeConduit();

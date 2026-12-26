@@ -376,6 +376,30 @@ describe('conduit resume --run outbox escalation scoped to run (AC5)', () => {
     expect(cardB1?.status).not.toBe('held');
   });
 
+  // Issue #9: an intent can outlive its attempt, and named runs now have rows of their own.
+  it.each([
+    ['done', 'complete', 0],
+    ['scrap', 'scrapped', 0],
+    ['later', 'ready', 0],
+    ['only', 'ready', 1],
+    ['only', 'held', 1],
+  ] as const)('leaves a card in %s (%s, attempt %i) that is past the intent of attempt 0 where it is', async (lane, status, attempt) => {
+    seedRun('job-A');
+    db.insertCard({
+      run_id: 'job-A', id: 'card-A1', parent_id: null, lane, status, attempt, wave: 0, owned_paths: [], rework_count: 0,
+    });
+    writePendingIntent(db.getStateDb(), {
+      run: 'job-A', flow: 'minimal', card: 'card-A1', station: 'only', attempt: 0,
+      idempotencyKey: 'minimal:card-A1:only:0', intent: { kind: 'publish' },
+    });
+
+    await main(['resume', flowPath, '--run', 'job-A'], makeDeps());
+
+    expect(db.getCard('job-A', 'card-A1')).toMatchObject({ lane, status, attempt });
+    expect(io.errors.join('\n')).toContain(`is of an earlier step: the card stays in '${lane}'`);
+    expect(io.errors.join('\n')).not.toContain('escalated to hold');
+  });
+
   it('emits a pending outbox error on stderr when escalating job-A', async () => {
     seedRun('job-A');
     db.insertCard({

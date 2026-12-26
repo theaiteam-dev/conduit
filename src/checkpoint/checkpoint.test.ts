@@ -101,7 +101,6 @@ import type {
   FlowGraph,
   OutboxIntent,
 } from './checkpoint';
-import { defaultRunId } from '../run/run-id';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -129,7 +128,7 @@ function sampleOutput(payload: unknown = { foo: 'ok' }): StationOutput<unknown> 
   return { payload, findings_hash: 'fh-1', return_to: null, usage: { tokens: 15, cost: 0.0012 } };
 }
 
-const KEY: CheckpointKey = { flow: 'ref', card: 'card-1', station: 'render', attempt: 0 };
+const KEY: CheckpointKey = { run: 'default', flow: 'ref', card: 'card-1', station: 'render', attempt: 0 };
 
 // ===========================================================================
 // Binding stamp (SPEC §5) — deterministic + sensitive to each input.
@@ -390,13 +389,13 @@ describe('cascadeInvalidation (AC3)', () => {
       stamps[s.id] = computeBindingStamp({ ...STAMP_INPUTS, inputArtifactHashes: [s.id] });
       writeCheckpoint(
         db,
-        { flow: 'ref', card: 'card-1', station: s.id, attempt: 0 },
+        { run: 'default', flow: 'ref', card: 'card-1', station: s.id, attempt: 0 },
         { output: sampleOutput({ s: s.id }), stamp: stamps[s.id] },
       );
     }
 
     // draft's stamp no longer matches (model_id changed upstream).
-    const draftKey: CheckpointKey = { flow: 'ref', card: 'card-1', station: 'draft', attempt: 0 };
+    const draftKey: CheckpointKey = { run: 'default', flow: 'ref', card: 'card-1', station: 'draft', attempt: 0 };
     const draftNow = computeBindingStamp({
       ...STAMP_INPUTS,
       inputArtifactHashes: ['draft'],
@@ -406,16 +405,16 @@ describe('cascadeInvalidation (AC3)', () => {
 
     // Kernel cascades: invalidate every affected downstream checkpoint.
     for (const id of cascadeInvalidation(graph, ['draft'])) {
-      invalidateCheckpoint(db, { flow: 'ref', card: 'card-1', station: id, attempt: 0 });
+      invalidateCheckpoint(db, { run: 'default', flow: 'ref', card: 'card-1', station: id, attempt: 0 });
     }
 
     // Downstream stations must re-execute...
     for (const id of ['draft', 'gate', 'render', 'assemble']) {
-      const key: CheckpointKey = { flow: 'ref', card: 'card-1', station: id, attempt: 0 };
+      const key: CheckpointKey = { run: 'default', flow: 'ref', card: 'card-1', station: id, attempt: 0 };
       expect(decideResume(db, key, stamps[id]).action).toBe('reexecute');
     }
     // ...but the independent station still reuses its checkpoint (no re-bill).
-    const sideKey: CheckpointKey = { flow: 'ref', card: 'card-1', station: 'sideline', attempt: 0 };
+    const sideKey: CheckpointKey = { run: 'default', flow: 'ref', card: 'card-1', station: 'sideline', attempt: 0 };
     expect(decideResume(db, sideKey, stamps['sideline']).action).toBe('reuse');
   });
 });
@@ -426,6 +425,7 @@ describe('cascadeInvalidation (AC3)', () => {
 
 describe('outbox intent lifecycle (AC4)', () => {
   const intent: OutboxIntent = {
+    run: 'default',
     flow: 'ref',
     card: 'card-1',
     station: 'render',
@@ -435,13 +435,13 @@ describe('outbox intent lifecycle (AC4)', () => {
   };
 
   it('writes a pending intent before the side effect, then marks it committed on success', () => {
-    expect(getIntentStatus(db, intent.idempotencyKey)).toBe('none');
+    expect(getIntentStatus(db, intent.idempotencyKey, 'default')).toBe('none');
 
     writePendingIntent(db, intent);
-    expect(getIntentStatus(db, intent.idempotencyKey)).toBe('pending');
+    expect(getIntentStatus(db, intent.idempotencyKey, 'default')).toBe('pending');
 
-    commitIntent(db, intent.idempotencyKey);
-    expect(getIntentStatus(db, intent.idempotencyKey)).toBe('committed');
+    commitIntent(db, intent.idempotencyKey, 'default');
+    expect(getIntentStatus(db, intent.idempotencyKey, 'default')).toBe('committed');
   });
 
   it('rejects a duplicate idempotency_key (no double intent for the same effect)', () => {
@@ -453,35 +453,35 @@ describe('outbox intent lifecycle (AC4)', () => {
     // Amy gap #2 (REAL behavior gap): committing a key that was never written
     // as pending is a programming error — it must signal loudly, not silently
     // UPDATE zero rows. B.A. must make commitIntent throw when no row matches.
-    expect(() => commitIntent(db, 'ref:card-1:render:NOPE')).toThrow();
+    expect(() => commitIntent(db, 'ref:card-1:render:NOPE', 'default')).toThrow();
     // And it must not have phantom-created any committed row for that key.
-    expect(getIntentStatus(db, 'ref:card-1:render:NOPE')).toBe('none');
+    expect(getIntentStatus(db, 'ref:card-1:render:NOPE', 'default')).toBe('none');
   });
 
   // Code-review fix #1 — discardIntent abandons a PENDING intent whose effect
   // never landed (non-retryable scrap), so a future replay does not escalate.
   it('discards a pending intent so a replay reconciles to fire, not escalate_hold', () => {
     writePendingIntent(db, intent);
-    expect(getIntentStatus(db, intent.idempotencyKey)).toBe('pending');
+    expect(getIntentStatus(db, intent.idempotencyKey, 'default')).toBe('pending');
     // A leftover pending intent would make reconcileOnResume escalate_hold.
-    expect(reconcileOnResume(db, intent.idempotencyKey).action).toBe('escalate_hold');
+    expect(reconcileOnResume(db, intent.idempotencyKey, 'default').action).toBe('escalate_hold');
 
-    expect(discardIntent(db, intent.idempotencyKey)).toBe(true);
-    expect(getIntentStatus(db, intent.idempotencyKey)).toBe('none');
+    expect(discardIntent(db, intent.idempotencyKey, 'default')).toBe(true);
+    expect(getIntentStatus(db, intent.idempotencyKey, 'default')).toBe('none');
     // After discard the key is clean again — no dangling pending.
-    expect(reconcileOnResume(db, intent.idempotencyKey).action).toBe('fire');
+    expect(reconcileOnResume(db, intent.idempotencyKey, 'default').action).toBe('fire');
   });
 
   it('never removes a COMMITTED intent (a landed effect cannot be un-recorded)', () => {
     writePendingIntent(db, intent);
-    commitIntent(db, intent.idempotencyKey);
-    expect(discardIntent(db, intent.idempotencyKey)).toBe(false);
-    expect(getIntentStatus(db, intent.idempotencyKey)).toBe('committed');
+    commitIntent(db, intent.idempotencyKey, 'default');
+    expect(discardIntent(db, intent.idempotencyKey, 'default')).toBe(false);
+    expect(getIntentStatus(db, intent.idempotencyKey, 'default')).toBe('committed');
   });
 
   it('is a no-op returning false when no row exists', () => {
-    expect(discardIntent(db, 'ref:card-1:render:NEVER')).toBe(false);
-    expect(getIntentStatus(db, 'ref:card-1:render:NEVER')).toBe('none');
+    expect(discardIntent(db, 'ref:card-1:render:NEVER', 'default')).toBe(false);
+    expect(getIntentStatus(db, 'ref:card-1:render:NEVER', 'default')).toBe('none');
   });
 });
 
@@ -492,6 +492,7 @@ describe('outbox intent lifecycle (AC4)', () => {
 describe('reconcileOnResume (AC5)', () => {
   const key = 'ref:card-1:render:0';
   const baseIntent: OutboxIntent = {
+    run: 'default',
     flow: 'ref',
     card: 'card-1',
     station: 'render',
@@ -501,22 +502,22 @@ describe('reconcileOnResume (AC5)', () => {
   };
 
   it('fires when no intent was ever recorded (safe first execution)', () => {
-    expect(reconcileOnResume(db, key)).toEqual({ action: 'fire' });
+    expect(reconcileOnResume(db, key, 'default')).toEqual({ action: 'fire' });
   });
 
   it('skips a committed intent — the effect already landed, never re-fire', () => {
     writePendingIntent(db, baseIntent);
-    commitIntent(db, key);
-    expect(reconcileOnResume(db, key)).toEqual({ action: 'skip' });
+    commitIntent(db, key, 'default');
+    expect(reconcileOnResume(db, key, 'default')).toEqual({ action: 'skip' });
   });
 
   it('escalates a PENDING intent to hold when no reconciler is available — never blind-retries', () => {
     writePendingIntent(db, baseIntent);
 
-    const decision = reconcileOnResume(db, key);
+    const decision = reconcileOnResume(db, key, 'default');
     expect(decision).toEqual({ action: 'escalate_hold', intent: baseIntent.intent });
     // The effect must NOT have been re-fired or auto-committed.
-    expect(getIntentStatus(db, key)).toBe('pending');
+    expect(getIntentStatus(db, key, 'default')).toBe('pending');
   });
 
   it.each([
@@ -527,7 +528,7 @@ describe('reconcileOnResume (AC5)', () => {
     'reconciles a pending intent the reconciler reports as %s → %s',
     (_label, verdict, expectedAction) => {
       writePendingIntent(db, baseIntent);
-      const decision = reconcileOnResume(db, key, () => verdict);
+      const decision = reconcileOnResume(db, key, 'default', () => verdict);
       expect(decision.action).toBe(expectedAction);
     },
   );
@@ -535,7 +536,7 @@ describe('reconcileOnResume (AC5)', () => {
   it('never returns "fire" for a pending intent unless the reconciler confirms it did not land', () => {
     writePendingIntent(db, baseIntent);
     // No reconciler → must escalate, must NOT fire.
-    expect(reconcileOnResume(db, key).action).not.toBe('fire');
+    expect(reconcileOnResume(db, key, 'default').action).not.toBe('fire');
   });
 
   it('a "landed" reconcile returns skip WITHOUT persisting a commit, so a later reconciler-less resume escalates', () => {
@@ -544,16 +545,16 @@ describe('reconcileOnResume (AC5)', () => {
     writePendingIntent(db, baseIntent);
 
     // First resume: reconciler confirms the effect landed → skip.
-    expect(reconcileOnResume(db, key, () => 'landed')).toEqual({ action: 'skip' });
+    expect(reconcileOnResume(db, key, 'default', () => 'landed')).toEqual({ action: 'skip' });
     // ...but the row is NOT auto-committed — it remains pending.
-    expect(getIntentStatus(db, key)).toBe('pending');
+    expect(getIntentStatus(db, key, 'default')).toBe('pending');
 
     // A second resume with the same reconciler still resolves to skip.
-    expect(reconcileOnResume(db, key, () => 'landed')).toEqual({ action: 'skip' });
+    expect(reconcileOnResume(db, key, 'default', () => 'landed')).toEqual({ action: 'skip' });
 
     // A later resume WITHOUT a reconciler can no longer confirm the outcome,
     // so it escalates to hold rather than blind-firing the effect.
-    expect(reconcileOnResume(db, key)).toEqual({
+    expect(reconcileOnResume(db, key, 'default')).toEqual({
       action: 'escalate_hold',
       intent: baseIntent.intent,
     });
@@ -704,7 +705,7 @@ describe('WI-477 — outbox isolation per run', () => {
     writePendingIntent(db, intentA);
     writePendingIntent(db, intentB);
 
-    const decision = reconcileOnResume(db, KEY, undefined, RUN_A);
+    const decision = reconcileOnResume(db, KEY, RUN_A);
     expect(decision).toEqual({ action: 'escalate_hold', intent: intentA.intent });
 
     // Run B's intent at the same key is unaffected — still pending, not escalated/committed.
@@ -715,7 +716,7 @@ describe('WI-477 — outbox isolation per run', () => {
     writePendingIntent(db, intentA);
     writePendingIntent(db, intentB);
 
-    const decision = reconcileOnResume(db, KEY, undefined, RUN_B);
+    const decision = reconcileOnResume(db, KEY, RUN_B);
     expect(decision).toEqual({ action: 'escalate_hold', intent: intentB.intent });
   });
 
@@ -739,51 +740,5 @@ describe('WI-477 — outbox isolation per run', () => {
 
     expect(getIntentStatus(db, KEY, RUN_A)).toBe('none');
     expect(getIntentStatus(db, KEY, RUN_B)).toBe('pending');
-  });
-});
-
-// ===========================================================================
-// WI-477 — back-compat regression: single-run checkpoint AND outbox intent
-// both round-trip unchanged under the DEFAULT run id.
-// ===========================================================================
-
-describe('WI-477 — default-run back-compat', () => {
-  // A key/intent with NO run field — exactly what existing single-run callers
-  // pass. These must behave identically to the same key/intent written with an
-  // explicit run = defaultRunId().
-  it('a checkpoint written with no run round-trips and is readable under the explicit default run id', () => {
-    const noRunKey: CheckpointKey = { flow: 'ref', card: 'card-1', station: 'render', attempt: 0 };
-    const explicitDefaultKey: CheckpointKey = { ...noRunKey, run: defaultRunId() };
-    const output = sampleOutput({ legacy: true });
-    const stamp = computeBindingStamp(STAMP_INPUTS);
-
-    writeCheckpoint(db, noRunKey, { output, stamp });
-
-    // Implicit-default read returns the record unchanged.
-    expect(readCheckpoint(db, noRunKey)).toEqual({ output, stamp });
-    // ...and it is the SAME row as the explicit default run (no separate bucket).
-    expect(readCheckpoint(db, explicitDefaultKey)).toEqual({ output, stamp });
-  });
-
-  it('an outbox intent written with no run round-trips its full lifecycle under the default run id', () => {
-    const noRunIntent: OutboxIntent = {
-      flow: 'ref',
-      card: 'card-1',
-      station: 'render',
-      attempt: 0,
-      idempotencyKey: 'ref:card-1:render:0',
-      intent: { kind: 'publish', target: '#legacy' },
-    };
-
-    expect(getIntentStatus(db, noRunIntent.idempotencyKey)).toBe('none');
-
-    writePendingIntent(db, noRunIntent);
-    // Readable both implicitly (no run arg) and via the explicit default run id.
-    expect(getIntentStatus(db, noRunIntent.idempotencyKey)).toBe('pending');
-    expect(getIntentStatus(db, noRunIntent.idempotencyKey, defaultRunId())).toBe('pending');
-
-    commitIntent(db, noRunIntent.idempotencyKey);
-    expect(getIntentStatus(db, noRunIntent.idempotencyKey)).toBe('committed');
-    expect(reconcileOnResume(db, noRunIntent.idempotencyKey)).toEqual({ action: 'skip' });
   });
 });

@@ -172,18 +172,20 @@ When there is no manifest that can be read, `verify` prints only `path`, `ok` an
      const { Database } = require("bun:sqlite");
      const db = new Database("/data/conduit.sqlite");
      db.query("ATTACH ? AS old").run("/data/before-restore/conduit.sqlite");
-     const rows = db.query(`SELECT cards.run_id AS run, card, station, confirmed
-       FROM (SELECT run_id, payload_json->>"$.card" AS card, payload_json->>"$.station" AS station,
-               delivered_at IS NOT NULL AS confirmed
+     const rows = db.query(`SELECT COALESCE(cards.run_id, NULLIF(owner, "")) AS run, card, station, confirmed
+       FROM (SELECT NULLIF(run_id, "default") AS owner, payload_json->>"$.card" AS card,
+               payload_json->>"$.station" AS station, delivered_at IS NOT NULL AS confirmed
              FROM old.outbox
-             WHERE (run_id, idempotency_key) NOT IN (SELECT run_id, idempotency_key FROM main.outbox)) effect
-       LEFT JOIN old.cards ON cards.id = card AND effect.run_id IN (cards.run_id, "default")`).all();
+             WHERE (id, idempotency_key) NOT IN (SELECT id, idempotency_key FROM main.outbox)) effect
+       LEFT JOIN old.cards ON cards.id = card AND COALESCE(owner, "") IN (cards.run_id, "")`).all();
      console.table(rows);'
    ```
 
-   `confirmed` is 0 when the station started and the engine did not see it finish. When two
-   runs have a card with the same id, both are listed. An empty `run` means that the old
-   database no longer had the run, because it was deleted.
+   `confirmed` is 0 when the station started and the engine did not see it finish. An empty
+   `run` means that the old database no longer had the run, because it was deleted. Versions
+   before schema 21 [did not record which run acted](./installation.md#upgrading-to-schema-version-21).
+   For an effect from such a version, and for one of the run `default`, every run that has a
+   card with that id is listed. For a message to a channel, `card` is the channel.
 
    With the script in `effects.sh`, and before the listener starts:
 

@@ -404,8 +404,8 @@ export async function runReferenceFlow(opts: ReferenceRunOptions = {}): Promise<
       // Publish (effectful station) — via outbox for idempotency
       const publishKey = `publish:${childId}:0`;
 
-      if (getIntentStatus(stateDb, publishKey) !== 'committed') {
-        writePendingIntent(stateDb, {
+      if (getIntentStatus(stateDb, publishKey, 'default') !== 'committed') {
+        writePendingIntent(stateDb, { run: 'default',
           flow: 'reference-pipeline',
           card: childId,
           station: 'publish',
@@ -429,14 +429,14 @@ export async function runReferenceFlow(opts: ReferenceRunOptions = {}): Promise<
           db,
         });
 
-        commitIntent(stateDb, publishKey);
+        commitIntent(stateDb, publishKey, 'default');
         metrics.effectfulPostCount++;
       }
 
       // simulateResume: prove the outbox prevents a second effectful post.
       if (opts.simulateResume && i === 0) {
         // The key is already committed → this check returns 'committed' → no-op.
-        if (getIntentStatus(stateDb, publishKey) !== 'committed') {
+        if (getIntentStatus(stateDb, publishKey, 'default') !== 'committed') {
           // Would only reach here if the outbox was broken — should never happen.
           metrics.effectfulPostCount++;
         }
@@ -482,7 +482,7 @@ export async function runReferenceFlow(opts: ReferenceRunOptions = {}): Promise<
       if (rankDecision.action === 'await_selection') {
         metrics.hitlHoldPosted = true;
 
-        const { correlationId } = await postHitlHold(db, transport, {
+        const { correlationId } = await postHitlHold(db, transport, { runId: 'default',
           cardId: PARENT_ID,
           channel: EGRESS_CHANNEL,
           prompt: 'Select the best content variant',
@@ -522,7 +522,7 @@ export async function runReferenceFlow(opts: ReferenceRunOptions = {}): Promise<
       metrics.droppedChildren = fanInDecision.dropped;
 
       // Deliver the assembled artifact via egress (effectful — outbox-guarded)
-      await egressSend(db, transport, {
+      await egressSend(db, transport, { runId: 'default',
         channel: EGRESS_CHANNEL,
         text: 'DELIVERY: assembled artifact ready',
         idempotencyKey: 'delivery:reference:0',

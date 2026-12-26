@@ -18,7 +18,12 @@ sig = "953861f62cc26230"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/persistence/db.ts#SCHEMA_VERSION"
-sig = "ff7be4390947f89c"
+sig = "e0677fc9d435da82"
+
+[[bindings]]
+doc = "CLAUDE.md"
+target = "src/persistence/outbox-owners.ts#assignOutboxOwners"
+sig = "a9d768d83c5317ca"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -214,6 +219,11 @@ sig = "2cedf98b4189f448"
 doc = "SPEC.md"
 target = "src/law/contract.ts"
 sig = "fd885d49d7e797aa"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/persistence/outbox-owners.ts#assignOutboxOwners"
+sig = "a9d768d83c5317ca"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -498,7 +508,12 @@ sig = "d700190944be8d82"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "cd4c4ba3d6b95b15"
+sig = "3d14d43617427968"
+
+[[bindings]]
+doc = "docs/installation.md"
+target = "src/persistence/outbox-owners.ts#assignOutboxOwners"
+sig = "a9d768d83c5317ca"
 
 [[bindings]]
 doc = "docs/installation.md"

@@ -38,6 +38,10 @@ user or CI consumer actually sees, not internal implementation details.
   history and usage stay the same, a resume is refused and a new pass works,
   `confirm` decides per run, links are not followed, and the listener cleans once
   a day and alerts once when the folders stay over `max_size_gb`.
+- `outbox-two-runs.test.ts` runs a fan-out twice against one state database
+  (#9): each run publishes once, a resume repeats nothing, and a deleted run
+  can start again. A database from before the fix is upgraded without a second
+  publish, and the query of the upgrade notes names the run that was skipped.
 - `host-lock.test.ts` runs two flows with their own state databases that share
   a `worker.host_lock` (#230), at `--concurrency` 1 and 2: their commands never
   overlap, `flock(1)` takes part, a SIGKILL of the kernel keeps the lock until

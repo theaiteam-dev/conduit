@@ -2501,6 +2501,7 @@ function flowGraphFromFlow(flow: FlowConfig): FlowGraph {
  */
 function cascadeInvalidateDownstream(
   stateDb: Database,
+  runId: string,
   flow: FlowConfig,
   cardId: string,
   attempt: number,
@@ -2510,7 +2511,7 @@ function cascadeInvalidateDownstream(
     (s) => s !== stationId,
   );
   for (const ds of downstream) {
-    invalidateCheckpoint(stateDb, { flow: String(flow.version), card: cardId, station: ds, attempt });
+    invalidateCheckpoint(stateDb, { run: runId, flow: String(flow.version), card: cardId, station: ds, attempt });
   }
   return downstream;
 }
@@ -2991,7 +2992,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
   // their current behaviour exactly — no outbox calls at all.
   if (stationConfig.effectful) {
     const idempotencyKey = `${flow.version}:${cardId}:${stationId}:${card.attempt}`;
-    const reconcile = reconcileOnResume(stateDb, idempotencyKey);
+    const reconcile = reconcileOnResume(stateDb, idempotencyKey, runId);
 
     if (reconcile.action === 'skip') {
       // Effect already committed on a prior run — do not re-fire the command.
@@ -3019,13 +3020,13 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
 
     if (reconcile.action === 'escalate_hold') {
       // Pending intent of unknown outcome — never blind-retry.
-      escalateToHold(stateDb, db, cardId, stationId, card, cardStop('effect_unresolved', { idempotency_key: idempotencyKey }, `effectful deterministic station '${stationId}' has a pending outbox intent with unknown outcome (key: ${idempotencyKey}); manual reconciliation required`), err, runId);
+      escalateToHold(stateDb, db, cardId, stationId, card, unresolvedEffect(reconcile, `effectful deterministic station '${stationId}'`, idempotencyKey), err, runId);
       return false;
     }
 
     // action === 'fire' — first execution; write PENDING before the side effect.
     writePendingIntent(stateDb, {
-      flow: String(flow.version),
+      run: runId, flow: String(flow.version),
       card: cardId,
       station: stationId,
       attempt: card.attempt,
@@ -3036,14 +3037,14 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
     const result = await runStationCommand();
     if ('held' in result) {
       // The command did not run: the intent written above never fired.
-      discardIntent(stateDb, idempotencyKey);
+      discardIntent(stateDb, idempotencyKey, runId);
       escalateToHold(stateDb, db, cardId, stationId, card, result.held, err, runId);
       return false;
     }
 
     if (result.ok) {
       // Side effect landed — commit the intent, then advance via the FSM.
-      commitIntent(stateDb, idempotencyKey);
+      commitIntent(stateDb, idempotencyKey, runId);
 
       // the deterministic-output work fix 1 — persist stdout to the single declared output when the
       // command emitted its result to stdout instead of writing the file.
@@ -4255,11 +4256,11 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
 
   if (stationConfig.effectful) {
     const idempotencyKey = `${flow.version}:${cardId}:${stationId}:${card.attempt}`;
-    const reconcile = reconcileOnResume(stateDb, idempotencyKey);
+    const reconcile = reconcileOnResume(stateDb, idempotencyKey, runId);
 
     if (reconcile.action === 'escalate_hold') {
       // Pending intent of unknown outcome — never blind-retry the model call.
-      escalateToHold(stateDb, db, cardId, stationId, card, cardStop('effect_unresolved', { idempotency_key: idempotencyKey }, `effectful transform station '${stationId}' has a pending outbox intent with unknown outcome (key: ${idempotencyKey}); manual reconciliation required`), err, runId);
+      escalateToHold(stateDb, db, cardId, stationId, card, unresolvedEffect(reconcile, `effectful transform station '${stationId}'`, idempotencyKey), err, runId);
       return false;
     }
 
@@ -4284,7 +4285,7 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
     } else {
       // action === 'fire' — first execution; write PENDING before the model call.
       writePendingIntent(stateDb, {
-        flow: String(flow.version),
+        run: runId, flow: String(flow.version),
         card: cardId,
         station: stationId,
         attempt: card.attempt,
@@ -4316,7 +4317,7 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
     existingCheckpoint !== null &&
     existingCheckpoint.stamp !== bindingStamp
   ) {
-    cascadeInvalidateDownstream(stateDb, flow, cardId, card.attempt, stationId);
+    cascadeInvalidateDownstream(stateDb, runId, flow, cardId, card.attempt, stationId);
   }
 
   let stationOutput = (effectfulSkipOutput !== null || existingCheckpoint?.stamp === bindingStamp)
@@ -4379,7 +4380,7 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
       // attempt does not escalate_hold on an effect that never occurred. No-op
       // for pure stations (pendingIntentKey stays null).
       if (pendingIntentKey !== null) {
-        discardIntent(stateDb, pendingIntentKey);
+        discardIntent(stateDb, pendingIntentKey, runId);
       }
       // Issue #228: name the field and rule that failed. buildOutputSchema's
       // errors hold declared names, types and counts, never model output.
@@ -4405,7 +4406,7 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
     // (Acceptable: human reconciliation is safer than a blind re-bill.)
     if (stationConfig.effectful) {
       const idempotencyKey = `${flow.version}:${cardId}:${stationId}:${card.attempt}`;
-      commitIntent(stateDb, idempotencyKey);
+      commitIntent(stateDb, idempotencyKey, runId);
     }
   }
 
@@ -4749,14 +4750,13 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
 
   if (stationConfig.effectful) {
     const idempotencyKey = `${flow.version}:${cardId}:${stationId}:${card.attempt}`;
-    const reconcile = reconcileOnResume(stateDb, idempotencyKey);
+    const reconcile = reconcileOnResume(stateDb, idempotencyKey, runId);
 
     if (reconcile.action === 'escalate_hold') {
       // Pending intent of unknown outcome — never blind-retry the harness invoke.
       escalateToHold(
         stateDb, db, cardId, stationId, card,
-        cardStop('effect_unresolved', { idempotency_key: idempotencyKey },
-          `effectful harness station '${stationId}' has a pending outbox intent with unknown outcome (key: ${idempotencyKey}); manual reconciliation required`),
+        unresolvedEffect(reconcile, `effectful harness station '${stationId}'`, idempotencyKey),
         err, runId, true,
       );
       return false;
@@ -4783,7 +4783,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     } else {
       // action === 'fire' — first execution; write PENDING before the invoke.
       writePendingIntent(stateDb, {
-        flow: String(flow.version), card: cardId, station: stationId, attempt: card.attempt,
+        run: runId, flow: String(flow.version), card: cardId, station: stationId, attempt: card.attempt,
         idempotencyKey,
         intent: { kind: 'harness', station: stationId, outputs: stationConfig.outputs },
       });
@@ -4800,7 +4800,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
     existingCheckpoint !== null &&
     existingCheckpoint.stamp !== bindingStamp
   ) {
-    cascadeInvalidateDownstream(stateDb, flow, cardId, card.attempt, stationId);
+    cascadeInvalidateDownstream(stateDb, runId, flow, cardId, card.attempt, stationId);
   }
 
   let stationOutput: { payload: unknown } | null =
@@ -4845,7 +4845,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // Nothing was invoked yet — discard rather than leave a PENDING intent
       // of unknown outcome for a future resume to escalate_hold on.
       if (pendingIntentKey !== null) {
-        discardIntent(stateDb, pendingIntentKey);
+        discardIntent(stateDb, pendingIntentKey, runId);
       }
       escalateToHold(
         stateDb, db, cardId, stationId, card,
@@ -4881,7 +4881,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       }
     } catch (resolveErr) {
       if (pendingIntentKey !== null) {
-        discardIntent(stateDb, pendingIntentKey);
+        discardIntent(stateDb, pendingIntentKey, runId);
       }
       escalateToHold(
         stateDb, db, cardId, stationId, card,
@@ -4923,7 +4923,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
             });
       if (!prepared.ok) {
         if (pendingIntentKey !== null) {
-          discardIntent(stateDb, pendingIntentKey);
+          discardIntent(stateDb, pendingIntentKey, runId);
         }
         escalateToHold(
           stateDb, db, cardId, stationId, card,
@@ -4960,7 +4960,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       });
       if (!prepared.ok) {
         if (pendingIntentKey !== null) {
-          discardIntent(stateDb, pendingIntentKey);
+          discardIntent(stateDb, pendingIntentKey, runId);
         }
         escalateToHold(
           stateDb, db, cardId, stationId, card,
@@ -5036,7 +5036,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
           // Only the first attempt has invoked nothing yet; after a failed
           // attempt the pending intent's outcome is unknown and stays for a human.
           if (pendingIntentKey !== null && callsMade === 0) {
-            discardIntent(stateDb, pendingIntentKey);
+            discardIntent(stateDb, pendingIntentKey, runId);
           }
           escalateToHold(
             stateDb, db, cardId, stationId, card,
@@ -5600,7 +5600,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // AC3), never blind-re-fires.
       if (stationConfig.effectful) {
         const idempotencyKey = `${flow.version}:${cardId}:${stationId}:${card.attempt}`;
-        commitIntent(stateDb, idempotencyKey);
+        commitIntent(stateDb, idempotencyKey, runId);
       }
       break;
     }
@@ -5674,7 +5674,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // intent (WI-571) so a future replay of this scrapped attempt never
       // escalate_holds on an effect that never landed.
       if (pendingIntentKey !== null) {
-        discardIntent(stateDb, pendingIntentKey);
+        discardIntent(stateDb, pendingIntentKey, runId);
       }
       scrapCardDirect(stateDb, db, cardId, stationId, card, scrapReason, afterAttempts(scrapCause, callsMade), runId);
       return true;
@@ -5931,7 +5931,7 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
     run: runId, flow: String(flow.version), card: cardId, station: stationId, attempt: card.attempt,
   });
   if (existingCheckpoint !== null && existingCheckpoint.stamp !== bindingStamp) {
-    cascadeInvalidateDownstream(stateDb, flow, cardId, card.attempt, stationId);
+    cascadeInvalidateDownstream(stateDb, runId, flow, cardId, card.attempt, stationId);
   }
 
   let stationOutput: { payload: unknown } | null =
@@ -6190,6 +6190,13 @@ function gateReworksSpent(
   stationId: string,
 ): number {
   return countGateReworks(db.getCardLogForRun(runId, cardId), stationId);
+}
+
+/** Why a card is held at an effectful station it may not run: `intent` is null when an older version did not record whose effect it was (issue #9). */
+function unresolvedEffect(held: { intent: Record<string, unknown> | null }, station: string, key: string): CardStopCause {
+  return cardStop('effect_unresolved', { idempotency_key: key }, held.intent === null
+    ? `${station} may already have had its effect: an older engine version recorded one for another run or this one, without saying which (key: ${key}); check whether this run's effect happened`
+    : `${station} has a pending outbox intent with unknown outcome (key: ${key}); manual reconciliation required`);
 }
 
 /**
@@ -7214,8 +7221,6 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
             runId,
             channel: egressChannel.target ?? '',
             filePath: contained.absPath,
-            // keyPrefix embeds correlationId, which now leads with runId (Fix 1),
-            // so the outbox key is already run-scoped — no separate runId needed.
             keyPrefix: `${correlationId}::attach::${attachFile}`,
             threadTs,
           }, createFilesInfoReconciler({
@@ -7250,6 +7255,7 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
       // internally). On pending → reconcileOnResume → escalate_hold (no double-post).
       // On committed → skip. On none → write-pending → post → commit.
       const askResult = await egressSend(db, transport, {
+        runId,
         channel: egressChannel.target ?? '',
         text: askText,
         idempotencyKey: correlationId,

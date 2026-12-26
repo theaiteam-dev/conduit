@@ -252,7 +252,7 @@ describe('crash around effectful child publish, before commit (AC3)', () => {
 
     // Pre-crash: outbox protocol — write PENDING, fire the billed/irreversible
     // publish, then CRASH before commitIntent.
-    writePendingIntent(stateDb, {
+    writePendingIntent(stateDb, { run: 'default',
       flow: FLOW_ID, card: 'child-0', station: 'publish', attempt: 0,
       idempotencyKey: key, intent: { kind: 'publish', childId: 'child-0' },
     });
@@ -260,12 +260,12 @@ describe('crash around effectful child publish, before commit (AC3)', () => {
     ledger.recordFire(key);  // the irreversible publish landed
     // (process dies here — no commitIntent)
 
-    expect(getIntentStatus(stateDb, key)).toBe('pending');
+    expect(getIntentStatus(stateDb, key, 'default')).toBe('pending');
     const modelCallsAtCrash = modelCalls;
 
     // Resume: reconciler confirms the publish landed → SKIP. The billed call is
     // NOT re-issued and the effect is NOT re-fired.
-    const decision = reconcileOnResume(stateDb, key, () => 'landed');
+    const decision = reconcileOnResume(stateDb, key, 'default', () => 'landed');
     expect(decision.action).toBe('skip');
     // skip ⇒ no re-bill (no new model call) and no re-fire.
     expect(modelCalls).toBe(modelCallsAtCrash);
@@ -277,15 +277,15 @@ describe('crash around effectful child publish, before commit (AC3)', () => {
     const stateDb = db.getStateDb();
     const key = 'publish:child-1:0';
 
-    writePendingIntent(stateDb, {
+    writePendingIntent(stateDb, { run: 'default',
       flow: FLOW_ID, card: 'child-1', station: 'publish', attempt: 0,
       idempotencyKey: key, intent: { kind: 'publish', childId: 'child-1' },
     });
 
     // No reconciler → must NOT fire (no blind retry); escalate for human reconcile.
-    const decision = reconcileOnResume(stateDb, key);
+    const decision = reconcileOnResume(stateDb, key, 'default');
     expect(decision.action).toBe('escalate_hold');
-    expect(getIntentStatus(stateDb, key)).toBe('pending'); // left untouched, never committed
+    expect(getIntentStatus(stateDb, key, 'default')).toBe('pending'); // left untouched, never committed
   });
 });
 
@@ -305,14 +305,14 @@ describe('crash between HITL post and outbox commit (AC4)', () => {
 
     // Pre-crash: the HITL hold posted to Slack and wrote a PENDING outbox intent,
     // but the process died BEFORE commit. Replicate that exact seam.
-    writePendingIntent(stateDb, {
+    writePendingIntent(stateDb, { run: 'default',
       flow: FLOW_ID, card: 'parent', station: 'select', attempt: 0,
       idempotencyKey: correlationId,
       intent: { kind: 'slack_post', channel: CHANNEL, text: prompt, correlationId },
     });
     posts.push({ channel: CHANNEL, text: prompt, correlationId }); // the pre-crash post landed
     ledger.recordFire(correlationId);
-    expect(getIntentStatus(stateDb, correlationId)).toBe('pending');
+    expect(getIntentStatus(stateDb, correlationId, 'default')).toBe('pending');
 
     const postsAtCrash = posts.length; // 1
 
@@ -321,7 +321,7 @@ describe('crash between HITL post and outbox commit (AC4)', () => {
     const result = await egressSend(
       db,
       transport,
-      { channel: CHANNEL, text: prompt, idempotencyKey: correlationId, correlationId },
+      { runId: 'default', channel: CHANNEL, text: prompt, idempotencyKey: correlationId, correlationId },
       () => 'landed',
     );
 
@@ -351,7 +351,7 @@ describe('crash after selection recorded, before held card advances (AC5)', () =
     });
 
     // Hold prompt posted once; human reply records the selection durably (held→ready).
-    const { correlationId } = await postHitlHold(db, transport, {
+    const { correlationId } = await postHitlHold(db, transport, { runId: 'default',
       cardId: 'parent', channel: CHANNEL, prompt: 'Select the best content variant',
     });
     const holdPosts = posts.length; // 1
@@ -372,13 +372,13 @@ describe('crash after selection recorded, before held card advances (AC5)', () =
     // Deliver the selected candidate, outbox-guarded so it fires exactly once
     // across this resume and any subsequent one.
     const deliveryKey = 'deliver:parent:0';
-    const first = await egressSend(db, transport, {
+    const first = await egressSend(db, transport, { runId: 'default',
       channel: CHANNEL, text: `DELIVER ${selection}`, idempotencyKey: deliveryKey,
     });
     expect(first.posted).toBe(true);
 
     // A second resume (re-entry) must not re-deliver — committed key → skip.
-    const second = await egressSend(db, transport, {
+    const second = await egressSend(db, transport, { runId: 'default',
       channel: CHANNEL, text: `DELIVER ${selection}`, idempotencyKey: deliveryKey,
     });
     expect(second.posted).toBe(false);
@@ -418,23 +418,23 @@ describe('no auto-selection and no re-billed work across seams (AC6)', () => {
 
     // Seam A — a committed child publish must skip on resume (idempotency held).
     const publishKey = 'publish:child-0:0';
-    writePendingIntent(stateDb, {
+    writePendingIntent(stateDb, { run: 'default',
       flow: FLOW_ID, card: 'child-0', station: 'publish', attempt: 0,
       idempotencyKey: publishKey, intent: { kind: 'publish', childId: 'child-0' },
     });
-    commitIntent(stateDb, publishKey);
+    commitIntent(stateDb, publishKey, 'default');
     ledger.recordFire(publishKey);
     // Resume attempt on a committed key → skip (never re-fire).
-    expect(reconcileOnResume(stateDb, publishKey).action).toBe('skip');
+    expect(reconcileOnResume(stateDb, publishKey, 'default').action).toBe('skip');
 
     // Seam B — the egress delivery must not double-post once committed.
     const deliveryKey = 'delivery:parent:0';
-    const firstDeliver = await egressSend(db, transport, {
+    const firstDeliver = await egressSend(db, transport, { runId: 'default',
       channel: CHANNEL, text: 'DELIVERY: assembled', idempotencyKey: deliveryKey,
     });
     expect(firstDeliver.posted).toBe(true);
     ledger.recordFire(deliveryKey);
-    const resumeDeliver = await egressSend(db, transport, {
+    const resumeDeliver = await egressSend(db, transport, { runId: 'default',
       channel: CHANNEL, text: 'DELIVERY: assembled', idempotencyKey: deliveryKey,
     });
     expect(resumeDeliver.posted).toBe(false); // committed → no re-bill
