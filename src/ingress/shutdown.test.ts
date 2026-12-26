@@ -121,7 +121,11 @@ describe('start paths after shutdown.begin()', () => {
   };
   const slack = (listener: Listener, event: Record<string, unknown>, id: string) =>
     listener.handleSlack({ headers: {}, rawBody: JSON.stringify({ event_id: id, event: { type: 'message', channel: 'C1', user: 'U', ...event } }) }).processed;
-  const settle = () => Bun.sleep(5);
+  /**
+   * One turn of the event loop. Every seam here is a promise with no timer or
+   * I/O, so all the work a sweep or a launch started is done by then.
+   */
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
   /** A launched ingress run of flow `a`. */
   const ingressRun = (id: string, over: Record<string, unknown>, flow = 'a') => {
     db.acceptIngressEvent(`${id}-event`, NOW, { flowId: flow, flowPath: `/flows/${flow}.yaml`, runId: id, substrateJson: '{}' });

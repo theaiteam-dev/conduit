@@ -843,11 +843,13 @@ pending. The next start launches or resumes all of them.
 Wait only for runs this listener started. Do not wait for one whose unfinished cards are
 all behind a rate limit's `release_at` or depend on one that is; judge a subflow station
 by its child run. Log each awaited run's id, flow and stations at the start and once a
-minute. Exit 0 when none is left. When time runs out, list the runs still going and
-exit 0. A second signal exits at once. In every case end the runs that are left, their
-subflow children and station commands included, so none outlives the listener. End them
-with SIGTERM, never SIGKILL, because only a run's kernel can kill its station commands. Log
-a run that has not exited after 5 seconds; it ends when it handles the signal. They are
+minute. Stop waiting when none is left, when time runs out or on a second signal. List the
+runs still going when time runs out. In every case then send SIGTERM to the runs that are
+left, which ends their subflow children and station commands too, and exit 0. The exit
+code does not say whether runs were ended; the log and the run status do. Never send
+SIGKILL, because only a run's kernel can kill its station commands. Wait up to 5 seconds
+for the runs to exit, or not at all after a second signal, and log any that has not. Such
+a run outlives the listener until it handles the signal. The runs ended this way are
 interrupted runs, and the next start applies the rules above. Start these runs in their
 own session, so a terminal's Ctrl-C reaches only the listener.
 
