@@ -363,7 +363,8 @@ test("a human reply during the wait is saved, and the next start resumes its run
   await h.waitFor(async () => (await status(asked)).includes("held"));
   await h.waitFor(() => !alive(h.spawns.runInvocations()[0]!.pid));
 
-  // The run that stopped to ask exited with code 1, which is alerted.
+  // The run that stopped to ask exited with code 1, which is alerted a moment later.
+  await h.waitFor(() => alerts().length > 0);
   const before = alerts().length;
 
   const { id } = await working();

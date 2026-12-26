@@ -237,7 +237,7 @@ budget with one scrapped card is `budget_exceeded`, and the card has its own cau
 | `cards_stopped` | The engine had nothing left to do, and some cards are scrapped or held. Both numbers are 0 when the cards rest in terminal lanes of the flow's own. | `scrapped`, `held` |
 | `awaiting_human` | Every card not done is held for a person's choice, or waits on one that is. | `card_ids`, the held ones |
 | `rate_limited` | The run parked until a provider's rate limit clears. | `release_at`, and `budget` (`tokens` or `wall_clock`), the one that ended the wait |
-| `budget_exceeded` | The run went over `budgets.run`, or over the budget its parent run left it. | `budget` (`tokens` or `wall_clock`), `limit`, `used`: budget tokens or seconds |
+| `budget_exceeded` | The run went over `budgets.run`, or over what was left of it: by its parent run, by earlier passes, or by earlier drivers when [the listener resumed it](./ingress-listener.md#the-budget-of-an-automatic-resume). `limit` is then what was left. When the resume is refused because nothing was left, `limit` is the whole budget and `used` is what was spent since [the allowance began](./ingress-listener.md#the-budget-of-an-automatic-resume). | `budget` (`tokens` or `wall_clock`), `limit`, `used`: budget tokens or seconds |
 | `stalled` | Unfinished cards were left with nothing the engine may do. | `blocking_reason`: `no_legal_action`, `hold_awaiting_human`, `dependency_scrapped`, `no_idle_worker`, or `unknown` when the liveness watchdog cannot tell |
 | `engine_error` | The engine threw. | `http_status`, only when a model gateway returned one |
 | `launch_failed` | The launch failed before a card was created. | none |

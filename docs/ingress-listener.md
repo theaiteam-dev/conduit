@@ -220,14 +220,15 @@ After the first SIGTERM or SIGINT the listener:
    unfinished card is behind a provider's limit, waits for a
    [host lock](./single-host-concurrency.md#one-heavy-command-at-a-time-on-a-host), or
    depends on a card that does, the run has no work to lose. The listener ends it, and the
-   next start resumes it. The wait for a host lock, and its `wait_seconds`, start again. Each
+   next start resumes it. The wait for a host lock, and its `wait_seconds`, start again, with what is
+   left of the run's [wall clock](#the-budget-of-an-automatic-resume). Each
    such restart counts as an interrupted resume, and three without progress stop the
    automatic recovery, as in [Crash recovery](#crash-recovery). When the wait ends in the
    moment before the listener ends the run, the work that just started is interrupted, like
    that of any run ended here.
 5. **Exits 0** when there is nothing left to wait for. When time runs out it lists the
-   runs still going, ends them and exits 0. It gives them up to 5 seconds to stop their
-   commands, and logs any run that has not exited by then. The next start resumes them, subject to the checks in
+   runs still going, ends them and exits 0. It gives them and their subflow children up
+   to 5 seconds to stop their commands, and logs what has not exited by then. The next start resumes them, subject to the checks in
    [Crash recovery](#crash-recovery). A run on a host without cgroup containment needs a
    container or host restart, or a manual resume.
 
@@ -705,12 +706,10 @@ including a human reply that bypassed a full pool. The listener starts
 serving without waiting for the children to finish. `listen --validate`
 skips all these steps.
 
-Automatic recovery uses the same budgets as `conduit resume`. For a
-standalone run with one pass, each invocation starts a fresh token and
-wall-clock budget. Interrupted attempts can therefore spend more in total
-than one invocation allows. The three-attempt limit counts consecutive
-interruptions without progress. Once a run has taken multiple passes,
-resumes deduct journaled usage from the shared run token budget.
+Every resume the listener starts shares the run's budget, as
+[The budget of an automatic resume](#the-budget-of-an-automatic-resume)
+describes. The three-attempt limit counts consecutive interruptions without
+progress, and the budget ends a run that makes progress between them.
 
 **A sweep error does not stop the listener.** The periodic sweep and the sweep
 a freed run slot kicks run detached from any request, so each has an error
@@ -857,6 +856,52 @@ resume that ends with the run neither complete nor parked alerts as a failure.
 6. Conduit run spawned asynchronously
 7. Slack retries (same event_id) are deduped (logged, not spawned)
 
+### The budget of an automatic resume
+
+A run gets one allowance of `budgets.run.max_tokens` and
+`budgets.run.wall_clock_minutes` when it is launched. A resume the listener
+starts gets only what is left of it, whether it follows a crash, a listener
+shutdown, a rate-limit park or a Slack reply. If nothing is left, the resume is
+refused, the listener stops recovery and one alert names the budget that was
+spent.
+
+| | Counted | Not counted |
+|---|---|---|
+| Tokens | Everything in the run's journal since the allowance began, with [cache weights](../adr/0014-cache-weighted-token-budgets.md). | A harness call that was killed. It leaves no journal row ([#201](https://github.com/theaiteam-dev/conduit/issues/201)), so the total is a lower bound. |
+| Wall clock | The time a driver ran the engine, including time it waited for a rate limit or a host lock. | Time with no driver: after a crash, while the run is parked, and while a card waits for a person after the driver has exited. |
+
+**What a killed driver can lose.** The driver saves its time every 5 seconds,
+when it exits, and on SIGTERM. A SIGKILL or a power loss therefore loses at most
+about 6 seconds, one of them from rounding. It can lose more only if the driver
+could not save on time, for example while the state database was locked.
+
+**A manual resume starts a new allowance.** `conduit resume` gives a run with
+one pass its full token and wall-clock budgets, and later automatic resumes
+deduct from that new allowance. A run with several passes gets a new wall-clock
+allowance only, because its passes share one token budget. The alert and
+`conduit run status` say which applies.
+
+**Passes.** The wall clock is per pass, so an automatic resume deducts only the
+time of the current pass. Tokens are shared by all passes.
+
+**Rate limits.** When everything left in a run waits on a provider and the
+soonest reset comes at or after the run's wall-clock deadline, the run parks at
+once.
+It does not wait for the deadline, so the resume after the reset still has the
+rest of the wall clock. A reset before the deadline is waited out by the driver,
+and that time counts. A run that also has a card waiting for a
+[host lock](./single-host-concurrency.md#one-heavy-command-at-a-time-on-a-host)
+does not park, because the lock can free at any time. It keeps trying until the
+wall clock ends.
+
+**Older runs.** State databases from before schema version 16 did not save the
+time a run was driven. It counts as zero, so an unfinished run starts with its
+full wall clock after the upgrade. Tokens come from the journal, so what such a
+run spent before the upgrade is deducted. That includes spend from before a
+manual resume, if the resume was made before the upgrade, because older versions
+did not record it. A manual resume after the upgrade starts a new allowance as
+described above.
+
 ### Crash recovery
 
 If the listener dies before launching an accepted event, the next
@@ -910,6 +955,8 @@ A reply can resume a run waiting for a selection even after the driver
 and its supervisor have exited. The request must match the held card's
 station and attempt. An escalation or budget halt still requires manual
 review.
+A resume can outlive its listener and then halt on its budget. The next
+listener records the stop and sends the alert.
 The final attempt remains pending while the reservation is live. The
 `interrupted-resume` log names the run and attempt. A successful resume
 adds an `interrupted-resume-complete` entry for the same event.
@@ -997,6 +1044,7 @@ The ingress listener is tested at three levels:
    - Crash mid-spawn: attempt counting correct
    - Crash mid-re-drive: bounded by cap
    - `fault-interrupted-resume.test.ts` kills real drivers and listeners and checks recovery, limits and cleanup
+   - `fault-resume-budget.test.ts` kills them and checks the total tokens and driven time across resumes
 
 ## Migration notes
 
@@ -1030,6 +1078,8 @@ The ingress listener adds:
   ingress event, written by the kernel with the pass's entry card
 - Schema v14 adds per-run flow versions and recovery state, `resume_notices`
   for pending alerts and `subflow_holds` for parent recovery.
+- Schema v16 adds `runs.driven_seconds` and `runs.tokens_before_allowance`, which
+  hold what a run's [current allowance](#the-budget-of-an-automatic-resume) has used.
 
 Migrations are idempotent and additive:
 

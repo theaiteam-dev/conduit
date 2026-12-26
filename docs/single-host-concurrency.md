@@ -103,6 +103,10 @@ What to expect:
 - **A waiting card costs nothing.** It stays `ready`, uses no worker slot and spends no attempt,
   and the run's other cards continue. `timeout_seconds` covers the command only. The wait counts
   toward the run's `wall_clock_minutes`, so set that above the longest wait plus the work.
+  Resumes the listener starts [share that time](./ingress-listener.md#the-budget-of-an-automatic-resume).
+- **A run with a waiting card does not park.** When its other cards wait for a provider's rate
+  limit, the engine keeps trying for the lock until the wall clock ends, and then the run stops
+  with `budget_exceeded`. Set `wait_seconds` if a person should hear about a long wait earlier.
 - **`wait_seconds` limits the wait.** When it runs out the card is held with the cause
   [`host_lock_timeout`](./run-json.md#why-a-card-stopped). Without it the card waits as long as
   the run may. A resumed run starts the wait again.

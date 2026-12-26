@@ -33,7 +33,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { Database } from "bun:sqlite";
 
@@ -1022,6 +1022,8 @@ export async function startJourneyHarness(opts?: {
   /** Replace the HTTP anchor for signed webhook journeys. */
   webhookFlow?: string;
   childFlow?: string;
+  /** Files written beside `webhookFlow` before the listener starts, such as prompts. */
+  webhookFiles?: Record<string, string>;
   /** Enter a test-owned service cgroup before starting the real listener. */
   listenerCgroup?: () => string;
   /** Serve from an engine manifest that sets this, above 0 in the listener's own process group (#223). */
@@ -1065,6 +1067,10 @@ export async function startJourneyHarness(opts?: {
   const httpFlow = writeHttpAnchorFlow(ws.root);
   if (opts?.webhookFlow) writeFileSync(httpFlow, opts.webhookFlow);
   if (opts?.childFlow) writeFileSync(join(ws.root, "child.yaml"), opts.childFlow);
+  for (const [name, content] of Object.entries(opts?.webhookFiles ?? {})) {
+    mkdirSync(dirname(join(ws.root, name)), { recursive: true });
+    writeFileSync(join(ws.root, name), content);
+  }
   const listenFlows = `journey=${ws.flowPath},httpanchor=${httpFlow}`;
   const fakeModel = startFakeModelGateway({
     projectRoot: ws.projectRoot,

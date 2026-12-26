@@ -11,6 +11,7 @@ import type { RunEngineArgs, SpawnWorkerArgs } from '../cli/main';
 import { loadFlow } from '../flow/load';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
 import { hostLockWaits } from '../run/host-lock-waits';
+import { getRunParkedRelease } from '../run/run-state';
 import { tryHostLock } from '../worker/host-lock';
 import { runExecutor } from './executor';
 
@@ -115,6 +116,38 @@ describe('waiting for a host lock', () => {
     const stop = await drive(locked(['ran.sh']), { wallClock: 2 });
     expect(stop?.code).toBe('budget_exceeded');
     expect(card('a')).toMatchObject({ lane: 'render', status: 'ready', attempt: 0 });
+  });
+
+  /** A card whose provider lets it go on only after the 2-minute wall clock of the run. */
+  const seedCapped = (id: string) => {
+    seed(id, 'other');
+    db.getStateDb().prepare('UPDATE cards SET release_at = 5000 WHERE id = ?').run(id);
+    db.appendCardLog({
+      runId: RUN, cardId: id, station: 'other', attempt: 0, kind: 'entered_lane',
+      sourceLane: 'other', destLane: 'other', reasonClass: 'rate_limited',
+    });
+  };
+
+  it('keeps trying while another card waits for a provider past the deadline, and parks once it is done', async () => {
+    seed('a', 'render');
+    seedCapped('b');
+    holdElsewhere();
+    const stop = await drive(locked(['ran.sh']) + OTHER, { wallClock: 2, onSleep: () => { if (at >= 1060) releaseOther(); } });
+    expect(card('a').lane).toBe('done');
+    expect(stop).toMatchObject({ code: 'rate_limited', detail: { budget: 'wall_clock' } });
+    expect(at).toBeLessThan(1070); // It parked with the rest of the wall clock unspent.
+  });
+
+  it('is out of budget, not parked, when the lock does not free while another card waits for a provider', async () => {
+    seed('a', 'render');
+    seedCapped('b');
+    holdElsewhere();
+    const stop = await drive(locked(['ran.sh']) + OTHER, { wallClock: 2 });
+    expect(stop).toMatchObject({ code: 'budget_exceeded', detail: { budget: 'wall_clock' } });
+    expect(stop?.message).not.toContain('parked');
+    expect(at).toBe(1120);
+    // A second earlier the lock's own gate was still ahead, and the listener asks about that moment.
+    for (const now of [1118, 1119, 1120]) expect(getRunParkedRelease(db, RUN, now)).toBeNull();
   });
 
   it('does not start the command when the lock frees at the deadline of the run', async () => {

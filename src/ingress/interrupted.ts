@@ -3,7 +3,7 @@ import type { ConduitDB } from '../persistence/db';
 import { claimIsLive, hasLiveDriver, interruptedRun, RESUME_LIMIT, type InterruptedRun } from '../run/interruption';
 import { isFailedLaunch, resumeCommand } from '../run/run-state';
 import { newResumeClaim, releaseResume, resumeInFlight } from './gated-resume';
-import { flushResumeNotices, stopRecovery, launchResumes, reportPark, reportResumeFailure, type ParkedResumeDeps } from './parked';
+import { flushResumeNotices, stopRecovery, launchResumes, reportPark, reportResumeFailure, type ParkedResumeDeps, type ResumeTarget } from './parked';
 import { keyedRunSlotId, type RunSlots } from './run-slots';
 
 const SOURCE = 'interrupted-resume';
@@ -44,7 +44,30 @@ interface InterruptedResumeDeps extends ParkedResumeDeps {
   allowedFlows?: ReadonlyMap<string, string>;
 }
 
+/**
+ * A resume can outlive the listener that started it and then halt on its
+ * budget. The engine released the lease, but the reservation is still on the
+ * run, and the listener that made it is dead. Record the stop and send the
+ * alert that listener would have sent (issue #226). A resume that was refused
+ * kept its lease instead, and the sweep below resumes it to be refused again.
+ */
+function stopUnsupervisedBudgetHalts(deps: InterruptedResumeDeps): void {
+  const rows = deps.db.getStateDb().query(`
+    SELECT r.run_id AS runId, r.resume_claim AS claim, e.event_id AS eventId, e.flow_id AS flowId, e.flow_path AS flowPath
+    FROM runs r JOIN ingress_events e ON e.rowid = (
+      SELECT rowid FROM ingress_events WHERE run_id = r.run_id AND flow_path IS NOT NULL
+      ORDER BY received_at DESC, event_id DESC LIMIT 1)
+    WHERE r.status = 'halted' AND r.halt_cause = 'budget' AND r.holder_pid IS NULL
+      AND r.resume_claim IS NOT NULL AND r.resume_stopped = 0
+  `).all() as Array<ResumeTarget & { claim: string }>;
+  for (const { claim, ...run } of rows) {
+    if (claimIsLive(claim) || resumeInFlight(deps.slots, run.runId)) continue;
+    stopRecovery(deps, run, SOURCE, claim, 'halt', 'The run halted.');
+  }
+}
+
 export function resumeInterruptedRuns(deps: InterruptedResumeDeps) {
+  stopUnsupervisedBudgetHalts(deps);
   flushResumeNotices(deps);
   const { db, slots } = deps;
   const now = Math.floor(deps.now() / 1000);

@@ -13,7 +13,7 @@
  * cgroup, as systemd's default KillMode=control-group does. Station commands
  * get that signal directly too, so the setting needs KillMode=mixed there.
  */
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { constants } from 'node:os';
 
 /** Signals a terminal or a service manager ends the listener with. */
@@ -29,19 +29,55 @@ function isIgnored(signal: NodeJS.Signals): boolean {
   }
 }
 
+/**
+ * Whether a process of the group still runs. A zombie does not count: in a
+ * container nothing may ever reap it, and it can no longer do any work.
+ */
+export function isGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+  let pids: string[];
+  try {
+    pids = readdirSync('/proc').filter((name) => /^\d+$/.test(name));
+  } catch {
+    return true; // No /proc: the signal check is all there is.
+  }
+  return pids.some((pid) => {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      // The command name before these fields can hold spaces and parentheses.
+      const [state, , group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      return Number(group) === pgid && !/[ZX]/i.test(state!);
+    } catch {
+      return false; // It has exited.
+    }
+  });
+}
+
 export interface OwnedRuns {
   /** Record a run just spawned with `detached: true`, until it exits. */
   add(run: { pid: number; exited: Promise<unknown> }): void;
   /** SIGTERM the process group of every run that has not exited. */
   end(): void;
+  /**
+   * The groups `end` signalled that still have a process. A run's subflow child
+   * can outlive the run for a moment, while it kills its station commands.
+   * `runExited` is false while the run itself is still there.
+   */
+  ending(): Array<{ pgid: number; runExited: boolean }>;
 }
 
 export function createOwnedRuns(): OwnedRuns {
   const live = new Set<number>();
+  const signalled = new Set<number>();
   const end = (): void => {
     for (const pid of live) {
       try {
         process.kill(-pid, 'SIGTERM');
+        signalled.add(pid);
       } catch {
         // The group is already gone.
       }
@@ -76,5 +112,6 @@ export function createOwnedRuns(): OwnedRuns {
       exited.then(forget, forget);
     },
     end,
+    ending: () => [...signalled].filter(isGroupAlive).map((pgid) => ({ pgid, runExited: !live.has(pgid) })),
   };
 }

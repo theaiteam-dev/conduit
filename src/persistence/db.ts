@@ -84,7 +84,7 @@ export function parseColumn(cardId: string, column: string, raw: string): unknow
 // Schema version — stored as PRAGMA user_version on the state DB.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 16;
 
 export const DEFAULT_RUN_ID = 'default';
 
@@ -248,7 +248,11 @@ CREATE TABLE IF NOT EXISTS runs (
   resume_claim TEXT,
   -- v15 (issue #217): why the engine last stopped driving, as a StopCause.
   -- NULL for a completed run, while a pass runs, and on a run last stopped before v15.
-  stop_cause_json TEXT
+  stop_cause_json TEXT,
+  -- v16 (issue #226): what the current allowance of the run has used, for a resume
+  -- the listener starts. See src/run/run-allowance.ts.
+  driven_seconds INTEGER NOT NULL DEFAULT 0,
+  tokens_before_allowance REAL NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS ingress_events (
@@ -3008,7 +3012,7 @@ export function openConduitDB({
     needsV12ToV13Migration = true;
   } else if (user_version === 12) {
     needsV12ToV13Migration = true;
-  } else if (user_version !== 13 && user_version !== 14 && user_version !== SCHEMA_VERSION) {
+  } else if (user_version !== 13 && user_version !== 14 && user_version !== 15 && user_version !== SCHEMA_VERSION) {
     stateDb.close();
     throw new SchemaMismatchError(stateSchemaMismatchMessage(stateDbPath, user_version));
   }
@@ -3350,6 +3354,17 @@ export function openConduitDB({
       if (!tableExists(table) || colExists(table, 'stop_cause_json')) continue;
       try {
         stateDb.exec(`ALTER TABLE ${table} ADD COLUMN stop_cause_json TEXT`);
+      } catch (err) {
+        if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
+      }
+    }
+  }
+
+  if (user_version >= 2 && user_version < 16) {
+    // v16 (issue #226). Time driven before the upgrade was never recorded, so it counts as 0.
+    for (const column of ['driven_seconds INTEGER NOT NULL DEFAULT 0', 'tokens_before_allowance REAL NOT NULL DEFAULT 0']) {
+      try {
+        stateDb.exec(`ALTER TABLE runs ADD COLUMN ${column}`);
       } catch (err) {
         if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
       }
