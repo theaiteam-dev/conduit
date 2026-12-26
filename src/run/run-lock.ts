@@ -400,6 +400,25 @@ export function releaseRunLease(db: ConduitDB, runId: string, pid: number): bool
   }
 }
 
+const LEASE_COLUMNS = ['holder_pid', 'lease_acquired_at', 'holder_start_time', 'holder_clock', 'holder_cgroup'] as const;
+
+/** The run's lease columns as JSON, for `restoreRunLease`. */
+export function saveRunLease(db: ConduitDB, runId: string): string {
+  return JSON.stringify(db.getStateDb().query(`SELECT ${LEASE_COLUMNS.join(', ')} FROM runs WHERE run_id = ?`).get(runId));
+}
+
+/**
+ * Put back the lease `saved` holds, a dead holder included, if `pid` holds the
+ * run now. Without a saved lease the run is left with no holder. For a caller's
+ * transaction, so an error is thrown, unlike in `releaseRunLease`.
+ */
+export function restoreRunLease(db: ConduitDB, runId: string, pid: number, saved: string | null): void {
+  const prior = (JSON.parse(saved ?? 'null') ?? {}) as Partial<Record<(typeof LEASE_COLUMNS)[number], number | string | null>>;
+  db.getStateDb()
+    .query(`UPDATE runs SET ${LEASE_COLUMNS.map((column) => `${column} = ?`).join(', ')} WHERE run_id = ? AND holder_pid = ?`)
+    .run(...LEASE_COLUMNS.map((column) => prior[column] ?? null), runId, pid);
+}
+
 // ---------------------------------------------------------------------------
 // peekRunLeaseHolder — read-only inspection, never claims the lease
 // ---------------------------------------------------------------------------

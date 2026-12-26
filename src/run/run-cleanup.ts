@@ -26,7 +26,7 @@ import type { ConduitDB } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
 import { cleanRunFolder, emptyReport, openRunFolder, RUNS_DIR, type FolderReport, type OpenedRunFolder } from './run-folder';
 import { deriveSubflowRunId } from './run-id';
-import { acquireRunLease } from './run-lock';
+import { acquireRunLease, restoreRunLease, saveRunLease } from './run-lock';
 import { nextPassNumber } from './run-passes';
 
 export interface RunCleanup {
@@ -84,8 +84,6 @@ export function subflowChildRunId(db: ConduitDB, runId: string, station: string,
   return isRunCleaned(db, id) ? deriveSubflowRunId(`${runId}-p${nextPassNumber(db, runId) - 1}`, station, attempt) : id;
 }
 
-const LEASE_COLUMNS = 'holder_pid, lease_acquired_at, holder_start_time, holder_clock, holder_cgroup';
-
 interface CleanupContext {
   db: ConduitDB;
   /** Epoch seconds. */
@@ -108,9 +106,8 @@ export function beginRunCleanup<Refusal>(
     const checked = check();
     if ('refused' in checked) return checked;
     for (const runId of checked.runs) {
-      const prior = state.query(`SELECT ${LEASE_COLUMNS} FROM runs WHERE run_id = ?`).get(runId);
       state.query('INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json, prior_lease_json) VALUES (?, ?, ?, ?, ?)')
-        .run(runId, folderRunId, now(), JSON.stringify(keep), JSON.stringify(prior));
+        .run(runId, folderRunId, now(), JSON.stringify(keep), saveRunLease(db, runId));
       takeLease(db, runId, now(), cgroup);
     }
     return checked;
@@ -137,7 +134,9 @@ interface CleanupRow { run_id: string; prior_lease_json: string | null; keep_jso
  * process left unfinished. Throws `RunInUseError` when another live process has
  * one of the runs. `keepLeaseOf` is a run this process goes on to drive.
  * `plannedNewestMs` is the folder's newest modification time when the caller
- * decided. With a newer one nothing is removed, and `changed` says why.
+ * decided. With a newer one nothing is removed, and `changed` says why. Leave it
+ * out only for an unfinished record, which has no such decision: there, a file as
+ * new as the record stops the removal instead.
  */
 export function finishRunCleanup(
   { db, now, cgroup = null }: CleanupContext, projectRoot: string, folderRunId: string,
@@ -191,7 +190,7 @@ export function filesNewerThan(startedAt: number, { newestFileMs }: FolderReport
 }
 
 /** Why the folder found is not the one the run worked in, or null. Without a folder, the empty place must be the recorded one. */
-function cleanedElsewhere(db: ConduitDB, projectRoot: string, runId: string, opened: OpenedRunFolder): string | null {
+export function cleanedElsewhere(db: ConduitDB, projectRoot: string, runId: string, opened: OpenedRunFolder): string | null {
   // For a run with a folder of its own, its recorded project root is that folder.
   const recorded = db.getRun(runId)?.project_root ?? null;
   const why = `the run is recorded with the project root '${recorded}'`;
@@ -218,12 +217,7 @@ function endRunCleanup(db: ConduitDB, rows: readonly CleanupRow[], now: number, 
   withBusyRetry(() => state.transaction(() => {
     for (const { run_id, prior_lease_json } of rows) {
       if (report.left.count === 0) state.query('UPDATE run_cleanups SET finished_at = ? WHERE run_id = ?').run(now, run_id);
-      if (run_id === keepLeaseOf) continue;
-      const prior = (JSON.parse(prior_lease_json ?? 'null') ?? {}) as Record<string, number | string | null>;
-      state.query(`UPDATE runs SET (${LEASE_COLUMNS}) = (?, ?, ?, ?, ?) WHERE run_id = ? AND holder_pid = ?`).run(
-        prior.holder_pid ?? null, prior.lease_acquired_at ?? null, prior.holder_start_time ?? null,
-        prior.holder_clock ?? null, prior.holder_cgroup ?? null, run_id, process.pid,
-      );
+      if (run_id !== keepLeaseOf) restoreRunLease(db, run_id, process.pid, prior_lease_json);
     }
   }).immediate());
 }

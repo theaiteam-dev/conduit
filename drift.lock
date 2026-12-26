@@ -238,7 +238,7 @@ sig = "b9df1d46ce1ee043"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/retention.ts#pruneRunFolders"
-sig = "3aca7e970793adbd"
+sig = "8d943db153641fe0"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -248,7 +248,7 @@ sig = "8762caef9838212b"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/run-cleanup.ts#beginRunCleanup"
-sig = "3cc1368f26f33189"
+sig = "a3f92f78936dd6d3"
 
 [[bindings]]
 doc = "SPEC.md"

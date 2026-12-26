@@ -871,7 +871,10 @@ afterwards. A pass over the child's own flow never touches the parent's folder. 
 cleaned parent takes a new pass, its subflow stations run new children, because the outputs
 of the old ones are gone.
 
-**One cleanup** happens in this order. (1) One write transaction checks every rule except
+**One cleanup** happens in this order. `confirm` runs first, without a lease or a
+transaction, and its exit 0 holds for this one removal in this pass. Whatever changes after
+the answer in the run's state or folder is caught by the checks below. A change elsewhere,
+such as in a branch that `confirm` looked at, is not. (1) One write transaction checks every rule except
 `confirm` again, takes the run's lease and those of its children, and records the cleanup
 in `run_cleanups`. (2) The files go with the leases held. (3) The record is marked finished
 and the leases are put back as they were. Right before the first file goes, the folder's

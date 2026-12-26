@@ -539,8 +539,9 @@ describeLinux('run folder retention (issue #222)', () => {
     run('r', { root: join(base, 'before', '.conduit', 'runs', 'r') });
     run('gone', { root: join(base, 'before', '.conduit', 'runs', 'gone'), folder: false });
     for (const id of ['r', 'gone']) sql("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES (?1, ?1, 1, '[]')", id);
-    expect(reasons(await prune(BOTH, { dryRun: true }))).toEqual({ r: 'folder_refused' });
-    expect(reasons(await prune(BOTH))).toEqual({ r: 'folder_refused', gone: 'not_removable' });
+    for (const dryRun of [true, false]) {
+      expect(reasons(await prune(BOTH, { dryRun }))).toEqual({ r: 'folder_refused', gone: 'not_removable' });
+    }
     expect(finishRunCleanup({ db, now: () => NOW }, root, 'r').left.samples[0]).toContain('is recorded with the project root');
     expect(files('r')).toEqual(['out.txt']);
     expect([getRunCleanup(db, 'r')!.finishedAt, getRunCleanup(db, 'gone')!.finishedAt]).toEqual([null, null]);

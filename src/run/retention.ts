@@ -24,8 +24,8 @@ import { pendingListenerWork } from '../ingress/pending-work';
 import { settingsEnv } from '../flow/settings';
 import type { Containment } from '../worker/cgroup-containment';
 import { runDeterministic } from '../worker/deterministic';
-import { beginRunCleanup, filesNewerThan, finishRunCleanup, getRunCleanup, isRunCleaned, realPathOf, RunInUseError, undoRunCleanup } from './run-cleanup';
-import { cleanRunFolder, listRunFolders, openRunFolder, RUNS_DIR, type FolderReport, type LinkedFile } from './run-folder';
+import { beginRunCleanup, cleanedElsewhere, filesNewerThan, finishRunCleanup, getRunCleanup, isRunCleaned, realPathOf, RunInUseError, undoRunCleanup } from './run-cleanup';
+import { cleanRunFolder, emptyReport, listRunFolders, openRunFolder, RUNS_DIR, type FolderReport, type LinkedFile } from './run-folder';
 import { deadDriverIsClear } from './interruption';
 import { isLeaseHolderAlive, leaseClaimFor, leaseClock, peekRunLeaseHolder } from './run-lock';
 import { readRunSettings } from './run-settings';
@@ -399,8 +399,16 @@ export async function pruneRunFolders(
     const cleanup = getRunCleanup(db, run_id);
     if (opened.status === 'missing') {
       // A process died after the last file went and before it recorded that.
-      if (cleanup !== null && cleanup.finishedAt === null && !dryRun) {
+      if (cleanup !== null && cleanup.finishedAt === null) {
         deps.signal?.throwIfAborted();
+        if (dryRun) {
+          const elsewhere = cleanedElsewhere(db, projectRoot, run_id, opened);
+          if (elsewhere !== null) {
+            const report = { ...emptyReport(), left: { count: 1, samples: [elsewhere] } };
+            settle(result, { run, lastActiveAt: lastActivity(db, run_id) }, recordedKind(run), report, true);
+          }
+          continue;
+        }
         const report = finishIfFree(deps, projectRoot, run_id);
         if (!('reason' in report) && report.left.count > 0) settle(result, { run, lastActiveAt: lastActivity(db, run_id) }, recordedKind(run), report, false);
       }
