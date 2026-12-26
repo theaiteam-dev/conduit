@@ -293,7 +293,7 @@ sig = "641119fdac3faa36"
 [[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/ingress/owned-runs.ts#createOwnedRuns"
-sig = "fc91210c74bb4cda"
+sig = "d5ab57108232515d"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"
@@ -328,7 +328,7 @@ sig = "10a931cd4d3ba8e7"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "caea1d32f0bf5a35"
+sig = "2a56342f3f4f9616"
 
 [[bindings]]
 doc = "docs/installation.md"

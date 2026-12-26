@@ -65,8 +65,9 @@ export interface OwnedRuns {
   /**
    * The groups `end` signalled that still have a process. A run's subflow child
    * can outlive the run for a moment, while it kills its station commands.
+   * `runExited` is false while the run itself is still there.
    */
-  ending(): number[];
+  ending(): Array<{ pgid: number; runExited: boolean }>;
 }
 
 export function createOwnedRuns(): OwnedRuns {
@@ -111,6 +112,6 @@ export function createOwnedRuns(): OwnedRuns {
       exited.then(forget, forget);
     },
     end,
-    ending: () => [...signalled].filter(isGroupAlive),
+    ending: () => [...signalled].filter(isGroupAlive).map((pgid) => ({ pgid, runExited: !live.has(pgid) })),
   };
 }

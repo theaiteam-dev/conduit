@@ -61,8 +61,9 @@ describe.skipIf(process.platform !== 'linux')('ending', () => {
     try {
       expect(runs.ending()).toEqual([]);
       runs.end();
+      expect(runs.ending()).toEqual([{ pgid: run.pid, runExited: false }]);
       await run.exited;
-      expect(runs.ending()).toEqual([run.pid]);
+      expect(runs.ending()).toEqual([{ pgid: run.pid, runExited: true }]);
     } finally {
       process.kill(-run.pid, 'SIGKILL');
     }

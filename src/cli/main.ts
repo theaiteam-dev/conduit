@@ -4342,13 +4342,11 @@ async function serveListener(listener: Listener, opts: ServeOptions, io: CliIO, 
     // No SIGKILL: only the run's own handler kills its station commands, which
     // have groups of their own. It still does when the run gets to the signal.
     if (signals < 2) {
-      const left = liveRuns();
-      if (left.length === 0) {
-        for (const pgid of ending()) {
-          io.err(`conduit listen: a run has exited, but its process group ${pgid} has not ${END_RUNS_WAIT_MS / 1000}s after SIGTERM; a subflow child may still be running`);
-        }
+      for (const { pgid, runExited } of ending()) {
+        if (!runExited) continue; // Named below.
+        io.err(`conduit listen: a run has exited, but its process group ${pgid} has not ${END_RUNS_WAIT_MS / 1000}s after SIGTERM; a subflow child may still be running`);
       }
-      for (const { runId, flow } of left) {
+      for (const { runId, flow } of liveRuns()) {
         io.err(`conduit listen: run ${runId} (flow ${flow}) has not exited ${END_RUNS_WAIT_MS / 1000}s after SIGTERM; it may still be running`);
       }
     }

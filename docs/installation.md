@@ -633,8 +633,9 @@ automatic resumes are interrupted without a completed station, status
 says the listener stopped trying and shows the manual command. Review
 the run before using it. A manual resume resets the count and grants a new
 [allowance](./ingress-listener.md#the-budget-of-an-automatic-resume): tokens and
-wall clock for a run with one pass, wall clock only for a run with several. The
-resumes the listener starts share the run's budget. Older databases
+wall clock for a run with one pass, wall clock only for a run with several,
+because its passes share one token budget that a resume does not reset. A resume
+that the listener starts grants nothing new: it gets what is left. Older databases
 may only have a shared version pin. Check the flow and resume unfinished
 runs manually to establish their per-run versions.
 

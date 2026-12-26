@@ -1483,7 +1483,7 @@ alerts once (§4A).
 - A manual `conduit resume` starts a new allowance. For a run with one pass that is tokens and
   wall clock. For a run with several passes it is wall clock only, because its passes share one
   token budget. Later automatic resumes deduct from the new allowance.
-- Wall clock is per pass. Tokens are per run.
+- A new pass gets a new wall clock and no new tokens.
 
 2. **Liveness watchdog** (rev-1 C5) — "no card has changed lane in `no_progress_minutes`
    AND no worker is active" → **immediate** deadlock alert *with the blocking reason*.

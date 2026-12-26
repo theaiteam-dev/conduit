@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { runExecutor } from '../controller/executor';
 import { newResumeClaim } from '../ingress/gated-resume';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
-import { drivenSeconds } from '../run/run-allowance';
+import { drivenSeconds, manualResumeGrant } from '../run/run-allowance';
 import { getRunState, getRunStopCause } from '../run/run-state';
 import { formatRunState, main, type CliDeps, type RunEngineArgs } from './main';
 
@@ -275,6 +275,14 @@ it('run status says what a manual resume grants once the listener has stopped', 
   });
   expect(out[0]).toContain('the listener stopped trying. A manual resume grants a new token and wall-clock allowance. halted (');
   expect(formatRunState(RUN, getRunState(db, RUN))).toContain('stopped trying. halted');
+});
+
+it('says that a manual resume of a run with several passes keeps its shared token budget', async () => {
+  writeFlow(1, 'max_tokens: 200');
+  await start();
+  expect(manualResumeGrant(db, RUN)).toContain('a new token and wall-clock allowance');
+  await conduit(['run', flowPath(), '--run-id', RUN, '--append-pass', '--input-inline', '{"a":2}'], engine());
+  expect(manualResumeGrant(db, RUN)).toBe('A manual resume grants a new wall-clock allowance. Tokens stay shared by all passes of the run.');
 });
 
 it('a version 15 database opens, and time spent before the upgrade counts as zero', async () => {
