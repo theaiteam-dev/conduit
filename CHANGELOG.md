@@ -11,6 +11,8 @@ historical context, not public releases or public repository history.
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-26
+
 ### Breaking
 
 - **Before upgrading**, run `conduit explain <flow.yaml>` with the new binary
@@ -851,7 +853,8 @@ and 2.1.0 cannot open it afterwards. Rolling back means restoring the backup.
 - Added a locally verified, model-free README quickstart and a decision guide
   comparing Conduit with Temporal, n8n, and LangGraph.
 
-[Unreleased]: https://github.com/theaiteam-dev/conduit/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/theaiteam-dev/conduit/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/theaiteam-dev/conduit/compare/v2.2.0...v3.0.0
 [2.2.0]: https://github.com/theaiteam-dev/conduit/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/theaiteam-dev/conduit/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/theaiteam-dev/conduit/compare/v1.1.2...v2.0.0
