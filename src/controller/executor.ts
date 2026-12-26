@@ -1170,6 +1170,8 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
         // Every card waits on a provider's reset, and the soonest comes no
         // earlier than the deadline. Waiting would only spend the wall clock
         // that the resume after the reset needs (issue #226), so park now.
+        // A run that is not parked, because a card is held or only a fan-out
+        // stagger gates it, has no such resume, so it keeps waiting below.
         if (releaseGate.soonest >= deadline) {
           const parked = getRunParkedRelease(db, runId, currentNow);
           if (parked !== null) {

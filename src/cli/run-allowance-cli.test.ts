@@ -79,23 +79,20 @@ stations:${Array.from({ length: count }, (_, i) => station(i + 1)).join('')}
 function engine({ seconds = 0, stopAfterOne = false } = {}) {
   return async (args: RunEngineArgs) => {
     engineArgs.push(args);
-    const abort = new Error('driver gone');
+    const gone = Promise.withResolvers<never>();
     let calls = 0;
     const adapter: CliDeps['adapter'] = {
       call: async () => {
-        if (stopAfterOne && calls++ === 1) return new Promise(() => {});
+        if (stopAfterOne && calls++ === 1) {
+          gone.reject(new Error('driver gone'));
+          return new Promise(() => {});
+        }
         modelCalls++;
         clock += seconds;
         return { text: '{"idea":"x"}', inputTokens: TOKENS_PER_CALL, outputTokens: 0, costUsd: 0 };
       },
     };
-    if (!stopAfterOne) return runExecutor({ ...args, adapter });
-    // The second call never returns, so this process does no more work.
-    const gone = (async () => {
-      while (calls < 2) await Bun.sleep(1);
-      throw abort;
-    })();
-    return Promise.race([runExecutor({ ...args, adapter }), gone]);
+    return Promise.race([runExecutor({ ...args, adapter }), gone.promise]);
   };
 }
 
@@ -171,6 +168,13 @@ describe('tokens', () => {
     expect(last().budgetWallClockSeconds).toBeUndefined();
     await listener({ stopAfterOne: true });
     expect(last().budgetMaxTokens).toBe(60);
+
+    // The refusal counts from the manual resume too: 120 of 100, not the run's 240.
+    await listener();
+    expect(modelCalls).toBe(6);
+    expect(await listener()).toBe(REFUSED);
+    exited();
+    expect(getRunStopCause(db, RUN)).toMatchObject({ code: 'budget_exceeded', detail: { budget: 'tokens', limit: 100, used: 120 } });
   });
 });
 

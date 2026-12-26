@@ -878,7 +878,8 @@ allowance only, because its passes share one token budget. The alert and
 time of the current pass. Tokens are shared by all passes.
 
 **Rate limits.** When everything left in a run waits on a provider and the
-soonest reset comes after the run's wall-clock deadline, the run parks at once.
+soonest reset comes at or after the run's wall-clock deadline, the run parks at
+once.
 It does not wait for the deadline, so the resume after the reset still has the
 rest of the wall clock. A reset before the deadline is waited out by the driver,
 and that time counts.
@@ -886,7 +887,10 @@ and that time counts.
 **Older runs.** State databases from before schema version 16 did not save the
 time a run was driven. It counts as zero, so an unfinished run starts with its
 full wall clock after the upgrade. Tokens come from the journal, so what such a
-run spent before the upgrade is deducted, even if someone resumed it by hand.
+run spent before the upgrade is deducted. That includes spend from before a
+manual resume, if the resume was made before the upgrade, because older versions
+did not record it. A manual resume after the upgrade starts a new allowance as
+described above.
 
 ### Crash recovery
 
