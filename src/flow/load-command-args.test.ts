@@ -64,6 +64,15 @@ describe('deterministic command and args at load (issue #229)', () => {
     expect(error!.message).not.toMatch(/[\u0000-\u001f\u007f-\u00a0\u202e]/);
   });
 
+  it('prints quotes and backslashes so each stays readable', () => {
+    const [error] = load(String.raw`command: tool, args: ["'\"\\"]`);
+    expect(error!.message).toContain(String.raw`: "'", '"', '\'. Allowed`);
+  });
+
+  it('reports an unlisted command as well as its bad argument, since both need fixing', () => {
+    expect(load('command: other, args: ["a b"]').map((e) => e.code)).toEqual(['UNSAFE_COMMAND_ARG', 'COMMAND_NOT_ALLOWLISTED']);
+  });
+
   it('checks a station that declares no next', () => {
     expect(load('command: tool, args: ["a b"]', 'inputs: [r.json]').map((e) => e.code)).toEqual(['UNSAFE_COMMAND_ARG']);
   });

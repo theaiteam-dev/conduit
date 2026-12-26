@@ -312,7 +312,7 @@ omit `security.bash.deny_shell_metachars` or set it to `true`.
 **Deterministic commands are checked at load.** On a `deterministic` station,
 `worker.command` and every entry of the `worker.args` list may contain only
 letters `A-Z` and `a-z`, digits, and `_ . / : = @ , + -`. An empty argument is
-allowed. The loader reports each entry with any other character
+allowed, and an empty `args:` means no arguments. The loader reports each entry with any other character
 (`UNSAFE_COMMAND_ARG`), naming the station, the position, the value and the
 characters. Each entry must be a string (`INVALID_COMMAND_ARG`). YAML reads
 `5`, `1.50` and `true` as a number or a boolean and drops the original

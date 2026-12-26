@@ -151,7 +151,10 @@ function quoteVisible(s: string): string {
 
 /** Name the token, its value and the characters it may not have. */
 export function describeUnsafeToken({ position, value, characters }: UnsafeCommandToken): string {
-  const shown = characters.map((c) => (c === '"' || c === '\\' ? `'${c}'` : `'${quoteVisible(c).slice(1, -1)}'`));
+  const shown = characters.map((c) => {
+    if (c === "'") return `"'"`;
+    return c === '"' || c === '\\' ? `'${c}'` : `'${quoteVisible(c).slice(1, -1)}'`;
+  });
   return (
     `${position} ${quoteVisible(value)} contains characters a command argument may not have: ` +
     `${shown.join(', ')}. Allowed: ${SAFE_CHARS_TEXT}`
