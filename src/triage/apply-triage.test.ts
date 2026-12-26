@@ -259,7 +259,8 @@ describe('GitHub Actions policy for the triage workflow', () => {
   });
 
   test('no other workflow uses pull_request_target', () => {
-    const users = readdirSync('.github/workflows').filter((f: string) => {
+    const files = readdirSync('.github/workflows').filter((f: string) => /\.ya?ml$/.test(f));
+    const users = files.filter((f: string) => {
       const on = parse(readFileSync(`.github/workflows/${f}`, 'utf8')).on;
       return [on].flat().some((e) => e === 'pull_request_target' || (e && typeof e === 'object' && 'pull_request_target' in e));
     });
