@@ -74,6 +74,7 @@ const validWebhookRaw = {
 function expectParsed(result: ReturnType<typeof parseIngressBinding>): IngressBinding {
   expect(result.ok).toBe(true);
   if (!result.ok) throw new Error(`expected a parsed binding, got error ${result.error.code}`);
+  if (result.binding.type === 'schedule') throw new Error('expected a binding that receives events');
   return result.binding;
 }
 

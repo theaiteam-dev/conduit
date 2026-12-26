@@ -70,6 +70,9 @@ import { runGatedHitlResume } from './gated-resume';
 import { resumeInterruptedRuns } from './interrupted';
 import { resumeDueParkedRuns } from './parked';
 import { drainKeyedRuns, type KeyedRunDeps } from './keyed-runs';
+import type { Schedule } from './schedule';
+import { createScheduler, type ScheduledFlow, type Scheduler, type SchedulerDeps } from './scheduler';
+import { dirname, resolve } from 'node:path';
 import type { ConduitDB } from '../persistence/db';
 import type { LoadFlowResult } from '../flow/load';
 import type { FlowConfig } from '../types/kernel';
@@ -150,7 +153,8 @@ export interface Listener {
    * Periodic re-drive sweep (the original ingress-attribution work, FR-3): re-runs the bounded boot
    * re-drive on an interval so transiently-failed events recover while the
    * listener is up — not only at the next restart. Created but not started;
-   * the caller starts it when it begins serving (mirrors sockets).
+   * the caller starts it when it begins serving (mirrors sockets). start()
+   * and stop() cover the schedules too (issue #219).
    */
   redrive: {
     start(): void;
@@ -160,7 +164,8 @@ export interface Listener {
    * Graceful shutdown (issue #223). `begin()` closes the run-slot gate for
    * good and stops the sweeps: nothing launches after it returns, from any
    * start path, a sweep already running included. Events are still accepted
-   * and stay 'accepted' for the next start. `liveRuns()` lists the runs this
+   * and stay 'accepted' for the next start. A running poll script is killed.
+   * `liveRuns()` lists the runs this
    * listener started that have not exited.
    */
   shutdown: {
@@ -175,10 +180,13 @@ export interface Listener {
   /**
    * True when a served flow has a binding that receives events over inbound
    * HTTP: a webhook route, or a slack binding on the Events API transport.
-   * False when every served binding is Socket Mode, which is outbound-only, so
-   * `conduit listen` starts no HTTP server (#44). Quarantined flows do not count.
+   * False when the only slack bindings are Socket Mode, which is outbound-only, so
+   * `conduit listen` starts no HTTP server (#44). A schedule needs none either
+   * (issue #219). Quarantined flows do not count.
    */
   needsHttp: boolean;
+  /** The served flows with a schedule binding (issue #219). */
+  schedules: Array<{ flow: string; schedule: Schedule; poll: boolean }>;
 }
 
 export type StartListenerResult =
@@ -213,6 +221,8 @@ export interface ListenerDeps {
   redriveIntervalMs?: number;
   /** Scheduling seam for the periodic sweep (default: real setInterval). */
   redriveSchedule?: (tick: () => void, ms: number) => { cancel(): void };
+  /** One-shot timer for the schedules' next due time (issue #219; default: setTimeout). */
+  scheduleTimer?: SchedulerDeps['timer'];
   /** Per-sweep observability sink for the periodic sweep (default: silent). */
   onRedriveSweep?(report: RedriveReport): void;
   /** Deterministic clock — returns received_at in unix milliseconds. */
@@ -435,6 +445,32 @@ export async function startListener(
     }
   }
 
+  // ── Phase 2b: Schedules (issue #219) ─────────────────────────────────────
+  // A poll starts one run per new item, so an unlimited listener would start
+  // the script's whole list at once.
+  const scheduled: ScheduledFlow[] = [];
+  const runLimitErrors: ListenerBootError[] = [];
+  loadedFlows = loadedFlows.filter(({ flowName, flowPath, flow, rawIngress }) => {
+    const parsed = parseIngressBinding(rawIngress);
+    if (!parsed.ok || parsed.binding.type !== 'schedule') return true;
+    const { binding } = parsed;
+    if (binding.poll !== undefined && config.maxConcurrentRuns === undefined) {
+      const error: ListenerBootError = {
+        flow: flowName,
+        code: 'POLL_NEEDS_RUN_LIMIT',
+        message:
+          `Flow '${flowName}' polls for work, which needs a limit on concurrent runs. Set max_concurrent_runs ` +
+          `in the manifest, --max-concurrent-runs or CONDUIT_MAX_CONCURRENT_RUNS`,
+      };
+      if (quarantineMode) quarantineFlow(flowName, error);
+      else runLimitErrors.push(error);
+      return false;
+    }
+    scheduled.push({ flowId: flowName, flowPath, flow, binding, projectRoot: resolve(flow.project_root ?? dirname(flowPath)) });
+    return true;
+  });
+  if (runLimitErrors.length > 0) return { ok: false, errors: runLimitErrors };
+
   // ── Phase 3: Resolve per-flow alert channels ─────────────────────────────
   const alertChannels: Record<string, string> = {};
   const alertErrors: ListenerBootError[] = [];
@@ -622,6 +658,22 @@ export async function startListener(
     globalAlertChannel: config.globalAlertChannel ?? '',
   };
 
+  // Phase 3 can still have quarantined a scheduled flow.
+  const served = new Set(loadedFlows.map(({ flowName }) => flowName));
+  const servedSchedules = scheduled.filter(({ flowId }) => served.has(flowId));
+  const newScheduler = () => createScheduler({
+    db: deps.db,
+    slots: runSlots,
+    spawnDeps: sharedSpawnDeps,
+    keyed: keyedDeps,
+    alerts: redriveAlerts,
+    redriveCap: deps.redriveCap,
+    now: deps.now,
+    requestSweep: () => periodicRedrive?.kick(),
+    ...(deps.scheduleTimer !== undefined && { timer: deps.scheduleTimer }),
+  }, servedSchedules);
+  let scheduler: Scheduler | null = null;
+
   // ── Phase 5: Boot re-drive (WI-407) — must complete before serving ────────
   // Slot-gated (the original listener-backpressure work): a backlog of recoverable events re-drives at most
   // maxConcurrentRuns at a time instead of stampeding the model endpoint.
@@ -650,6 +702,7 @@ export async function startListener(
       }
     }
     await drainKeyedRuns(keyedDeps);
+    scheduler?.startPolls();
   };
   if (!config.validateOnly) {
     await redriveOnBoot({
@@ -720,6 +773,9 @@ export async function startListener(
     },
     quarantined,
     needsHttp,
+    schedules: servedSchedules.map(({ flowId, binding }) => (
+      { flow: flowId, schedule: binding.schedule, poll: binding.poll !== undefined }
+    )),
     shutdown: {
       begin: () => {
         runSlots.close();
@@ -744,8 +800,13 @@ export async function startListener(
           ...(deps.onRedriveSweep !== undefined && { onSweep: deps.onRedriveSweep }),
           afterSweep,
         });
+        // A stopped scheduler stays stopped, so that its cancelled polls start nothing.
+        if (runSlots.closed) return;
+        scheduler = newScheduler();
+        scheduler.start();
       },
       stop: () => {
+        scheduler?.stop();
         periodicRedrive?.stop();
         periodicRedrive = null;
       },

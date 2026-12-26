@@ -527,3 +527,36 @@ describe('runDeterministic: a command that cannot get its own cgroup never ran (
     expect(cgroupJoinError(wrapper, 125, `sh: Permission denied\n${line} [token]\n`)?.message).toBe(line);
   });
 });
+
+// Issue #219: the limits a poll script runs under. A station sets neither.
+describe('runDeterministic output limit and abort', () => {
+  const script = (text: string) => {
+    const path = join(mkdtempSync(join(tmpdir(), 'conduit-limit-')), 'x.sh');
+    writeFileSync(path, text);
+    return { command: 'sh', args: [path] };
+  };
+
+  it('kills a command that writes past the stdout limit, and accepts one that writes exactly that much', async () => {
+    const over = await runDeterministic({ command: 'yes', args: [] }, { allowlist: ['yes'], maxStdoutBytes: 1000 });
+    expect(over).toMatchObject({ ok: false, stdoutTooLong: true });
+    const exact = await runDeterministic(script('head -c 1000 /dev/zero'), { allowlist: ['sh'], maxStdoutBytes: 1000 });
+    expect(exact).toMatchObject({ ok: true });
+    expect(exact.stdout).toHaveLength(1000);
+  });
+
+  it('keeps the end of a long stderr under the limit', async () => {
+    const result = await runDeterministic(script('yes | head -c 200000 >&2; echo last >&2'), { allowlist: ['sh'], maxStdoutBytes: 1000 });
+    expect(result.ok).toBe(true);
+    expect(result.stderr).toEndWith("last\n");
+    expect(result.stderr).toHaveLength(64 * 1024);
+  });
+
+  it('kills the command on abort, and starts none after it', async () => {
+    const controller = new AbortController();
+    const config = { allowlist: ['sleep'], signal: controller.signal };
+    const running = runDeterministic({ command: 'sleep', args: ['60'] }, config);
+    setTimeout(() => controller.abort(), 100);
+    expect(await running).toMatchObject({ ok: false });
+    await expect(runDeterministic({ command: 'sleep', args: ['60'] }, config)).rejects.toThrow('abort');
+  }, 10_000);
+});

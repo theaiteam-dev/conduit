@@ -135,7 +135,8 @@ do run webhook ingress, publish exactly that one port and terminate it behind a 
 proxy you already trust — nothing else.
 
 `conduit listen` starts its HTTP ingress server only when a served binding needs one (a
-webhook route or a Slack Events API binding), so a Socket-Mode-only listener opens no port
+webhook route or a Slack Events API binding), so a listener with only Socket Mode and
+[schedule](ingress-listener.md#scheduled-flows-type-schedule) bindings opens no port
 ([#44](https://github.com/theaiteam-dev/conduit/issues/44)). When it does start, it binds
 `127.0.0.1` unless `--bind` names another address. On a bare-metal install behind a local
 reverse proxy, keep the default. In a container, pass `--bind 0.0.0.0`, because a published
