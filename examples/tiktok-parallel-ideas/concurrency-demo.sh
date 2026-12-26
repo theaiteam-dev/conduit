@@ -78,7 +78,7 @@ for K in ${LEVELS[@]}; do
   rm -f "$WORK/obs.log" "$WORK/state.sqlite" "$WORK/journal.sqlite"
   CONDUIT_STATE_DB="$WORK/state.sqlite" CONDUIT_JOURNAL_DB="$WORK/journal.sqlite" \
     CONDUIT_API_KEY=x CONDUIT_BASE_URL=x CONDUIT_PROJECT_ROOT="$WORK" \
-    bun "$CLI" run "$WORK/flow-obs.yaml" --input "$WORK/request.json" --concurrency "$K" \
+    bun --no-env-file "$CLI" run "$WORK/flow-obs.yaml" --input "$WORK/request.json" --concurrency "$K" \
     >/dev/null 2>&1
   PEAK=$(python3 "$WORK/analyze.py" "$WORK/obs.log" | awk -F': ' '/PEAK/{print $2}')
   WALL=$(python3 "$WORK/analyze.py" "$WORK/obs.log" | awk -F': ' '/wall-clock/{print $2}')

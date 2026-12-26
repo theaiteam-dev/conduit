@@ -64,6 +64,7 @@ import {
   buildFlowPrereqsProbe,
   buildModelEndpointProbe,
   buildProcessContainmentProbe,
+  buildEnvFilesProbe,
   buildWriteConfinementProbe,
   buildRunAsProbe,
   flowRunAsUsers,
@@ -515,6 +516,25 @@ describe('buildProcessContainmentProbe — containment mechanism (issue #77)', (
     const result = await probe.check();
     expect(result.ok).toBe(true);
     expect(result.detail).toStartWith('warning: process group only (cannot create a cgroup under /sys/fs/cgroup (EROFS))');
+  });
+});
+
+describe('buildEnvFilesProbe: whether this Bun applies --no-env-file', () => {
+  it('passes, and warns when the files are read or nothing could be checked', async () => {
+    expect((await buildEnvFilesProbe(async () => 'ignored').check()).detail).not.toContain('warning');
+    const read = await buildEnvFilesProbe(async () => 'read').check();
+    expect(read).toMatchObject({ ok: true, detail: expect.stringMatching(/^warning: Bun .* still reads \.env files/) });
+    const unknown = await buildEnvFilesProbe(async () => ({ error: 'EROFS' })).check();
+    expect(unknown).toMatchObject({ ok: true, detail: expect.stringMatching(/^warning: could not check .*EROFS$/) });
+  });
+
+  it('is part of doctor, and not of the checks before a run', async () => {
+    const probe = { name: 'only-doctor', check: () => ({ ok: true }) };
+    await main(['doctor'], { ...makeDeps(), doctorProbes: [probe] });
+    expect(io.lines.join('\n')).toContain('only-doctor: ok');
+    io.lines.length = 0;
+    await main(['run', writeTempFlow(MINIMAL_FLOW_YAML), '--input-inline', '{}'], { ...makeDeps(), doctorProbes: [probe] });
+    expect(io.lines.join('\n')).not.toContain('only-doctor');
   });
 });
 

@@ -187,7 +187,7 @@ describeLinux(`issue #182: keyed agent-sdk sessions under run_as${unavailable !=
     expect(cli.answers[1]).toBe('zebra');
     expect(phases(events2)).not.toContain('session-lost');
     // Both copies went through the session helper, in the kernel's run-as/ directory.
-    const helperOps = helperCalls.filter((argv) => argv[1]?.endsWith('run-as-session-helper.ts')).map((argv) => argv[2]);
+    const helperOps = helperCalls.filter((argv) => argv[2]?.endsWith('run-as-session-helper.ts')).map((argv) => argv[3]);
     expect(helperOps).toEqual(['persist', 'stage', 'persist']);
   });
 
@@ -260,7 +260,7 @@ describeLinux(`issue #182: keyed agent-sdk sessions under run_as${unavailable !=
     const id = first.reported[0]!;
     expect(existsSync(join(storeDir, 'run-as-baseline.json'))).toBe(true);
 
-    setRunAsHelperForTesting(helperAsMe(helperCalls, (argv) => argv[2] === 'persist'));
+    setRunAsHelperForTesting(helperAsMe(helperCalls, (argv) => argv[3] === 'persist'));
     const second = binding(id);
     const events: HarnessEvent[] = [];
     await adapter.invoke(call('repeat the word', second.session, events));
@@ -345,7 +345,7 @@ describeLinux('the run_as store functions (issue #182)', () => {
     const real = helperAsMe(helperCalls);
     return (s, argv, input, options) => {
       const r = real(s, argv, input, options);
-      if (argv[2] === 'persist') after();
+      if (argv[3] === 'persist') after();
       return r;
     };
   }

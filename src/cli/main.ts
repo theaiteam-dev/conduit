@@ -23,6 +23,7 @@ import { Database } from 'bun:sqlite';
 import type { Card, FlowConfig } from '../types/kernel';
 import { withBusyRetry } from '../persistence/busy-retry';
 import type { ConduitDB } from '../persistence/db';
+import { bunCommand, checkEnvFilesIgnored, NO_ENV_FILE, type EnvFileCheck } from '../worker/bun-process';
 import type { WorkerMessage } from '../worker/ipc-protocol';
 import { parseWorkerMessage, serializeWorkerMessage } from '../worker/ipc-protocol';
 import { startWorkerMain } from '../worker/worker-entry';
@@ -216,7 +217,7 @@ export function buildWorkerPool(args: WorkerPoolArgs, io: CliIO): WorkerPool {
     },
     spawn: ({ cardId, station, hostLockFd }) => {
       const child = Bun.spawn(
-        [process.execPath, import.meta.path, '__worker', projectRoot, ...(args.cgroupParent ? [args.cgroupParent] : [])],
+        bunCommand(import.meta.path, ['__worker', projectRoot, ...(args.cgroupParent ? [args.cgroupParent] : [])]),
         {
           stdio: [
             'ignore',
@@ -363,6 +364,8 @@ export interface CliDeps {
    */
   runEngine: (args: RunEngineArgs) => Promise<RunStopCause | null | void>;
   prereqs: PrereqProbe[];
+  /** Checks for `conduit doctor` alone. `prereqs` also run before every run and listen. */
+  doctorProbes?: PrereqProbe[];
   /**
    * Optional loader for the `conduit watch` module (issue #89), a test seam so
    * a load failure can be exercised. Defaults to a dynamic import, which keeps
@@ -576,6 +579,28 @@ export function buildProcessContainmentProbe(
       const containment = await resolveMechanism();
       const detail = describeContainment(containment);
       return { ok: true, detail: containment.mechanism === 'cgroup' ? detail : `warning: ${detail}` };
+    },
+  };
+}
+
+/**
+ * Env-file probe: whether this Bun leaves `.env` files alone when the engine
+ * tells it to. Never FAILs: a run still works, but a value in a nearby file
+ * then reaches the commands of a flow.
+ */
+export function buildEnvFilesProbe(check: () => Promise<EnvFileCheck> = checkEnvFilesIgnored): PrereqProbe {
+  return {
+    name: 'env-files',
+    async check() {
+      const found = await check();
+      if (found === 'ignored') return { ok: true, detail: `Bun ${Bun.version} applies ${NO_ENV_FILE}` };
+      if (found === 'read') {
+        return {
+          ok: true,
+          detail: `warning: Bun ${Bun.version} accepts ${NO_ENV_FILE} and still reads .env files, so their values reach every deterministic station. Use the Bun version the engine image has, or start Conduit in a folder without .env files`,
+        };
+      }
+      return { ok: true, detail: `warning: could not check whether Bun ${Bun.version} applies ${NO_ENV_FILE}: ${found.error}` };
     },
   };
 }
@@ -2836,7 +2861,7 @@ async function cmdDoctor(argv: string[], deps: CliDeps): Promise<number> {
   // is invalid. An early return before these would suppress diagnostics the
   // operator needs to debug the container environment (AC10).
   let anyFail = false;
-  for (const probe of deps.prereqs) {
+  for (const probe of [...deps.prereqs, ...(deps.doctorProbes ?? [])]) {
     const result = await probe.check();
     const status = result.ok ? 'ok' : 'FAIL';
     const detail = result.detail ? ` — ${result.detail}` : '';
@@ -3838,7 +3863,7 @@ export function buildProductionDeps(): CliDeps {
     // Issue #181: a child kernel gets this kernel's switch capabilities, when it holds them, so its
     // run_as stations can switch too. It lowers them from its ambient set at start.
     const proc = passSwitchCapabilities(() =>
-      Bun.spawn([process.execPath, import.meta.path, command, ...args], {
+      Bun.spawn(bunCommand(import.meta.path, [command, ...args]), {
         stdout: null,
         stderr: null,
         ...(ownedRuns && { detached: true }),
@@ -3980,7 +4005,7 @@ export function buildProductionDeps(): CliDeps {
   const spawnConduitResume: HitlResumeSpawn = async (req) => {
     const proc = passSwitchCapabilities(() =>
       Bun.spawn(
-        [process.execPath, import.meta.path, 'resume', req.flowPath, '--run', req.runId],
+        bunCommand(import.meta.path, ['resume', req.flowPath, '--run', req.runId]),
         {
           stdout: null, stderr: null,
           ...(ownedRuns && { detached: true }),
@@ -4013,7 +4038,7 @@ export function buildProductionDeps(): CliDeps {
   // Issue #222: the listener's daily cleanup, in its own process. Its lines go
   // to the listener's stderr, and its JSON object comes back here.
   const spawnRunsPrune: PruneSeam = async ({ flowId, flowPath }, signal) => {
-    const proc = Bun.spawn([process.execPath, import.meta.path, 'runs', 'prune', flowPath, '--json'], {
+    const proc = Bun.spawn(bunCommand(import.meta.path, ['runs', 'prune', flowPath, '--json']), {
       stdin: 'ignore', stdout: 'pipe', stderr: 'inherit', signal, env: { ...process.env, ...manifestEnv(flowId) },
     });
     const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
@@ -4053,6 +4078,7 @@ export function buildProductionDeps(): CliDeps {
     bindHarnessRegistry: (projectRoot: string) => bindHarnessDefinitions(harnessDefinitionRegistry, projectRoot),
     runEngine: runExecutor,
     prereqs,
+    doctorProbes: [buildEnvFilesProbe()],
     // Flow-aware probes: run only when a flow arg is provided (conduit doctor <flow.yaml>
     // or during run/listen). Reads CONDUIT_BASE_URL at probe time, not at construction,
     // so env changes between doctor invocations are reflected correctly.

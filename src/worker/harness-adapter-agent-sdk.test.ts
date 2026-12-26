@@ -278,6 +278,21 @@ describe('agent-sdk adapter: options handed to the SDK', () => {
     expect(o.pathToClaudeCodeExecutable).toBe('/bin/sh');
     expect(o.cwd).toBe(ROOT);
     expect(typeof o.spawnClaudeCodeProcess).toBe('function');
+    // A native binary would get these as its own arguments.
+    expect(o.executableArgs).toBeUndefined();
+  });
+
+  it('keeps Bun from reading env files in the project folder when the CLI is a script', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conduit-sdk-script-'));
+    try {
+      const command = join(dir, 'cli.js');
+      writeFileSync(command, '', { mode: 0o755 });
+      const { query, seen } = ok();
+      await makeAdapter(query, { command }).invoke(invocation({ gate: allowAll }));
+      expect(seen[0]).toMatchObject({ pathToClaudeCodeExecutable: command, executableArgs: ['--no-env-file'] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('passes the tools allowlist as allowedTools, and none for a waived station', async () => {

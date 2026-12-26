@@ -113,7 +113,7 @@ at all, your `CONDUIT_HARNESS_*` config parsed cleanly.
 
 Follow [ADR-0003](../adr/0003-packaging-and-distribution.md)'s secrets
 discipline: `CONDUIT_HARNESS_*` values reach the container via `-e`, a
-mounted `.env`, or Docker secrets — **never baked into an image layer**. The
+file given to `docker run --env-file`, or Docker secrets — **never baked into an image layer**. The
 same rule that applies to `CONDUIT_API_KEY` applies here.
 
 The engine image runs as a non-root system user (`conduit`) created with no

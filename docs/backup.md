@@ -13,8 +13,8 @@ not belong together.
 Run it as the user that runs the engine, which is `conduit` in the image:
 
 ```bash
-docker exec --user conduit <container> bun src/cli/main.ts backup /backup/conduit
-docker exec --user conduit <container> bun src/cli/main.ts backup verify /backup/conduit
+docker exec --user conduit <container> bun --no-env-file src/cli/main.ts backup /backup/conduit
+docker exec --user conduit <container> bun --no-env-file src/cli/main.ts backup verify /backup/conduit
 ```
 
 `/backup` is a folder that you mount into the container and that `conduit` can write to.

@@ -70,7 +70,7 @@ docker build -t conduit-engine:1.0.0 .
 > | `COPY . .` | Full source tree — `.dockerignore` strips secrets and state (see [§3](#3-run-a-single-container-engine)) |
 > | `RUN mkdir -p /data /project && chown conduit:conduit /data /project` | Mount points for `conduit.sqlite` and, when the flow is mounted read-only, for the project files; both must be writable by the non-root user |
 > | `USER conduit` | Drop privileges before the ENTRYPOINT |
-> | `ENTRYPOINT ["/usr/local/bin/tini", "-s", "--", "bun", "src/cli/main.ts"]` | Every `docker run <img> <args>` becomes `conduit <args>`, started by `tini` (see below) |
+> | `ENTRYPOINT ["/usr/local/bin/tini", "-s", "--", "bun", "--no-env-file", "src/cli/main.ts"]` | Every `docker run <img> <args>` becomes `conduit <args>`, started by `tini` (see below) |
 
 ### PID 1 and leftover processes
 
@@ -94,7 +94,7 @@ container's process limit. `bun` does not do this, so the image runs `tini` as P
   script, or run the container with `--init`:
 
   ```sh
-  exec tini -s -- bun src/cli/main.ts "$@"
+  exec tini -s -- bun --no-env-file src/cli/main.ts "$@"
   ```
 
   `-s` lets `tini` collect processes when it is not PID 1. The relative path needs the
@@ -245,7 +245,7 @@ engine runs, and `conduit backup verify <folder>` checks the copy. Mount a folde
 and run it as `conduit`, in the running container:
 
 ```bash
-docker exec --user conduit <container> bun src/cli/main.ts backup /backup/conduit
+docker exec --user conduit <container> bun --no-env-file src/cli/main.ts backup /backup/conduit
 ```
 
 Do not copy the files of `/data` yourself while the engine runs: the `-wal` files hold
@@ -296,6 +296,36 @@ docker run --rm -v conduit_data:/data \
 docker secret create conduit_api_key <(echo -n "sk-...")
 # Reference in docker-compose as: secrets: [conduit_api_key]
 ```
+
+### Env files, and what a station receives
+
+**Deterministic stations receive the engine's whole environment.** Every command such a
+station runs can read it, API keys included. Harness children get only the variables on the
+adapter's [allowlist](./harness-adapter-registration.md). So give the engine only what its
+flows may see.
+
+**Bun reads env files by itself.** Unless it is told not to, it reads `.env`, then
+`.env.development`, `.env.production` or `.env.test` depending on `NODE_ENV`, then
+`.env.local`, from the folder it starts in. A variable that is already set wins over a file.
+Such a file may belong to another program, so start the engine with `--no-env-file`:
+
+```bash
+bun --no-env-file src/cli/main.ts run flow.yaml
+```
+
+The images do this, and the engine always does it for the processes it starts itself:
+workers, runs and resumes of the listener, subflow children and helpers.
+
+- **To use a file**, name it: `bun --no-env-file --env-file=conduit.env src/cli/main.ts ...`.
+  The engine's own processes and its deterministic stations inherit the values.
+- **When you cannot change the start command**, set `BUN_OPTIONS=--no-env-file` in the
+  engine's environment.
+- **A station whose own command is `bun`** starts Bun in the project folder, and that Bun
+  reads the env files there. Give it the flag too: `args: [--no-env-file, script.ts]`.
+  `BUN_OPTIONS` covers this case as well.
+- **Some older Bun versions accept the flag and ignore it.** `conduit doctor` checks this and
+  prints a warning on its `env-files` line. With such a version, `--env-file=/dev/null`
+  keeps the first process clean, but not the ones it starts. Use the version the image has.
 
 ### Non-root bind-mount note (D3)
 
@@ -418,7 +448,8 @@ conduit doctor [flow.yaml]
 
 ### Base probes (always run)
 
-These probes run whether or not a flow argument is given:
+These probes run whether or not a flow argument is given. Except for `env-files`, they also
+run before `conduit run` and `conduit listen` start:
 
 | Probe name | What it checks |
 |------------|---------------|
@@ -427,6 +458,7 @@ These probes run whether or not a flow argument is given:
 | `process-containment` | Which mechanism kills the processes a station or harness starts: a per-invocation cgroup v2, or the process-group kill alone. Never FAILs. On the fallback the detail starts with `warning:` and names the reason; a command that starts a new session (every command Claude Code's Bash tool runs) can then outlive its invocation. A default Docker or Podman container reports the fallback, because `/sys/fs/cgroup` is read-only there. See [Process-tree termination](harness-containment.md#process-tree-termination) for the requirements and a Podman recipe |
 | `write-confinement` | Whether overlapped harness calls (`overlap: true` stations under `--concurrency`) can run under Landlock write confinement: the `llexec` helper is found, the kernel offers Landlock ABI 3 or later (Linux 6.2), and a real write test through it is refused outside its writable path. Never FAILs. When it is unavailable the detail starts with `warning:` and names the reason, and cards of `overlap: true` stations run one at a time. The engine image ships the helper at `/usr/local/bin/llexec`; a source checkout builds it with `bun run build:llexec`, and `CONDUIT_LLEXEC` names another copy. A default Docker container passes. See [Write confinement of overlapped calls](harness-containment.md#write-confinement-of-overlapped-calls) |
 | `run-as` | Listed only when `CONDUIT_HARNESS_USER` is set. The login exists and is not root or the kernel's own user, `setpriv` is installed, the kernel holds `CAP_SETUID` and `CAP_SETGID`, cgroup containment is available, the kernel's user is in the login's primary group, a process started as the login is ended by `cgroup.kill`, and, when the state DB is a file, a keyed session can be kept for the login (its directory under `harness-sessions/` is made and used as the login, then removed). FAIL names the first one missing. When a Claude or Codex adapter would authenticate its child from a copy of the operator's credentials file, the detail adds a notice (not a failure) recommending an allowlisted token or key. See [Running the child as another user](harness-containment.md#running-the-child-as-another-user-run_as) |
+| `env-files` | Printed by `conduit doctor` only, not before a run. Starts Bun with `--no-env-file` in a temporary folder with a planted `.env`. Never FAILs. The detail starts with `warning:` when this Bun reads the file anyway. See [Env files](#env-files-and-what-a-station-receives) |
 | `model_api_key` | `CONDUIT_API_KEY` or `OPENAI_API_KEY` is set |
 | `gateway_base_url` | `CONDUIT_BASE_URL` is set |
 

@@ -31,6 +31,29 @@ historical context, not public releases or public repository history.
   (`INVALID_OUTPUT_SCHEMA`). Before, the flow loaded and the station refused
   every answer.
 
+### Security
+
+- The engine no longer lets Bun load `.env` files by itself. Bun reads `.env`,
+  `.env.local` and similar files from the folder it starts in, and deterministic
+  stations receive the engine's environment, so values from a file that belongs
+  to another program could reach the commands of a flow. The images now start the
+  engine with `bun --no-env-file`, and the engine starts all its own processes
+  that way: workers, runs and resumes of the listener, subflow children and
+  helpers.
+
+  What to do:
+  - If you start the engine with your own command, script or service file, add
+    `--no-env-file` before `src/cli/main.ts`, or set
+    `BUN_OPTIONS=--no-env-file` in its environment.
+  - If you relied on a `.env` file being found, name it: `--env-file=<file>`. This
+    includes a file mounted at `/app/.env` in a container; use `docker run
+    --env-file` there.
+  - Run `conduit doctor`. Its new `env-files` line warns when your Bun version
+    accepts the flag but ignores it.
+
+  See [Env files, and what a station
+  receives](./docs/installation.md#env-files-and-what-a-station-receives).
+
 ### Added
 
 - Retention for run folders ([#222](https://github.com/theaiteam-dev/conduit/issues/222)):

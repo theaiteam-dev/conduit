@@ -87,7 +87,7 @@ launch() {
   ' "$1"
 }
 status_contains() {
-  docker exec "$container" bun src/cli/main.ts run status --run "$run" 2>&1 | grep -q "$1"
+  docker exec "$container" bun --no-env-file src/cli/main.ts run status --run "$run" 2>&1 | grep -q "$1"
 }
 
 start_listener
@@ -158,11 +158,11 @@ if [ ! -e child-driver ]; then
 fi
 STATION
 SETUP
-docker exec -d "$container" sh -c 'echo $$ >/data/parent-driver; exec bun src/cli/main.ts run /data/parent.yaml --run-id parent --input-inline data >/data/parent-log 2>&1'
+docker exec -d "$container" sh -c 'echo $$ >/data/parent-driver; exec bun --no-env-file src/cli/main.ts run /data/parent.yaml --run-id parent --input-inline data >/data/parent-log 2>&1'
 wait_for docker exec "$container" test -s /data/child-driver
 docker exec "$container" sh -c 'kill -9 "$(cat /data/parent-driver)" "$(cat /data/child-driver)"'
 wait_for docker exec "$container" sh -c 'test ! -d /proc/"$(cat /data/child-driver)" && test ! -d /proc/"$(cat /data/parent-driver)"'
-docker exec "$container" timeout 15 bun src/cli/main.ts resume /data/parent.yaml --run parent
+docker exec "$container" timeout 15 bun --no-env-file src/cli/main.ts resume /data/parent.yaml --run parent
 run=parent
 status_contains 'held (1 held card'
 test "$(docker exec "$container" cat /data/child-calls)" = x
