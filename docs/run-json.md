@@ -103,6 +103,7 @@ as stored and are outside this promise.
     "last": 1, "can_append": false, "blocked_by": "unfinished",
     "detail": "the run stopped with 1 unfinished card(s); resume it with conduit resume"
   },
+  "settings": [{ "name": "depth", "value": "deep", "source": "manifest" }],
   "ingress": null
 }
 ```
@@ -140,6 +141,10 @@ as stored and are outside this promise.
 | `passes.can_append` | boolean | Whether the run is in a state that `conduit run --append-pass` accepts. The token budget is not part of this: compare `budget.used` with `budget.max` in the usage object. |
 | `passes.blocked_by` | string or null | Why not: `not_found`, `running`, `parked`, `held`, `unfinished`, `launch_failed`, `recovery_stopped` (the listener gave up resuming it) or `default_run` (the run without a `--run-id`, which takes no passes). |
 | `passes.detail` | string or null | The same in words. |
+| `settings` | array | The [run settings](../SPEC.md#run-settings-settings) the run's latest pass started with. Empty when the flow declares none, or when the run started before the state database was at schema version 17. |
+| `settings[].name` | string | The setting. |
+| `settings[].value` | string, number or boolean | Its value. |
+| `settings[].source` | string | Where the value came from: `set` (`--set`), `env`, `manifest` or `default`. |
 | `ingress` | object or null | Null when no ingress event names the run. |
 | `ingress.flow_id` | string or null | The binding's flow. |
 | `ingress.run_key` | array of strings, or null | The key parts, for a run created by `run_key`. |

@@ -397,8 +397,10 @@ export type SkipWhenScalar = string | number | boolean;
  *     (written by fan-out, see dag/expand.ts).
  *   - `output`: a top-level field of the payload an upstream `transform`
  *     station produced for the same card, read from its latest checkpoint.
+ *   - `setting`: the run's value of a declared setting (issue #220).
  */
 export type SkipWhenConfig =
+  | { source: 'setting'; field: string; equals: SkipWhenScalar }
   | { source: 'seed'; field: string; equals: SkipWhenScalar }
   | { source: 'output'; station: string; field: string; equals: SkipWhenScalar };
 
@@ -748,6 +750,30 @@ export interface FlowDefaults {
   workspace?: 'per_run' | 'shared';
 }
 
+export type SettingType = 'string' | 'integer' | 'number' | 'boolean';
+export type SettingValue = string | number | boolean;
+export type SettingSource = 'set' | 'env' | 'manifest' | 'default';
+
+/** One checked entry of the flow's `settings:` block (issue #220). */
+export interface SettingDeclaration {
+  name: string;
+  type: SettingType;
+  /** Absent: the setting is required. */
+  default?: SettingValue;
+  /** Environment variable that can give the value. */
+  env?: string;
+  enum?: string[];
+  min?: number;
+  max?: number;
+}
+
+/** A setting's value for one run, and where it came from. */
+export interface ResolvedSetting {
+  name: string;
+  value: SettingValue;
+  source: SettingSource;
+}
+
 /**
  * Top-level representation of a parsed flow.yaml file. The `stations` map
  * is keyed by station id as it appears in the YAML.
@@ -784,6 +810,10 @@ export interface FlowConfig {
   terminal_lanes?: string[];
   /** Budget caps — consumption andon + liveness watchdog (SPEC §8). */
   budgets?: FlowBudgets;
+  /** The flow's declared settings (issue #220). Absent when it declares none. */
+  setting_declarations?: readonly SettingDeclaration[];
+  /** Their values for this load, already in place of every `${settings.name}`. */
+  settings?: readonly ResolvedSetting[];
   /** Ingress listener and egress notification channels. */
   channels?: FlowChannels;
   /**

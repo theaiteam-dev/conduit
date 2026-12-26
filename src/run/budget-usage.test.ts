@@ -7,6 +7,8 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
 import { formatBudgetTokens } from './budget-usage';
+import { buildRunUsage } from './run-json';
+import { saveRunSettings } from './run-settings';
 
 let dir: string;
 let db: ConduitDB;
@@ -125,4 +127,18 @@ describe('formatBudgetTokens', () => {
     });
     expect(formatBudgetTokens(db, 'r')).toBe('budget tokens: 200 (raw 1100; cache weights per adapter)');
   });
+});
+
+it("uses the run's saved setting values, not the flow's defaults (issue #220)", () => {
+  registerRun('settings: { max: { type: integer, default: 7 }, read: { type: number, default: 1 } }\n' +
+    'budgets: { run: { max_tokens: "${settings.max}" }, token_weights: { cache_read: "${settings.read}" } }');
+  span({ inputTokens: 100, outputTokens: 0, cacheReadInputTokens: 1000, cacheCreationInputTokens: 0 });
+  saveRunSettings(db.getStateDb(), 'r', 1, [
+    { name: 'max', value: 5000, source: 'set' }, { name: 'read', value: 0.25, source: 'env' },
+  ]);
+  expect(formatBudgetTokens(db, 'r')).toBe('budget tokens: 350 of run max_tokens 5000 (raw 1100; cache weights per adapter, flow sets cache read x0.25)');
+  expect(buildRunUsage(db, 'r').budget).toEqual({ used: 350, max: 5000, raw: 1100 });
+  // The newest pass decides.
+  saveRunSettings(db.getStateDb(), 'r', 2, [{ name: 'max', value: 6000, source: 'set' }]);
+  expect(buildRunUsage(db, 'r').budget).toEqual({ used: 1100, max: 6000, raw: 1100 });
 });

@@ -11,10 +11,17 @@ project_root: .
 flow_version: 1
 prerequisites: [jq]
 
+# Values a run may choose without a second copy of this file (SPEC §4):
+#   conduit run flow.yaml --set draft_model=other-model --set max_tokens=50000
+# They are saved with the run and printed by `run status`, so never put a secret here.
+settings:
+  draft_model: { type: string, default: draft-model, env: DRAFT_MODEL }
+  max_tokens: { type: integer, default: 200000, min: 1000 }
+
 budgets:
   run:
     wall_clock_minutes: 10
-    max_tokens: 200000
+    max_tokens: ${settings.max_tokens}
   per_card:
     max_execution_attempts: 4
   liveness:
@@ -61,7 +68,7 @@ stations:
     worker:
       kind: transform
       role: drafter
-      model: draft-model
+      model: ${settings.draft_model}
       prompt_file: prompts/draft.md
       prompt_version: "1"
       output_schema:

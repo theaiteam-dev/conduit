@@ -120,6 +120,8 @@ export interface ListenerConfig {
    * through `Listener.shutdown`.
    */
   shutdownGraceSeconds?: number;
+  /** The engine manifest's run settings: flowName → setting name → value (issue #220). */
+  settings?: Record<string, Record<string, unknown>>;
 }
 
 export interface ListenerBootError {
@@ -194,8 +196,8 @@ export interface ListenerDeps {
    * the manual-resume instruction instead of relaunching.
    */
   resumeSpawn?: HitlResumeSpawn;
-  /** Flow config loader — injected so tests avoid real disk I/O. */
-  loadFlow(path: string): LoadFlowResult;
+  /** Flow config loader — injected so tests avoid real disk I/O. `settings` are the manifest's values for the flow. */
+  loadFlow(path: string, settings?: Record<string, unknown>): LoadFlowResult;
   /** Webhook HMAC/shared-secret auth seam. */
   verifyWebhookAuth(secret: string, req: WebhookRequest): boolean;
   /** Slack request-signing auth seam. */
@@ -308,7 +310,7 @@ export async function startListener(
   let loadedFlows: LoadedFlow[] = [];
 
   for (const [flowName, flowPath] of Object.entries(config.allowlist)) {
-    const loadResult = deps.loadFlow(flowPath);
+    const loadResult = deps.loadFlow(flowPath, config.settings?.[flowName]);
     if (!loadResult.ok) {
       const detail = loadResult.errors.map((e) => `[${e.code}] ${e.message}`).join('; ');
       const error: ListenerBootError = {

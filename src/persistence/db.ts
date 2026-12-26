@@ -84,7 +84,7 @@ export function parseColumn(cardId: string, column: string, raw: string): unknow
 // Schema version — stored as PRAGMA user_version on the state DB.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 16;
+export const SCHEMA_VERSION = 17;
 
 export const DEFAULT_RUN_ID = 'default';
 
@@ -1417,6 +1417,8 @@ export interface ConduitDB {
    * no ingress attribution (CLI-triggered): those resume manually, journaled.
    */
   getFlowPathForRun(runId: string): string | null;
+  /** The listener's name for the flow of an ingress run, from its latest event, or null. */
+  getFlowIdForRun(runId: string): string | null;
   /**
    * Look up a posted HITL ask by its Slack message ts (the original HITL reply-and-resume work thread-reply
    * routing). The await_selection path journals a `hitl.ask` span carrying
@@ -2372,6 +2374,18 @@ class ConduitDBImpl implements ConduitDB {
     return row?.flow_path ?? null;
   }
 
+  getFlowIdForRun(runId: string): string | null {
+    // Same filter as getFlowPathForRun, whose index covers only rows with a flow_path.
+    const row = this.stateDb
+      .prepare(
+        `SELECT flow_id FROM ingress_events
+         WHERE run_id = $run_id AND flow_path IS NOT NULL
+         ORDER BY received_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get({ $run_id: runId }) as { flow_id: string | null } | null;
+    return row?.flow_id ?? null;
+  }
+
   findRunForHitlCorrelation(correlationId: string): string | null {
     // card_log rows are append-only; the newest row for this correlation id is
     // the live hold (a re-ask on a later attempt appends a fresh row).
@@ -2776,6 +2790,7 @@ class ConduitDBImpl implements ConduitDB {
       this.stateDb.prepare('DELETE FROM active_workers WHERE run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM pending_hitl_resumes WHERE run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM resume_notices WHERE run_id = $r').run({ $r: runId });
+      this.stateDb.prepare('DELETE FROM run_settings WHERE run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM subflow_holds WHERE run_id = $r OR child_run_id = $r').run({ $r: runId });
       this.stateDb.prepare('DELETE FROM runs WHERE run_id = $r').run({ $r: runId });
     })();
@@ -3022,7 +3037,7 @@ export function openConduitDB({
     needsV12ToV13Migration = true;
   } else if (user_version === 12) {
     needsV12ToV13Migration = true;
-  } else if (user_version !== 13 && user_version !== 14 && user_version !== 15 && user_version !== SCHEMA_VERSION) {
+  } else if (user_version !== 13 && user_version !== 14 && user_version !== 15 && user_version !== 16 && user_version !== SCHEMA_VERSION) {
     stateDb.close();
     throw new SchemaMismatchError(stateSchemaMismatchMessage(stateDbPath, user_version));
   }
@@ -3379,6 +3394,17 @@ export function openConduitDB({
         if (!(err instanceof Error && err.message.includes('duplicate column name'))) throw err;
       }
     }
+  }
+
+  // v17 (issue #220): setting values per run and pass. No backfill: a run without a row resolves on its first resume.
+  stateDb.exec(`
+    CREATE TABLE IF NOT EXISTS run_settings (
+      run_id TEXT NOT NULL, pass INTEGER NOT NULL, settings_json TEXT NOT NULL,
+      PRIMARY KEY (run_id, pass)
+    )
+  `);
+
+  if (user_version >= 2 && user_version < SCHEMA_VERSION) {
     // The only stamp on the migration ladder. Every migratable DB passes through this branch, and stamping in an
     // earlier branch would mark the DB current before the later migrations ran, so an interrupted upgrade would
     // never be retried.

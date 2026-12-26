@@ -8,7 +8,7 @@
  * context and every budget renders "not recorded".
  */
 
-import type { FlowConfig } from '../types/kernel';
+import type { FlowConfig, ResolvedSetting } from '../types/kernel';
 import { loadFlow } from '../flow/load';
 import type { WatchContext } from './projection';
 
@@ -49,11 +49,14 @@ export function contextFromFlow(flow: FlowConfig): WatchContext {
   };
 }
 
-/** Read the flow at `flowPath`; an unreadable or invalid flow gives the empty context. */
-export function loadWatchContext(flowPath: string | null): WatchContext {
+/**
+ * Read the flow at `flowPath` with the run's saved setting values (issue
+ * #220); an unreadable or invalid flow gives the empty context.
+ */
+export function loadWatchContext(flowPath: string | null, saved: readonly ResolvedSetting[] = []): WatchContext {
   if (flowPath === null || flowPath === '') return emptyContext();
   try {
-    const result = loadFlow(flowPath);
+    const result = loadFlow(flowPath, { settings: { mode: 'declared', saved } });
     return result.ok ? contextFromFlow(result.flow) : emptyContext();
   } catch {
     return emptyContext();

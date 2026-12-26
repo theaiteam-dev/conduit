@@ -21,19 +21,32 @@ import { parse } from 'yaml';
 import type { ConduitDB } from '../persistence/db';
 import { formatWeight, validateTokenWeights, type FlowTokenWeights } from '../control/token-weights';
 import { runBudgetTokens } from './run-passes';
+import { resolveSettings, substituteSettings, type SettingError } from '../flow/settings';
+import { readRunSettings } from './run-settings';
+import type { ResolvedSetting } from '../types/kernel';
 
 interface FlowBudgetView {
   override: FlowTokenWeights | undefined;
   maxTokens?: number;
 }
 
-/** Read the weight override and run max_tokens from a flow file, or null. */
-export function readFlowBudgetView(flowPath: string): FlowBudgetView | null {
+/**
+ * Read the weight override and run max_tokens from a flow file, or null.
+ * `saved` holds the run's own setting values (issue #220).
+ */
+export function readFlowBudgetView(flowPath: string, saved: readonly ResolvedSetting[] | null): FlowBudgetView | null {
   let doc: unknown;
   try {
     doc = parse(readFileSync(flowPath, 'utf8'));
   } catch {
     return null;
+  }
+  if (typeof doc === 'object' && doc !== null && !Array.isArray(doc)) {
+    const raw = doc as Record<string, unknown>;
+    const settings = resolveSettings(raw.settings, { mode: 'declared', saved: saved ?? [] });
+    const errors: SettingError[] = settings.errors;
+    doc = substituteSettings(raw, settings, errors);
+    if (errors.length > 0) return null;
   }
   const budgets = (doc as { budgets?: unknown } | null)?.budgets;
   const block = typeof budgets === 'object' && budgets !== null ? (budgets as Record<string, unknown>) : {};
@@ -68,7 +81,7 @@ function weightsText(override: FlowTokenWeights | undefined): string {
 export function formatBudgetTokens(db: ConduitDB, runId: string): string | null {
   const run = db.getRun(runId);
   if (run === null) return null;
-  const view = readFlowBudgetView(run.flow);
+  const view = readFlowBudgetView(run.flow, readRunSettings(db.getStateDb(), runId));
   if (view === null) return null;
   const raw = db.getRunUsageTotals(runId).tokens;
   if (raw === 0) return null;

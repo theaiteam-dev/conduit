@@ -258,3 +258,15 @@ describe('describeSkipWhen', () => {
     expect(describeSkipWhen({ source: 'seed', field: 'kind', equals: 'docs' })).toBe('seed.kind == "docs"');
   });
 });
+
+describe('source: setting (issue #220)', () => {
+  const pred: SkipWhenConfig = { source: 'setting', field: 'fixed_plan', equals: true };
+  const withValue = (value: boolean) => ({ ...ctx(), settings: [{ name: 'fixed_plan', value, source: 'set' as const }] });
+
+  it("skips when the run's value equals, runs when it does not, and holds without one", () => {
+    expect(evaluateSkipWhen(pred, withValue(true))).toEqual({ action: 'skip', value: true });
+    expect(evaluateSkipWhen(pred, withValue(false))).toEqual({ action: 'run', value: false });
+    expect(evaluateSkipWhen(pred, ctx())).toEqual({ action: 'hold', reason: "the run's settings has no field 'fixed_plan'" });
+    expect(describeSkipWhen(pred)).toBe('setting.fixed_plan == true');
+  });
+});

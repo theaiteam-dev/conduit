@@ -20,7 +20,7 @@
  * predates its column, is nullable here and read as "not recorded".
  */
 
-import type { Status } from '../types/kernel';
+import type { ResolvedSetting, Status } from '../types/kernel';
 import type { ReasonClass } from '../persistence/db';
 
 /** Which journal table an event was read from. */
@@ -114,4 +114,6 @@ export interface RunSnapshot {
   outcome: string | null;
   /** Epoch seconds. */
   createdAt: number;
+  /** The run's saved setting values (issue #220). Absent when it has none. */
+  settings?: ResolvedSetting[];
 }

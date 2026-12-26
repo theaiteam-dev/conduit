@@ -64,6 +64,7 @@ import { HOST_LOCK_SPAN, HOST_LOCK_WAIT_SPAN } from '../run/host-lock-waits';
 import { CgroupUnavailableError, resolveContainment } from '../worker/cgroup-containment';
 import { checkKeepSwitchCapabilities, prepareRunAsCall, readRunAsOutput, RUN_AS_FAILED_CODE, SWITCH_CAPS_KEEP, type RunAsSpec } from '../worker/run-as';
 import { attemptClaim, beginWork, renewLease, reconcile } from '../dispatch/claim';
+import { settingsEnv } from '../flow/settings';
 import { checkCommandAllowed, runDeterministic, deterministicCardEnv, type DeterministicResult } from '../worker/deterministic';
 import { runTransformStation, coerciveParse, computeFindingsHash, type TransformScrap } from '../worker/transform';
 import type {
@@ -1513,7 +1514,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
           attempt: readyCard?.attempt ?? 0,
           reworkCount: readyCard?.rework_count ?? 0,
           inputRefs: stationConfig.inputs ?? [],
-          run: startWorkCommand(stationConfig, commandAllowlist),
+          run: startWorkCommand(stationConfig, commandAllowlist, flow),
         };
 
         // The worker refuses a message its codec rejects and cannot say so, which
@@ -2862,7 +2863,7 @@ function countDeterministicFailure(
 }
 
 /** The command a pooled worker runs for `station`, with the run's allowlist (issue #240). */
-function startWorkCommand(station: StationConfig, allowlist: string[]): StartWorkCommand {
+function startWorkCommand(station: StationConfig, allowlist: string[], flow: FlowConfig): StartWorkCommand {
   const timeoutMs = (station.timeout_seconds ?? 0) * 1000;
   return {
     // The loader lets a station without `next` omit its command. The codec
@@ -2873,6 +2874,7 @@ function startWorkCommand(station: StationConfig, allowlist: string[]): StartWor
     // runDeterministic also ignores a limit that is not above 0.
     ...(Number.isFinite(timeoutMs) && timeoutMs > 0 && { timeoutMs }),
     ...(station.host_lock !== undefined && { hostLock: true }),
+    ...(flow.settings !== undefined && { settings: settingsEnv(flow.settings) }),
   };
 }
 
@@ -2918,7 +2920,8 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
       return await runDeterministic(
         { command: stationConfig.command!, args: stationConfig.args ?? [] },
         {
-          allowlist: commandAllowlist, station: stationId, cwd: projectRoot, timeoutMs, env: deterministicCardEnv(card.rework_count ?? 0, card.attempt ?? 0),
+          allowlist: commandAllowlist, station: stationId, cwd: projectRoot, timeoutMs,
+          env: deterministicCardEnv(card.rework_count ?? 0, card.attempt ?? 0, settingsEnv(flow.settings)),
           ...(keepSwitchCaps ? { keepSwitchCaps: true } : {}),
           ...(hostLock !== undefined && { hostLockFd: hostLock.fd }),
         },
@@ -6451,6 +6454,7 @@ function applySkipWhen(args: ApplySkipWhenArgs): boolean {
       flowVersion: String(flow.version),
       projectRoot,
       card: { id, owned_paths: ownedPaths },
+      settings: flow.settings,
     });
 
     if (decision.action === 'run') {

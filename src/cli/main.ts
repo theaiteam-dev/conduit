@@ -102,7 +102,9 @@ import type {
 import { parseHarnessConfig } from '../worker/harness-config';
 import { describeContainment, resolveContainment, type Containment } from '../worker/cgroup-containment';
 import { describeWriteConfinement, resolveWriteConfinement, type WriteConfinement } from '../worker/landlock-confinement';
-import { loadFlow, probeHarnessBinaries } from '../flow/load';
+import { loadFlow, probeHarnessBinaries, type FlowValidationError, type LoadFlowResult } from '../flow/load';
+import { formatSetting, parseSetFlag, type SettingsInput } from '../flow/settings';
+import { addRunSettings, MANIFEST_SETTINGS_ENV, readRunSettings, saveRunSettings, takeManifestSettings } from '../run/run-settings';
 import { formatHostLockWait, hostLockWaits } from '../run/host-lock-waits';
 import { resolveHostLockDir } from '../worker/host-lock';
 import { flowHarnesses } from '../flow/station-harnesses';
@@ -1383,12 +1385,21 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   let budgetWallClockFlag: number | undefined;
   let appendPass = false;
   const passEvents: string[] = [];
+  const setFlags = new Map<string, string>();
+  const manifestSettings = takeManifestSettings();
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === '--append-pass') {
       appendPass = true;
     } else if (arg === '--pass-event' && i + 1 < argv.length) {
       passEvents.push(argv[++i]!);
+    } else if (arg === '--set' || arg.startsWith('--set=')) {
+      const setting = arg === '--set' && i + 1 < argv.length ? parseSetFlag(argv[++i]!) : null;
+      if (setting === null) {
+        refuse(deps, 'usage', `error: write a setting as --set name=value (got ${JSON.stringify(arg === '--set' ? argv[i] : arg)})`);
+        return 1;
+      }
+      setFlags.set(setting.name, setting.value);
     } else if (arg === '--input' && i + 1 < argv.length) {
       inputFilePath = argv[++i];
     } else if (arg === '--input-inline' && i + 1 < argv.length) {
@@ -1421,7 +1432,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   }
 
   if (!flowPath) {
-    refuse(deps, 'usage', 'usage: conduit run <flow.yaml> [--input <file>] [--input-inline <text>] [--project-root <dir>] [--json]');
+    refuse(deps, 'usage', 'usage: conduit run <flow.yaml> [--input <file>] [--input-inline <text>] [--set <name>=<value>] [--project-root <dir>] [--json]');
     return 1;
   }
 
@@ -1460,7 +1471,32 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
 
   // ── Fail-closed: validate flow before any dispatch (FR-1) ─────────────────
   const resolvedFlowPath = resolve(flowPath);
-  const result = loadFlow(resolvedFlowPath, { harnessRegistry: deps.harnessRegistry });
+
+  // ── Run-id validation ──────────────────────────────────────────────────────
+  // Validate --run-id if supplied; fall back to DEFAULT_RUN_ID otherwise.
+  // Before the load, because a run that exists has its setting values saved.
+  let effectiveRunId: string = DEFAULT_RUN_ID;
+  if (runIdFlag !== undefined) {
+    try {
+      effectiveRunId = validateRunId(runIdFlag);
+    } catch {
+      refuse(deps, 'invalid_run_id', `error: invalid run-id ${JSON.stringify(runIdFlag)} — run-id must match [A-Za-z0-9_-]{1..128}`);
+      return 1;
+    }
+  }
+
+  // Issue #220: a run that has started keeps its saved values. A new run, a
+  // new pass, and the retry of a launch that seeded nothing resolve them now.
+  const existingRun = appendPass ? null : deps.db.getRun(effectiveRunId);
+  const startedRun = existingRun !== null && existingRun.flow === resolvedFlowPath && !isFailedLaunch(deps.db, existingRun);
+  const result = loadFlow(resolvedFlowPath, {
+    harnessRegistry: deps.harnessRegistry,
+    settings: {
+      set: setFlags,
+      manifest: manifestSettings,
+      ...(startedRun && { saved: readRunSettings(deps.db.getStateDb(), effectiveRunId) ?? [] }),
+    },
+  });
   if (!result.ok) {
     for (const err of result.errors) {
       refuse(deps, 'invalid_flow', `validation error [${err.code}]: ${err.message}`);
@@ -1510,18 +1546,6 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
 
   // Ensure checkpoint schema exists before the engine loop uses it.
   ensureCheckpointSchema(deps.db.getStateDb());
-
-  // ── Run-id validation ──────────────────────────────────────────────────────
-  // Validate --run-id if supplied; fall back to DEFAULT_RUN_ID otherwise.
-  let effectiveRunId: string = DEFAULT_RUN_ID;
-  if (runIdFlag !== undefined) {
-    try {
-      effectiveRunId = validateRunId(runIdFlag);
-    } catch {
-      refuse(deps, 'invalid_run_id', `error: invalid run-id ${JSON.stringify(runIdFlag)} — run-id must match [A-Za-z0-9_-]{1..128}`);
-      return 1;
-    }
-  }
 
   // ── Per-run workspace binding (the original ingress-attribution work step 2) ───────────────────────────
   // defaults.workspace: per_run → this run's EFFECTIVE project root is a
@@ -1862,6 +1886,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
           `).run(flow.version, cgroup, effectiveRunId, process.pid);
           if (pin.changes !== 1) throw new Error('lost the run lease before seeding the pass');
           deps.db.insertCard(entryCard);
+          saveRunSettings(deps.db.getStateDb(), effectiveRunId, passNumber ?? 1, flow.settings ?? []);
           if (passEvents.length > 0) deps.db.recordPassEvents(effectiveRunId, passNumber ?? 1, passEvents);
           // A pass reopens a finished run: 'running' until this process records how
           // the pass ended, exactly as a fresh registration starts.
@@ -1958,6 +1983,8 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
         abandonLaunch(message);
         return 1;
       }
+      // The cards were seeded by someone else, so the values are saved here.
+      saveRunSettings(stateDb, effectiveRunId, 1, flow.settings ?? []);
     }
 
     // ── Resolve effective concurrency cap: flag > flow default > 1 ───────────
@@ -2091,6 +2118,7 @@ const EXIT_RESUME_BUDGET_SPENT = 6;
  */
 async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
   const callerBudgets = takeCallerBudgets();
+  const manifestSettings = takeManifestSettings();
   // Parse: resume [--rebind] [--run <id>] [--concurrency <n>] [--project-root <dir>] <flow.yaml>
   let hasRebind = false;
   let parentTokens: number | undefined;
@@ -2102,6 +2130,9 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     const arg = argv[i]!;
     if (arg === '--rebind') {
       hasRebind = true;
+    } else if (arg === '--set' || arg.startsWith('--set=')) {
+      refuse(deps, 'usage', 'error: conduit resume takes no --set. A run keeps the setting values it started with');
+      return 1;
     } else if (arg === '--budget-tokens' || arg === '--budget-wall-clock-seconds') {
       // A resumed parent passes the same ceilings to a child as on its first launch.
       const value = Number(argv[++i]);
@@ -2153,13 +2184,48 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
   const projectRootOverride = parseProjectRootFlag(argv.slice(1), usageErrors);
   if (projectRootOverride === null) return 1;
 
-  const result = loadFlow(flowPath, { harnessRegistry: deps.harnessRegistry });
-  if (!result.ok) {
-    for (const err of result.errors) {
-      refuse(deps, 'invalid_flow', `validation error [${err.code}]: ${err.message}`);
-    }
+  // Build the list of run ids to resume. With --run: just the one specified run.
+  // Without --run: query the runs table for all non-terminal runs.
+  const runIdsToResume: string[] = scopedRunId !== undefined
+    ? [scopedRunId]
+    : (() => {
+        const rows = deps.db
+          .getStateDb()
+          .prepare(
+            `SELECT run_id FROM runs WHERE status NOT IN ('done', 'complete', 'terminal', 'scrapped')`,
+          )
+          .all() as { run_id: string }[];
+        return rows.map((r) => r.run_id);
+      })();
+
+  // If no runs registered (e.g. legacy single-run DB with no runs table rows),
+  // fall back to the DEFAULT_RUN_ID sweep for back-compat.
+  const effectiveRunIds = runIdsToResume.length > 0 ? runIdsToResume : [DEFAULT_RUN_ID];
+
+  // Issue #220: each run is driven with its own saved setting values, so a
+  // sweep loads the flow once per set of values. A failed launch is skipped
+  // below, and needs no value for a required setting.
+  const loads = new Map<string, LoadFlowResult>();
+  const loadForRun = (runId: string): LoadFlowResult => {
+    const saved = readRunSettings(deps.db.getStateDb(), runId) ?? [];
+    const settings: SettingsInput = isFailedLaunch(deps.db, deps.db.getRun(runId)) ? { mode: 'declared' } : { saved, manifest: manifestSettings };
+    const key = JSON.stringify(settings);
+    const loaded = loads.get(key) ?? loadFlow(flowPath, { harnessRegistry: deps.harnessRegistry, settings });
+    loads.set(key, loaded);
+    return loaded;
+  };
+  const refuseLoad = (errors: readonly FlowValidationError[]): void => {
+    for (const err of errors) refuse(deps, 'invalid_flow', `validation error [${err.code}]: ${err.message}`);
+  };
+  // Every run's values must fit before any run is driven.
+  for (const runId of effectiveRunIds) {
+    const loaded = loadForRun(runId);
+    if (loaded.ok) continue;
+    refuseLoad(loaded.errors);
     return 1;
   }
+  // For what no setting can change: version, project root, harnesses, host locks, concurrency.
+  const result = loadForRun(effectiveRunIds[0]!) as Extract<LoadFlowResult, { ok: true }>;
 
   if (refuseWithoutHostLockDir(deps, result.flow)) return 1;
 
@@ -2187,24 +2253,6 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     ? resolve(resumeFlowDir, result.flow.project_root)
     : resumeFlowDir;
   const resumeConcurrency = concurrencyFromFlagResume ?? result.flow.defaults?.concurrency ?? 1;
-
-  // Build the list of run ids to resume. With --run: just the one specified run.
-  // Without --run: query the runs table for all non-terminal runs.
-  const runIdsToResume: string[] = scopedRunId !== undefined
-    ? [scopedRunId]
-    : (() => {
-        const rows = deps.db
-          .getStateDb()
-          .prepare(
-            `SELECT run_id FROM runs WHERE status NOT IN ('done', 'complete', 'terminal', 'scrapped')`,
-          )
-          .all() as { run_id: string }[];
-        return rows.map((r) => r.run_id);
-      })();
-
-  // If no runs registered (e.g. legacy single-run DB with no runs table rows),
-  // fall back to the DEFAULT_RUN_ID sweep for back-compat.
-  const effectiveRunIds = runIdsToResume.length > 0 ? runIdsToResume : [DEFAULT_RUN_ID];
 
   const versionMismatch = (pinned: number) => {
     refuse(
@@ -2289,7 +2337,17 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
       return 1;
     }
 
-    if (hasRebind) setPinnedFlowVersion(deps.db, result.flow.version);
+    // Read again under the lease: a driver that finished meanwhile may have saved other values.
+    const loaded = loadForRun(runId);
+    if (!loaded.ok) {
+      releaseRunLease(deps.db, runId, process.pid);
+      refuseLoad(loaded.errors);
+      return 1;
+    }
+    const flow = loaded.flow;
+    addRunSettings(deps.db, runId, flow.settings ?? []);
+
+    if (hasRebind) setPinnedFlowVersion(deps.db, flow.version);
 
     // A run that has taken passes (issue #36) has ONE token budget across all
     // of them, so its resume gets only what every earlier invocation left, as
@@ -2305,8 +2363,8 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     let spent: RunStopCause | undefined;
     let passBudgetMaxTokens: number | undefined;
     const deductedByChild = new Map<string, number>();
-    const runMaxTokens = result.flow.budgets?.run?.max_tokens;
-    const tokenWeights = result.flow.budgets?.token_weights;
+    const runMaxTokens = flow.budgets?.run?.max_tokens;
+    const tokenWeights = flow.budgets?.token_weights;
     if (runMaxTokens !== undefined && (sharedTokens || automatic)) {
       // Spend from before the last manual resume belongs to an earlier allowance.
       const before = sharedTokens ? 0 : tokensBeforeAllowance(deps.db, runId);
@@ -2320,7 +2378,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     }
     let secondsLeft: number | undefined;
     if (automatic) {
-      const limit = runWallClockSeconds(result.flow);
+      const limit = runWallClockSeconds(flow);
       const used = drivenSeconds(deps.db, runId);
       secondsLeft = limit - used;
       if (secondsLeft <= 0) {
@@ -2363,7 +2421,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
             AND r.holder_pid IS NULL
         `).all(runId) as Array<{ card_id: string; station: string; attempt: number }>;
         for (const hold of repaired) {
-          if (result.flow.stations[hold.station]?.kind !== 'subflow') continue;
+          if (flow.stations[hold.station]?.kind !== 'subflow') continue;
           // A stale hold cannot rewind an attempt or authorize a different child.
           const restored = state.query(`UPDATE cards SET status = 'ready', lane = ?, attempt = ?, stop_cause_json = NULL
                        WHERE run_id = ? AND id = ? AND lane = 'hold' AND status = 'held' AND attempt <= ?`)
@@ -2398,7 +2456,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     const resumeArgs: RunEngineArgs = {
       onHalt: cause => { haltCause = cause; },
       db: deps.db,
-      flow: result.flow,
+      flow,
       projectRoot: resumeProjectRoot,
       ...(deps.runSubflow && { runSubflow: async (invocation: SubflowInvocation) => {
         const deductedTokens = deductedByChild.get(invocation.runId) ?? 0;
@@ -2582,6 +2640,7 @@ async function cmdExplain(argv: string[], deps: CliDeps): Promise<number> {
   const result = loadFlow(resolve(flowPath), {
     harnessRegistry: deps.harnessRegistry,
     explainHarnessRegistry: deps.explainHarnessRegistry,
+    settings: { mode: 'declared' },
   });
   if (!result.ok) {
     for (const err of result.errors) {
@@ -2993,6 +3052,7 @@ async function cmdListen(argv: string[], deps: CliDeps): Promise<number> {
   let globalAlertChannel: string | undefined;
   let maxConcurrentRuns: number | undefined;
   let shutdownGraceSeconds: number | undefined;
+  let settings: ListenerConfig['settings'];
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -3071,6 +3131,7 @@ async function cmdListen(argv: string[], deps: CliDeps): Promise<number> {
     // The original listener-backpressure work: same precedence for the run backpressure cap.
     maxConcurrentRuns ??= parsed.manifest.maxConcurrentRuns;
     shutdownGraceSeconds = parsed.manifest.shutdownGraceSeconds;
+    settings = parsed.manifest.settings;
   } else {
     for (const entry of flowsValue!.split(',')) {
       const eqIdx = entry.indexOf('=');
@@ -3109,6 +3170,7 @@ async function cmdListen(argv: string[], deps: CliDeps): Promise<number> {
     ...(validateOnly && { validateOnly }),
     ...(maxConcurrentRuns !== undefined && { maxConcurrentRuns }),
     ...(shutdownGraceSeconds !== undefined && { shutdownGraceSeconds }),
+    ...(settings !== undefined && { settings }),
   });
 
   if (!result.ok) {
@@ -3245,7 +3307,7 @@ async function cmdBuild(argv: string[], deps: CliDeps): Promise<number> {
     return 1;
   }
 
-  const flowResult = loadFlow(resolve(flowArg), { harnessRegistry: deps.harnessRegistry });
+  const flowResult = loadFlow(resolve(flowArg), { harnessRegistry: deps.harnessRegistry, settings: { mode: 'declared' } });
   if (!flowResult.ok) {
     for (const err of flowResult.errors) {
       deps.io.err(`validation error [${err.code}]: ${err.message}`);
@@ -3262,6 +3324,7 @@ async function cmdBuild(argv: string[], deps: CliDeps): Promise<number> {
 function printRunStatus(runId: string, deps: CliDeps): number {
   const state = getRunState(deps.db, runId, deps.now());
   deps.io.out(formatRunState(runId, state, manualResumeGrant(deps.db, runId)));
+  for (const setting of readRunSettings(deps.db.getStateDb(), runId) ?? []) deps.io.out(formatSetting(setting));
   // Issue #230: which cards wait for a host lock, also when another card is held.
   const holder = peekRunLeaseHolder(deps.db, runId);
   if (holder !== null && isLeaseHolderAlive(holder)) for (const wait of hostLockWaits(deps.db, runId)) deps.io.out(formatHostLockWait(wait));
@@ -3625,6 +3688,7 @@ export function buildProductionDeps(): CliDeps {
   // promise, which runSpawnPath already treats as a spawn failure.
   const launchConduitRun = (
     args: string[], command: 'run' | 'resume' = 'run', claim?: string, budgets: CallerBudget[] = [],
+    env: Record<string, string> = {},
   ): { exited: Promise<{ code: number }> } => {
     // Issue #181: a child kernel gets this kernel's switch capabilities, when it holds them, so its
     // run_as stations can switch too. It lowers them from its ambient set at start.
@@ -3638,6 +3702,7 @@ export function buildProductionDeps(): CliDeps {
           ...process.env,
           ...(claim && { CONDUIT_RESUME_CLAIM: claim }),
           ...(budgets.length && { CONDUIT_SUBFLOW_BUDGETS: JSON.stringify(budgets) }),
+          ...env,
         },
       }),
     );
@@ -3749,6 +3814,15 @@ export function buildProductionDeps(): CliDeps {
     }
   };
 
+  // Issue #220: the engine manifest's setting values, by the listener's flow
+  // name. A run or resume the listener starts gets those of its own flow, apart
+  // from --set so that the environment variable still wins over them. Always
+  // set, so that a value in the listener's own environment is not passed on.
+  let listenerSettings: ListenerConfig['settings'];
+  const manifestEnv = (flowName: string | null): Record<string, string> => ({
+    [MANIFEST_SETTINGS_ENV]: JSON.stringify((flowName === null ? undefined : listenerSettings?.[flowName]) ?? {}),
+  });
+
   // The original HITL reply-and-resume work: relaunch a parked run after a HITL reply — same child-process
   // discipline as driveSubflow, `resume` subcommand. The run's recorded
   // project root re-anchors automatically (WI-593), so no --project-root here.
@@ -3759,7 +3833,7 @@ export function buildProductionDeps(): CliDeps {
         {
           stdout: null, stderr: null,
           ...(ownedRuns && { detached: true }),
-          env: { ...process.env, CONDUIT_RESUME_CLAIM: req.claim },
+          env: { ...process.env, CONDUIT_RESUME_CLAIM: req.claim, ...manifestEnv(db.getFlowIdForRun(req.runId)) },
         },
       ),
     );
@@ -3911,7 +3985,8 @@ export function buildProductionDeps(): CliDeps {
       // channel from the environment, then merge them into the boot config.
       const slackSigningSecret = process.env.CONDUIT_SLACK_SIGNING_SECRET ?? '';
       if ((config.shutdownGraceSeconds ?? 0) > 0) ownedRuns = createOwnedRuns();
-      const { secrets, hasSlackEventsBinding } = resolveIngressSecrets(config.allowlist, loadFlow);
+      listenerSettings = config.settings;
+      const { secrets, hasSlackEventsBinding } = resolveIngressSecrets(config.allowlist);
 
       if (hasSlackEventsBinding && !process.env.CONDUIT_SLACK_SIGNING_SECRET) {
         io.err(
@@ -3972,7 +4047,7 @@ export function buildProductionDeps(): CliDeps {
               // Issue #36: the next pass of an existing keyed run.
               ...(invocation.appendPass === true ? ['--append-pass'] : []),
               ...(invocation.passEvents ?? []).flatMap((eventId) => ['--pass-event', eventId]),
-            ]),
+            ], 'run', undefined, [], manifestEnv(db.getFlowIdForRun(invocation.runId))),
           }),
           // The original HITL reply-and-resume work: HITL replies relaunch the parked run via `conduit resume`.
           resumeSpawn: spawnConduitResume,
@@ -3983,7 +4058,7 @@ export function buildProductionDeps(): CliDeps {
           // WI-576: registry-aware so a malformed harness station in an
           // ingress-triggered flow fails boot (FLOW_LOAD_FAILED) rather than
           // reaching a spawned run.
-          loadFlow: (path) => loadFlow(path, { harnessRegistry }),
+          loadFlow: (path, manifest) => loadFlow(path, { harnessRegistry, settings: { manifest } }),
           // Webhook HMAC-SHA256 verification (GitHub-style X-Hub-Signature-256).
           verifyWebhookAuth: (secret, req) => {
             const sigHeader = req.headers['X-Hub-Signature-256'];
@@ -4019,9 +4094,9 @@ export function buildProductionDeps(): CliDeps {
           // the run it recovered. A synchronous Bun.spawn throw (bad binary) is a
           // transient failure — the sweep must survive it and retry within cap.
           respawn: async (event) => {
-            const launch = (args: string[]): RedriveLaunch => {
+            const launch = (args: string[], flowName: string | null): RedriveLaunch => {
               try {
-                return { result: 'spawned', ...launchConduitRun(args) };
+                return { result: 'spawned', ...launchConduitRun(args, 'run', undefined, [], manifestEnv(flowName)) };
               } catch (err) {
                 io.err(
                   `[ingress] re-drive launch for event '${event.event_id}' failed: ` +
@@ -4038,18 +4113,18 @@ export function buildProductionDeps(): CliDeps {
                 event.substrate_json,
                 '--run-id',
                 event.run_id,
-              ]);
+              ], event.flow_id);
             }
-            const flowPaths = Object.values(config.allowlist);
-            if (flowPaths.length !== 1) {
+            const flows = Object.entries(config.allowlist);
+            if (flows.length !== 1) {
               io.err(
                 `[ingress] cannot re-drive event '${event.event_id}': the pre-v9 record ` +
-                  `carries no flow attribution and the allowlist has ${flowPaths.length} ` +
+                  `carries no flow attribution and the allowlist has ${flows.length} ` +
                   `flows — marking permanently failed`,
               );
               return 'permanent_failure';
             }
-            return launch([flowPaths[0]!]);
+            return launch([flows[0]![1]], flows[0]![0]);
           },
           redriveCap,
           // The original ingress-attribution work FR-3: periodic re-drive sweep interval (default 60s);
@@ -4273,13 +4348,13 @@ export function buildReadOnlyProductionDeps(env: Record<string, string | undefin
  */
 function resolveIngressSecrets(
   allowlist: Record<string, string>,
-  load: typeof loadFlow,
 ): { secrets: Record<string, string>; hasSlackEventsBinding: boolean } {
   const secrets: Record<string, string> = {};
   let hasSlackEventsBinding = false;
 
   for (const flowPath of Object.values(allowlist)) {
-    const loaded = load(flowPath);
+    // No setting can change a channel, and the listener's own load reports what is wrong with one.
+    const loaded = loadFlow(flowPath, { settings: { mode: 'declared' } });
     if (!loaded.ok) continue;
 
     const parsed = parseIngressBinding(loaded.flow.channels?.ingress as unknown);

@@ -1473,16 +1473,16 @@ function buildV5StateFixture(opts: {
 // AC-1: Fresh DB — all six per-run tables + runs table + run_id column + SCHEMA_VERSION = 8.
 
 describe('WI-474 AC-1: fresh DB gains run_id on all per-run tables and a runs table', () => {
-  it('SCHEMA_VERSION is 16', () => {
-    expect(SCHEMA_VERSION).toBe(16);
+  it('SCHEMA_VERSION is 17', () => {
+    expect(SCHEMA_VERSION).toBe(17);
   });
 
-  it('PRAGMA user_version is 16 on a fresh DB', () => {
+  it('PRAGMA user_version is 17 on a fresh DB', () => {
     closeConduit();
     const raw = new Database(stateDbPath, { readonly: true });
     try {
       const { user_version } = raw.query('PRAGMA user_version').get() as { user_version: number };
-      expect(user_version).toBe(16);
+      expect(user_version).toBe(17);
     } finally {
       raw.close();
     }
@@ -1927,7 +1927,7 @@ describe('WI-474 AC-6: v5→v6 migration backfills DEFAULT_RUN_ID with no data l
     const check = new Database(stateDbPath, { readonly: true });
     try {
       const { user_version } = check.query('PRAGMA user_version').get() as { user_version: number };
-      expect(user_version).toBe(16);
+      expect(user_version).toBe(17);
     } finally {
       check.close();
     }
@@ -2020,7 +2020,7 @@ describe('WI-474 AC-7: migration idempotency', () => {
     }).not.toThrow();
   });
 
-  it('re-opening a current DB leaves SCHEMA_VERSION unchanged at 16', () => {
+  it('re-opening a current DB leaves SCHEMA_VERSION unchanged at 17', () => {
     closeConduit();
     db = openConduitDB({ stateDbPath, journalDbPath });
     closeConduit();
@@ -2028,7 +2028,7 @@ describe('WI-474 AC-7: migration idempotency', () => {
     const check = new Database(stateDbPath, { readonly: true });
     try {
       const { user_version } = check.query('PRAGMA user_version').get() as { user_version: number };
-      expect(user_version).toBe(16);
+      expect(user_version).toBe(17);
     } finally {
       check.close();
     }

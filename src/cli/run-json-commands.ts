@@ -57,11 +57,11 @@ export function errorJsonLine(err: unknown): string {
 /** Flags of run, resume and their subcommands that take the next argument as their value. */
 const VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--run', '--run-id', '--flow', '--run-key', '--input', '--input-inline', '--pass-event',
-  '--budget-tokens', '--budget-wall-clock-seconds', '--concurrency', '--project-root',
+  '--budget-tokens', '--budget-wall-clock-seconds', '--concurrency', '--project-root', '--set',
 ]);
 
 /** The ones whose value can be any text, so `--input-inline --json` passes the input "--json". */
-const TEXT_FLAGS: ReadonlySet<string> = new Set(['--input-inline', '--run-key', '--pass-event']);
+const TEXT_FLAGS: ReadonlySet<string> = new Set(['--input-inline', '--run-key', '--pass-event', '--set']);
 
 /**
  * Is `flag` given as a flag, not as another flag's value? In `--run --json` it

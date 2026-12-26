@@ -15,6 +15,8 @@
 import { DEFAULT_RUN_ID, type ConduitDB, type StoredCardLogEntry, type StoredHarnessEvent, type StoredJournalSpan } from '../persistence/db';
 import { deriveKeyedIngressRunId } from '../ingress/run-id';
 import { readFlowBudgetView } from './budget-usage';
+import { readRunSettings } from './run-settings';
+import type { ResolvedSetting } from '../types/kernel';
 import { hostLockWaits } from './host-lock-waits';
 import { isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness } from './run-lock';
 import { checkRunAppendable, leafRows, nextPassNumber, runBudgetTokens, type RunNotAppendableState } from './run-passes';
@@ -109,6 +111,8 @@ export interface RunStatusJson {
   /** Cards that wait for a host lock now (issue #230). Empty unless a live process drives the run. */
   host_lock_waits: HostLockWaitJson[];
   passes: RunPassesJson;
+  /** The setting values of the newest pass (issue #220). Empty when none were saved. */
+  settings: ResolvedSetting[];
   ingress: RunIngressJson | null;
 }
 
@@ -258,6 +262,7 @@ export function buildRunStatus(
         card_id: cardId, station, lock, since: isoSeconds(since),
       })),
       passes: buildPasses(db, runId, driven, now),
+      settings: (readRunSettings(db.getStateDb(), runId) ?? []).map(({ name, value, source }) => ({ name, value, source })),
       ingress: buildIngress(db, runId),
     };
   })();
@@ -382,7 +387,7 @@ export function buildRunUsage(db: ConduitDB, runId: string): RunUsageJson {
   // The weights and the ceiling come from the flow file as it is now, which is
   // what `--append-pass` and `conduit resume` load.
   const flow = db.getRun(runId)?.flow;
-  const view = flow === undefined ? null : readFlowBudgetView(flow);
+  const view = flow === undefined ? null : readFlowBudgetView(flow, readRunSettings(db.getStateDb(), runId));
   return {
     schema: RUN_USAGE_SCHEMA,
     run_id: runId,
