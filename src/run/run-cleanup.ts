@@ -63,8 +63,11 @@ export function formatRunCleanup({ startedAt, finishedAt }: RunCleanup): string 
  * Automatic recovery that had stopped belongs to the work whose files are gone.
  */
 export function clearRunCleanup(db: ConduitDB, runId: string): void {
-  const cleared = db.getStateDb().query('DELETE FROM run_cleanups WHERE run_id = ?').run(runId).changes;
-  if (cleared > 0) db.getStateDb().query('UPDATE runs SET resume_stopped = 0, resume_attempts = 0 WHERE run_id = ?').run(runId);
+  const state = db.getStateDb();
+  state.transaction(() => {
+    const cleared = state.query('DELETE FROM run_cleanups WHERE run_id = ?').run(runId).changes;
+    if (cleared > 0) state.query('UPDATE runs SET resume_stopped = 0, resume_attempts = 0 WHERE run_id = ?').run(runId);
+  })();
 }
 
 /**
@@ -167,6 +170,7 @@ export function finishRunCleanup(
 
 /** Why the folder found is not the one the run worked in, or null. Without a folder, the empty place must be the recorded one. */
 function cleanedElsewhere(db: ConduitDB, projectRoot: string, runId: string, opened: OpenedRunFolder): string | null {
+  // For a run with a folder of its own, its recorded project root is that folder.
   const recorded = db.getRun(runId)?.project_root ?? null;
   const why = `the run is recorded with the project root '${recorded}'`;
   if (opened.status === 'open') return recorded !== null && realPathOf(recorded) === opened.folder.path ? null : why;

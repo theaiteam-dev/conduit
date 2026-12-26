@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
 import type { Card, FlowConfig, FlowRetention } from '../types/kernel';
+import { newResumeClaim } from '../ingress/gated-resume';
 import { acquireResumeLease } from './interruption';
 import { finishRunCleanup, getRunCleanup, isRunCleaned, subflowChildRunId } from './run-cleanup';
 import { acquireRunLease, leaseClaimFor, leaseClock } from './run-lock';
@@ -162,6 +163,11 @@ describeLinux('run folder retention (issue #222)', () => {
     ['parked', 'a rate-limit park', () => run('r', { ...halted, outcome: 'parked' })],
     ['queued', 'an accepted event', () => { run('r'); event('e1', 'r', 'accepted'); }],
     ['queued', 'a failed launch under the cap', () => { run('r', { status: 'running', outcome: null, cards: [] }); event('e1', 'r', 'failed'); }],
+    ['queued', 'a reserved resume', () => { run('r', halted); sql("UPDATE runs SET resume_claim = ? WHERE run_id = 'r'", newResumeClaim()); }],
+    ['queued', 'a reply that waits to resume it', () => {
+      run('r', halted);
+      sql("INSERT INTO pending_hitl_resumes (run_id, card_id, station, attempt) VALUES ('r', 'entry-r', 'a', 1)");
+    }],
     ['pending_pass', 'an event waiting to be the next pass', () => {
       run('r');
       event('e1', 'r', 'spawned');

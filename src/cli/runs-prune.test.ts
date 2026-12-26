@@ -241,6 +241,19 @@ ${retention}
     expect((await cli('run', 'status', '--run', 'r1', '--json')).json()).toMatchObject({ files_removed_at: null, passes: { last: 2 } });
   });
 
+  it('stopped recovery blocks a pass until the files are gone, since then no work is left to resume', async () => {
+    await oldRun('r1');
+    db.getStateDb().query("UPDATE runs SET resume_stopped = 1 WHERE run_id = 'r1'").run();
+    const pass = () => cli('run', flowPath, '--run-id', 'r1', '--input-inline', '{"n":2}', '--append-pass');
+    const passes = async () => (await cli('run', 'status', '--run', 'r1', '--json')).json().passes;
+    expect((await pass()).code).toBe(EXIT_PASS_REFUSED);
+    expect(await passes()).toMatchObject({ can_append: false, blocked_by: 'recovery_stopped' });
+    await cli('runs', 'prune', flowPath);
+    expect(await passes()).toMatchObject({ can_append: true });
+    expect((await pass()).code).toBe(0);
+    expect(db.getStateDb().query("SELECT resume_stopped FROM runs WHERE run_id = 'r1'").get()).toEqual({ resume_stopped: 0 });
+  });
+
   it('a new pass first finishes a cleanup that was interrupted', async () => {
     await oldRun('r1');
     writeFileSync(join(folder('r1'), 'old-checkout.txt'), 'half gone');
