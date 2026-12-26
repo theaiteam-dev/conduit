@@ -1145,7 +1145,7 @@ export function createOpenCodeHarnessAdapter(config: OpenCodeHarnessAdapterConfi
           for (const u of usageByMessage.values()) {
             tokens += u.total;
             // A subagent can run another model, so the free list is applied to each message's own.
-            const messageCost = callCost(u.cost, u.qualifiedModel ?? call.model ?? config.model, config.freeModels);
+            const messageCost = callCost(u.cost, u.qualifiedModel ?? u.model ?? call.model ?? config.model, config.freeModels);
             if (messageCost !== null) cost += messageCost;
             else if (u.total > 0) unpriced = true;
             input += u.input;

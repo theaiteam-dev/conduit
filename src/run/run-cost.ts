@@ -80,7 +80,7 @@ export function runCost(db: ConduitDB, runId: string): CostTotal {
 }
 
 /** `$1.24`, or four decimals below a dollar, where most single calls are. */
-function dollars(usd: number): string {
+export function dollars(usd: number): string {
   if (usd > 0 && usd < 0.0001) return '<$0.0001';
   return `$${usd.toFixed(usd > 0 && usd < 1 ? 4 : 2)}`;
 }
