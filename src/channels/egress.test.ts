@@ -260,7 +260,7 @@ describe('HITL hold + reply (AC3)', () => {
         applyHitlReply(db!, correlationId, 'variant-B');
 
         // The selection is queryable after the held → ready transition.
-        expect(getRecordedHitlSelection(db!, 'c1')).toBe('variant-B');
+        expect(getRecordedHitlSelection(db!, 'c1', DEFAULT_RUN_ID)).toBe('variant-B');
 
         const spans = db!.getJournalSpans('c1');
         const sel = spans.find((s) => s.name === 'hitl.selection');
@@ -272,7 +272,7 @@ describe('HITL hold + reply (AC3)', () => {
 
   it('does NOT record a selection when the reply is ignored (unknown card)', () => {
     applyHitlReply(db!, 'hitl::ghost::n', 'B');
-    expect(getRecordedHitlSelection(db!, 'ghost')).toBeNull();
+    expect(getRecordedHitlSelection(db!, 'ghost', DEFAULT_RUN_ID)).toBeNull();
   });
 });
 

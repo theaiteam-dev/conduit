@@ -47,6 +47,7 @@ import { DEFAULT_RUN_ID, parseColumn, type ConduitDB, type JournalSpanInput, typ
 import { DEFAULT_MAX_EXECUTION_ATTEMPTS } from '../types/kernel';
 import type { FlowConfig, StationConfig, FanInPolicyConfig, StationOutput, Card } from '../types/kernel';
 import { planTick } from './tick';
+import { currentAnswer, openQuestion, questionId, type AskedCard } from './rank-question';
 import { evaluateSkipWhen, describeSkipWhen } from './skip-when';
 import { addFailure, fallbackDestination, visitFailures, writeFallback, type VisitFailures } from './harness-fallback';
 import {
@@ -140,8 +141,6 @@ import {
   egressSend,
   egressSendFile,
   postHitlHold,
-  getRecordedHitlSelection,
-  getRecordedHitlSelectionDetail,
   createSlackTransport,
   createFilesInfoReconciler,
   applyHoldTimeout,
@@ -6864,9 +6863,9 @@ interface RankStationArgs {
  * routes based on the resulting RankDecision — deliberately has NO auto-pick
  * path (FR-14 / NFR-3).
  *
- * Resume path (recorded selection): if `getRecordedHitlSelection` returns a
- * non-null value (human replied via `conduit reply`), advance the card directly
- * to `happyPathNext` — no re-run of the critic, no re-post to Slack.
+ * Resume path (recorded selection): if `currentAnswer` finds an answer to this
+ * card's question at this station and attempt, advance the card directly to
+ * `happyPathNext`: no re-run of the critic, no re-post to Slack.
  *
  * First-time path:
  *   await_selection  — outbox-guarded `postHitlHold`, park card as held.
@@ -6899,18 +6898,18 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
   }
 
   // ── Resume path: recorded selection un-parks the card ────────────────────
-  // A human has replied (via `conduit reply` / WI-394). Advance directly to
-  // happyPathNext without re-running the critic or re-posting the HITL prompt.
-  const recordedSelection = getRecordedHitlSelection(db, cardId, runId);
-  if (recordedSelection !== null) {
+  // A human has answered this question (via `conduit reply` / WI-394). Advance
+  // directly to happyPathNext without re-running the critic or re-posting the
+  // HITL prompt. An answer to another question does not count (issue #261).
+  const question = { runId, cardId, station: stationId, attempt: card.attempt };
+  const answer = currentAnswer(db, question);
+  if (answer !== null) {
     // The original HITL reply-and-resume work FR-4: surface the selection as a flow-facing artifact so
     // downstream stations consume the pick like any other input. Written
     // BEFORE the card advances — the next station's dispatch must find the
     // file on disk. The write is idempotent (same selection → same bytes) and
     // path-guarded like every other kernel-written output.
     if (rankCheck.selectionOut !== undefined) {
-      const detail = getRecordedHitlSelectionDetail(db, cardId, runId);
-
       // Containment (SPEC §7): confine the write target to the project root,
       // symlink-resolved. deliverPathWithinRoot catches a lexical `..`-escape and
       // an EXISTING symlinked leaf; a bare startsWith (the previous check) missed
@@ -6920,8 +6919,8 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
       // These escalations run on the RESUME path with a human selection already
       // recorded, so they route the card to the terminal 'hold' lane
       // (moveToHoldLane) rather than holding in-place: a status-only hold at the
-      // rank lane would be immediately re-armed by pollHeldRankCards (a recorded
-      // selection un-holds it), livelocking against the containment failure. A
+      // rank lane would leave a failure at a station a person has already
+      // answered, which looks like a card still waiting for its answer. A
       // contradictory selection_out is a genuine dead-end for a human, not a
       // retryable park (SPEC: escalate ambiguity, never auto-reverse).
       const contained = deliverPathWithinRoot(projectRoot, rankCheck.selectionOut);
@@ -6940,7 +6939,7 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
       // content. No Date.now(): the correlation id already uniquely names the
       // human's answer; a wall-clock stamp would break resume determinism.
       const selectionBytes = JSON.stringify(
-        { selection: recordedSelection, correlation_id: detail?.correlationId ?? null },
+        { selection: answer.selection, correlation_id: answer.correlationId },
         null,
         2,
       );
@@ -7132,7 +7131,7 @@ async function executeRankStation(args: RankStationArgs): Promise<boolean> {
       // and a button tap would resolve to the newest run, flipping the wrong
       // card. Crash-recovery still locates the pending row (same inputs → same
       // key) and skips the re-post via reconcileOnResume.
-      const correlationId = `hitl::${runId}::${cardId}::${stationId}::${card.attempt}`;
+      const correlationId = questionId(question);
       const botToken = process.env.SLACK_BOT_TOKEN ?? '';
       // This transport posts the ask text AND uploads ask_attach files
       // (egressSendFile below), so it needs both budgets.
@@ -7757,88 +7756,58 @@ function toFanInPolicy(config: number | FanInPolicyConfig | undefined): FanInPol
   }
 }
 
-/**
- * (c) Held-exit for rank HITL stations (WI-398).
- *
- * When a held card at a rank station has a human selection recorded (via
- * `conduit reply` / WI-394), un-hold it (status → ready, lane unchanged) so
- * the next planTick dispatches it. The rank station handler then reads the
- * selection and advances to happyPathNext rather than re-running the critic.
- *
- * If no selection is recorded, the card stays held — the kernel NEVER
- * auto-picks a candidate (AC3 / FR-14 / NFR-3).
- *
- * @returns true iff the card was successfully un-held.
- */
-function handleHeldExitFanOut(db: ConduitDB, cardId: string, _stationId: string, runId: string = DEFAULT_RUN_ID): boolean {
-  const selection = getRecordedHitlSelection(db, cardId, runId);
-  if (selection === null) {
-    // No human selection recorded yet — stay held.
-    return false;
-  }
-
-  // Un-hold: status → ready, lane unchanged. The next planTick dispatches
-  // the card at the rank station where it reads the selection and advances.
-  const changes = db
-    .getStateDb()
-    .prepare("UPDATE cards SET status = 'ready', stop_cause_json = NULL WHERE run_id = $runId AND id = $id AND status = 'held'")
-    .run({ $runId: runId, $id: cardId }).changes;
-
-  return changes > 0;
+/** A held card at a rank station that waits for a person's answer, and nothing else. */
+interface WaitingCard extends AskedCard {
+  /** The question's id, as it was asked. */
+  correlationId: string;
 }
 
 /**
- * Poll all held cards at rank stations and un-hold any that have a recorded
- * human selection. Called in the main loop's terminal check (WI-398) so that
- * a resume run with a recorded selection can advance past the rank station.
+ * The run's cards that wait for a person at a rank station. A card held there
+ * for another cause, such as `effect_unresolved`, is not one of them: neither
+ * an answer nor a timeout may move it (issue #261).
+ */
+function waitingRankCards(db: ConduitDB, stateDb: Database, runId: string, flow: FlowConfig): WaitingCard[] {
+  const heldRows = stateDb
+    .prepare("SELECT id, lane, attempt, stop_cause_json FROM cards WHERE run_id = $runId AND status = 'held'")
+    .all({ $runId: runId }) as Array<{ id: string; lane: string; attempt: number; stop_cause_json: string | null }>;
+  return heldRows.flatMap((row) => {
+    const stationConfig = flow.stations[row.lane];
+    if (!stationConfig || !isRankStation(stationConfig)) return [];
+    const card = { runId, cardId: row.id, station: row.lane, attempt: row.attempt };
+    const correlationId = openQuestion(db, card, row.stop_cause_json);
+    return correlationId === null ? [] : [{ ...card, correlationId }];
+  });
+}
+
+/**
+ * (c) Held-exit for rank HITL stations (WI-398).
+ *
+ * Un-hold (status → ready, lane unchanged) each card whose current question has
+ * an answer, so the next planTick dispatches it and the rank station handler
+ * reads the answer and advances. Without one the card stays held: the kernel
+ * NEVER auto-picks a candidate (AC3 / FR-14 / NFR-3).
  *
  * @returns true iff at least one held rank card was un-held.
  */
 function pollHeldRankCards(db: ConduitDB, stateDb: Database, runId: string, flow: FlowConfig): boolean {
-  const heldRows = stateDb
-    .prepare("SELECT id, lane FROM cards WHERE run_id = $runId AND status = 'held'")
-    .all({ $runId: runId }) as Array<{ id: string; lane: string }>;
-
-  if (heldRows.length === 0) return false;
-
-  let anyAdvanced = false;
-  for (const row of heldRows) {
-    const stationConfig = flow.stations[row.lane];
-    if (!stationConfig || !isRankStation(stationConfig)) continue;
-    if (handleHeldExitFanOut(db, row.id, row.lane)) {
-      anyAdvanced = true;
-    }
+  let anyReleased = false;
+  for (const card of waitingRankCards(db, stateDb, runId, flow)) {
+    if (currentAnswer(db, card) === null) continue;
+    const { changes } = stateDb
+      .prepare("UPDATE cards SET status = 'ready', stop_cause_json = NULL WHERE run_id = $runId AND id = $id AND status = 'held'")
+      .run({ $runId: runId, $id: card.cardId });
+    if (changes > 0) anyReleased = true;
   }
-  return anyAdvanced;
+  return anyReleased;
 }
 
-/**
- * Most recent HITL correlation id surfaced on a card's log, or null.
- *
- * The await_selection path (executeRankStation) records the stable correlation
- * id as a `terminal` card_log entry. Its presence is what distinguishes a
- * genuine HITL selection-wait from an escalation hold (contradictory state),
- * which carries no correlation id and must NEVER be auto-resolved by a timeout.
- */
-function hitlCorrelationId(db: ConduitDB, runId: string, cardId: string): string | null {
-  const log = db.getCardLogForRun(runId, cardId);
-  for (let i = log.length - 1; i >= 0; i--) {
-    const entry = log[i]!;
-    if (entry.kind === 'terminal' && entry.reason.startsWith('hitl::')) return entry.reason;
-  }
-  return null;
-}
-
-/** Read the durable `hitl.held_at` journal span for a card, or null if unset. */
-function readHeldAt(db: ConduitDB, runId: string, cardId: string): number | null {
-  const spans = db.getJournalSpansForRun(runId, cardId);
-  for (let i = spans.length - 1; i >= 0; i--) {
-    const span = spans[i]!;
-    if (span.name === 'hitl.held_at' && typeof span.attributes.held_at === 'number') {
-      return span.attributes.held_at as number;
-    }
-  }
-  return null;
+/** When the card's current question was first seen held (its `hitl.held_at` span), or null if unset. */
+function readHeldAt(db: ConduitDB, card: AskedCard): number | null {
+  const span = db.getJournalSpansForRun(card.runId, card.cardId).findLast((s) =>
+    s.name === 'hitl.held_at' && s.station === card.station && s.attempt === card.attempt &&
+    typeof s.attributes.held_at === 'number');
+  return span ? (span.attributes.held_at as number) : null;
 }
 
 /**
@@ -7893,33 +7862,22 @@ function pollHeldTimeouts(
   }
   const policy: OnTimeout = onTimeout;
 
-  const heldRows = stateDb
-    .prepare("SELECT id, lane, attempt FROM cards WHERE run_id = $runId AND status = 'held'")
-    .all({ $runId: runId }) as Array<{ id: string; lane: string; attempt: number }>;
-  if (heldRows.length === 0) return false;
-
   let anyResolved = false;
-  for (const row of heldRows) {
-    const stationConfig = flow.stations[row.lane];
-    if (!stationConfig || !isRankStation(stationConfig)) continue;
+  for (const card of waitingRankCards(db, stateDb, runId, flow)) {
+    const { cardId, station, attempt, correlationId } = card;
 
-    // Only genuine HITL selection-waits time out — an escalation hold (no
-    // correlation id) awaits human judgment and must never be auto-resolved.
-    const correlationId = hitlCorrelationId(db, runId, row.id);
-    if (correlationId === null) continue;
-
-    // A recorded reply beats a timeout — leave it for the reply-driven held-exit.
-    if (getRecordedHitlSelection(db, row.id, runId) !== null) continue;
+    // A recorded reply beats a timeout: leave it for the reply-driven held-exit.
+    if (currentAnswer(db, card) !== null) continue;
 
     // Lazy-stamp "held since" on the injected clock; the window is measured from
     // when the timeout poller first observed the hold (≈ park time).
-    let heldAt = readHeldAt(db, runId, row.id);
+    let heldAt = readHeldAt(db, card);
     if (heldAt === null) {
       db.appendJournalSpan({
         runId,
-        cardId: row.id,
-        station: row.lane,
-        attempt: row.attempt,
+        cardId,
+        station,
+        attempt,
         name: 'hitl.held_at',
         attributes: { held_at: currentNow, correlation_id: correlationId },
       });
@@ -7930,18 +7888,18 @@ function pollHeldTimeouts(
     if (policy === 'proceed_with_findings') {
       // Advance PAST the rank station (no winner picked) rather than letting
       // applyHoldTimeout re-ready the card in place, which would re-hold it.
-      const nextLane = happyPathNext[row.lane] ?? null;
+      const nextLane = happyPathNext[station] ?? null;
       if (nextLane === null) continue;
       const isTerminal = terminalLanes.has(nextLane);
       db.appendJournalSpan({
         runId,
-        cardId: row.id,
-        station: row.lane,
-        attempt: row.attempt,
+        cardId,
+        station,
+        attempt,
         name: 'hitl.timeout',
         attributes: { applied: policy, correlation_id: correlationId },
       });
-      advanceCard(stateDb, db, row.id, row.lane, row.lane, row.attempt, nextLane, isTerminal ? 'complete' : 'ready', 0, runId);
+      advanceCard(stateDb, db, cardId, station, station, attempt, nextLane, isTerminal ? 'complete' : 'ready', 0, runId);
       anyResolved = true;
       continue;
     }
@@ -7951,9 +7909,9 @@ function pollHeldTimeouts(
     if (result.matched) {
       db.appendJournalSpan({
         runId,
-        cardId: row.id,
-        station: row.lane,
-        attempt: row.attempt,
+        cardId,
+        station,
+        attempt,
         name: 'hitl.timeout',
         attributes: { applied: policy, correlation_id: correlationId },
       });

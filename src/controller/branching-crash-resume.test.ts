@@ -362,7 +362,7 @@ describe('crash after selection recorded, before held card advances (AC5)', () =
     // CRASH here: selection recorded, card 'ready', not yet advanced to delivery.
 
     // Resume: the recorded selection survived the crash (durable).
-    const selection = getRecordedHitlSelection(db, 'parent');
+    const selection = getRecordedHitlSelection(db, 'parent', DEFAULT_RUN_ID);
     expect(selection).toBe('child-1');
 
     // Re-ask guard: a recorded selection means the human is NOT prompted again.
