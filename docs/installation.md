@@ -59,16 +59,41 @@ docker build -t conduit-engine:1.0.0 .
 >
 > | Step | Purpose |
 > |------|---------|
-> | `FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc AS llexec` + `gcc -static` | Build stage: compiles the Landlock write-confinement helper (`native/llexec/llexec.c`) as a static binary. The base is pinned by the digest of the `alpine:3.20` multi-arch index, so every build uses the same toolchain; the Dockerfile comment above the `FROM` says how to move it. Nothing else from this stage reaches the image |
+> | `FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc AS llexec` + `gcc -static` | Build stage: compiles the Landlock write-confinement helper (`native/llexec/llexec.c`) as a static binary. The base is pinned by the digest of the `alpine:3.20` multi-arch index, so every build uses the same toolchain; the Dockerfile comment above the `FROM` says how to move it. Only `llexec` and `tini` are copied out of this stage |
 > | `FROM oven/bun:1.3.11-slim` | Pinned Bun runtime, the image's base — see [§7](#7-bump-the-bun-version) to change it |
 > | `COPY --from=llexec /llexec /usr/local/bin/llexec` | The helper overlapped harness calls run under (reported by the `write-confinement` doctor probe) |
+> | Download of the static `tini` v0.19.0 release binary, `COPY --from=llexec /tini /usr/local/bin/tini` | The init that runs as PID 1. The Dockerfile pins the version and one SHA-256 per architecture (amd64 and arm64), and the build fails on a mismatch, on any other architecture, or if the binary does not run |
 > | Create `conduit` user/group | Least-privilege execution — the container never runs as root |
 > | `WORKDIR /app` | Relative paths such as `examples/branching/flow.yaml` resolve here |
 > | `COPY package.json bun.lock ./` + `bun install --omit=optional` | Dependency layer cached independently of source changes. Optional dependencies are skipped: they are the Agent SDK's bundled platform binaries, which the `agent-sdk` adapter does not use, and OpenTUI's native renderers. The renderer for the image's own platform is then installed on its own, because `conduit watch` needs it |
 > | `COPY . .` | Full source tree — `.dockerignore` strips secrets and state (see [§3](#3-run-a-single-container-engine)) |
 > | `RUN mkdir -p /data && chown conduit:conduit /data` | Mount point for `conduit.sqlite`; must be writable by the non-root user |
 > | `USER conduit` | Drop privileges before the ENTRYPOINT |
-> | `ENTRYPOINT ["bun", "src/cli/main.ts"]` | Every `docker run <img> <args>` becomes `conduit <args>` |
+> | `ENTRYPOINT ["/usr/local/bin/tini", "-s", "--", "bun", "src/cli/main.ts"]` | Every `docker run <img> <args>` becomes `conduit <args>`, started by `tini` (see below) |
+
+### PID 1 and leftover processes
+
+A command a station starts can leave a process behind. When that process ends, the
+container's PID 1 has to collect it, or it stays as a zombie and counts against the
+container's process limit. `bun` does not do this, so the image runs `tini` as PID 1 and
+`tini` starts the kernel.
+
+- **Signals and exit codes.** `tini` passes `docker stop`'s SIGTERM to the kernel and
+  exits with the kernel's exit code. `docker stop` ends a listener with exit code 0. A run
+  stopped while a station command is running exits with 143.
+- **`docker run --init`**, or Compose `init: true`, is not needed and does no harm.
+- **`docker exec` and `HEALTHCHECK`** do not go through ENTRYPOINT. What they leave behind
+  is collected by the same PID 1.
+- **Your own entrypoint.** `--entrypoint`, Compose `entrypoint:` and an `ENTRYPOINT` in an
+  image built from this one replace `tini`. Start the kernel through it at the end of your
+  script, or run the container with `--init`:
+
+  ```sh
+  exec tini -s -- bun src/cli/main.ts "$@"
+  ```
+
+  `-s` lets `tini` collect processes when it is not PID 1. The relative path needs the
+  image's working directory, `/app`.
 
 ---
 

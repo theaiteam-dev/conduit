@@ -14,7 +14,7 @@
 # Build the referenced per-flow image first, e.g. `branching-flow` from
 # docs/installation.md. Override with CONDUIT_FLOW_IMAGE=my-flow:tag.
 # The ENTRYPOINT in the flow image is inherited from conduit-engine:
-# `bun src/cli/main.ts`; compose `command:` forwards the subcommand.
+# `tini -s -- bun src/cli/main.ts`; compose `command:` forwards the subcommand.
 
 services:
   listener:

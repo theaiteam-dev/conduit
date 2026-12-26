@@ -15,7 +15,7 @@
  *     compose is absent it is reported SKIPPED, not silently passed.
  *
  * Wiring facts (from the Dockerfile + src/cli/main.ts):
- *   - Per-flow images inherit ENTRYPOINT ["bun", "src/cli/main.ts"], so the
+ *   - Per-flow images inherit the engine ENTRYPOINT (tini, then bun src/cli/main.ts), so the
  *     SUBCOMMAND is forwarded as the compose `command`: the listener runs
  *     `listen`, the kernel runs `run`.
  *   - The model-endpoint env var is CONDUIT_BASE_URL (FR-9): both engine services

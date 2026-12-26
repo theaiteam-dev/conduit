@@ -46,6 +46,14 @@ historical context, not public releases or public repository history.
 
 ### Changed
 
+- The engine image runs `tini` as PID 1, which starts the kernel
+  ([#233](https://github.com/theaiteam-dev/conduit/issues/233)). Before, `bun`
+  was PID 1 and did not collect processes that stations or health checks left
+  behind, so they stayed as zombies until the container could start no more.
+  Arguments, exit codes and `docker run --init` work as before, and images
+  built by `conduit build` inherit it once they are rebuilt. A container that
+  sets its own entrypoint does not get the init. End its script with
+  `exec tini -s -- bun src/cli/main.ts "$@"`.
 - A flow with an unsafe argument now fails at load. Before, the run stopped
   when the station started, after every station before it had run
   ([#229](https://github.com/theaiteam-dev/conduit/issues/229)).
