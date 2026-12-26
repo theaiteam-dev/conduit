@@ -108,7 +108,7 @@ function expectShape(value: unknown, shape: Shape, at = '$'): void {
 
 const STATUS_SHAPE: Shape = {
   schema: 'string', run_id: 'string', flow_path: 'string|null', state: 'string', outcome: 'string|null',
-  created_at: 'string|null', driven: 'boolean', release_at: 'string|null', cause: 'object|null',
+  created_at: 'string|null', driven: 'boolean', files_removed_at: 'string|null', release_at: 'string|null', cause: 'object|null',
   cards: { total: 'number', done: 'number', scrapped: 'number', held: 'number', unfinished: 'number' },
   stopped_cards: [{
     card_id: 'string', lane: 'string', status: 'string', station: 'string', attempt: 'number', reason: 'string|null',

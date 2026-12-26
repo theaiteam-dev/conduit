@@ -11,6 +11,7 @@ version promise and it changes between releases.
 | `conduit run export --run <id> [--harness-events]` | `conduit.run-export/v1` (always JSON) |
 | `conduit run <flow.yaml> ... --json` | `conduit.run-status/v1` when the run ends |
 | `conduit resume <flow.yaml> --run <id> --json` | `conduit.run-status/v1` when the run ends |
+| `conduit runs prune <flow.yaml> [--dry-run] --json` | `conduit.runs-prune/v1` when the pass ends |
 
 `conduit run usage` without `--json` prints the same rows as a text table.
 
@@ -80,6 +81,7 @@ as stored and are outside this promise.
   "outcome": "halted",
   "created_at": "2026-12-25T02:52:11.000Z",
   "driven": false,
+  "files_removed_at": null,
   "release_at": null,
   "cause": {
     "code": "budget_exceeded",
@@ -116,6 +118,7 @@ as stored and are outside this promise.
 | `outcome` | string or null | `complete`, `halted` or `parked`, as recorded when the last invocation ended. Null while a live process drives the run, and when none has recorded one. |
 | `created_at` | string or null | When the run was registered. |
 | `driven` | boolean | Whether the process that holds the run's lease is alive. |
+| `files_removed_at` | string or null | When the flow's [`retention`](../SPEC.md#removing-old-run-folders-retention) rules removed the run's files. Such a run cannot be resumed. Null again once it takes a new pass. |
 | `release_at` | string or null | When the provider's rate limit is expected to clear. Set only when `state` is `parked`. |
 | `cause` | object or null | Why the run stopped, as a [stop cause](#stop-causes). Null for a run that completed, while a live process drives the run, and for a run that stopped before the engine recorded causes. |
 | `cards` | object | Card counts. `total` is the sum of the other four. |
@@ -413,6 +416,60 @@ its `kind` does not use are null.
 | `agent_id` | string or null | The subagent the event came from. |
 | `reason` | string or null | The recorded reason. |
 
+## `conduit.runs-prune/v1`
+
+One pass of a flow's [`retention`](../SPEC.md#removing-old-run-folders-retention) rules. The
+command exits 0 when the pass ran, also when it removed nothing, and 1 with an error
+object when it could not. The text form of the report goes to stderr.
+
+```json
+{
+  "schema": "conduit.runs-prune/v1",
+  "flow_path": "/flow/flow.yaml",
+  "dry_run": false,
+  "removed": [
+    {
+      "run_id": "job-1", "kind": "completed", "last_active_at": "2026-12-01T02:52:11.000Z",
+      "removed_files": 812, "kept_files": 3, "freed_bytes": 73400320, "folder_removed": false
+    }
+  ],
+  "kept": [
+    {
+      "run_id": "job-2", "reason": "held", "detail": "card 'entry-job-2' waits for a person",
+      "last_active_at": "2026-12-02T11:00:00.000Z", "past_limit": true
+    }
+  ],
+  "unknown_folders": [],
+  "freed_bytes": 73400320,
+  "size_bytes_before": 98566144,
+  "size_bytes_after": 25165824,
+  "max_size_bytes": 20000000000,
+  "alert": null
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `flow_path` | string | The flow file. |
+| `dry_run` | boolean | With `--dry-run`, `removed` lists what a pass would remove. |
+| `removed[].kind` | string | `completed` or `failed`: the limit that applied. |
+| `removed[].last_active_at` | string | The run's last activity, from which its age counts. |
+| `removed[].removed_files` | number | Files and links removed. |
+| `removed[].kept_files` | number | Files that match a `keep` pattern. |
+| `removed[].freed_bytes` | number | Disk space freed. A file with a hard link outside the folder frees none. |
+| `removed[].folder_removed` | boolean | False when files are still in the folder. |
+| `kept[].reason` | string | Why the run stays, one of the [reasons](../SPEC.md#removing-old-run-folders-retention). New values can be added. |
+| `kept[].detail` | string | Text for people. |
+| `kept[].past_limit` | boolean | Whether the run is past its age limit. |
+| `unknown_folders` | array of strings | Folders that belong to no recorded run. Nothing removes them. |
+| `freed_bytes` | number | The sum over `removed`. |
+| `size_bytes_before`, `size_bytes_after` | number or null | Disk space the flow's run folders use. Null unless the flow sets `max_size_gb`. On a dry run `size_bytes_after` is an estimate. |
+| `max_size_bytes` | number or null | The flow's limit. |
+| `alert` | string or null | What the listener would alert about. |
+
+A run with files that could not be removed is in both lists, with the reason
+`not_removable`.
+
 ## Errors
 
 ```json
@@ -430,6 +487,6 @@ Decide on `code`. `message` is text for people and its wording can change.
 | `schema_mismatch` | The state database was written by an engine with another schema version. |
 | `invalid_flow` | The flow file does not load, or its version is not the one the run recorded. |
 | `preflight_failed` | Something the flow needs is missing, such as an API key, a gateway URL or a harness binary. |
-| `run_locked` | Another live process is driving the run. |
+| `run_locked` | Another live process is driving the run, or is pruning the same flow. |
 | `pass_refused` | The run cannot take the pass, or cannot be resumed. |
 | `engine_error` | Anything else, including a malformed engine setting. |

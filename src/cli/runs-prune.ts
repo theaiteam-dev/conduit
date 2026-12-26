@@ -46,7 +46,7 @@ function parseArgs(argv: readonly string[]): { flowPath: string; dryRun: boolean
   return { flowPath, dryRun: flags.has('--dry-run'), json: flags.has('--json') };
 }
 
-async function prune(flowPath: string, dryRun: boolean, deps: RunsDeps): Promise<PruneResult> {
+async function prune(flowPath: string, dryRun: boolean, deps: RunsDeps, signal: AbortSignal): Promise<PruneResult> {
   const loaded = loadFlow(flowPath, { settings: { mode: 'declared' } });
   if (!loaded.ok) {
     throw new CliError('invalid_flow', loaded.errors.map((e) => `validation error [${e.code}]: ${e.message}`).join('\n'));
@@ -63,7 +63,7 @@ async function prune(flowPath: string, dryRun: boolean, deps: RunsDeps): Promise
     }
     try {
       const cgroup = cgroupIdentity(await resolveContainment());
-      return await pruneRunFolders({ db, now: deps.now, redriveCap: redriveCapFromEnv(deps.io.err), cgroup }, flow, flowPath, dryRun);
+      return await pruneRunFolders({ db, now: deps.now, redriveCap: redriveCapFromEnv(deps.io.err), cgroup, signal }, flow, flowPath, dryRun);
     } finally {
       if (!dryRun) releasePruneLock(db, flowPath);
     }
@@ -91,9 +91,14 @@ export function formatPrune(result: PruneResult): string[] {
 
 export async function cmdRuns(argv: readonly string[], deps: RunsDeps): Promise<number> {
   const json = argv.includes('--json');
+  // The folder being removed is finished. `confirm` is killed, since nothing else would end it.
+  const stopping = new AbortController();
+  const stop = (): void => stopping.abort(new Error('stopped by a signal'));
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
   try {
     const { flowPath, dryRun } = parseArgs(argv);
-    const result = await prune(flowPath, dryRun, deps);
+    const result = await prune(flowPath, dryRun, deps, stopping.signal);
     for (const line of formatPrune(result)) (json ? deps.io.err : deps.io.out)(line);
     if (result.alert !== null) deps.io.err(`warning: ${result.alert}`);
     if (json) deps.io.out(JSON.stringify(buildRunsPrune(result, flowPath)));
@@ -102,6 +107,9 @@ export async function cmdRuns(argv: readonly string[], deps: RunsDeps): Promise<
     if (json) deps.io.out(errorJsonLine(err));
     deps.io.err(`error: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
+  } finally {
+    process.off('SIGTERM', stop);
+    process.off('SIGINT', stop);
   }
 }
 

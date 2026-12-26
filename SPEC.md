@@ -712,6 +712,108 @@ required setting that has no value. `conduit doctor <flow>` resolves the setting
 
 One load reports all of them.
 
+### Removing old run folders (`retention`)
+
+With `defaults.workspace: per_run` each run works in its own folder,
+`<project_root>/.conduit/runs/<run-id>/` (#222). The optional `retention` block says when
+the engine may delete the files in it. **Without the block nothing is ever deleted.** The
+database history of a run (its row, cards, checkpoints, journal and usage) always stays.
+
+```yaml
+defaults: { workspace: per_run }
+retention:
+  completed_days: 14                 # days after a completed run's last activity
+  failed_days: 30                    # the same for a run that ended in any other way
+  max_size_gb: 20                    # limit for all of this flow's run folders together
+  keep: ["**/*.json", "**/*.md"]     # files matching a pattern stay
+  confirm:                           # asked before each run's files go
+    command: bun
+    args: [../../../is-delivered.ts]
+    timeout_seconds: 30
+```
+
+| Field | Rule |
+|---|---|
+| `completed_days`, `failed_days` | Zero or more, fractions allowed. A kind without a limit is never removed by age. |
+| `max_size_gb` | Above zero, in units of 10⁹ bytes of allocated disk space. While the folders use more, completed runs go before their age limit, oldest first, until the rest fit. Failed runs never go early. |
+| `keep` | Glob patterns relative to the run folder. `**` crosses folders, and dotfiles match. A pattern is refused when it starts with `/` or `!`, or has a `..` part. |
+| `confirm` | One command with the rules of a deterministic station (§7). `timeout_seconds` is 1 to 3600, 30 by default. |
+
+The loader reports a wrong block as `INVALID_RETENTION`. It needs `workspace: per_run` and
+at least one of the three limits.
+
+**When.** `conduit listen` runs one pass a day for each served flow with the block, in a
+child process. It takes no run slot and starts no run. `conduit runs prune <flow.yaml>`
+runs a pass by hand, `--dry-run` reports what a pass would do and changes nothing (it does
+run `confirm`), and `--json` prints [`conduit.runs-prune/v1`](docs/run-json.md#conduitruns-prunev1).
+One process at a time prunes a flow.
+
+**Which runs.** A run is *completed* when it is recorded `done` with outcome `complete`.
+It is *failed* when it halted, scrapped its cards, never launched, or lost its driver, and
+nothing will continue it. A run's files are kept when any of these holds, and the report
+names the first:
+
+| Reason | The run |
+|---|---|
+| `live_process` | has a live lease holder or pooled worker, or lost its driver and nothing proves that the driver's commands ended (§4A, the same proof an automatic resume needs) |
+| `held` | has a card that waits for a person |
+| `parked` | waits for a provider's rate limit |
+| `queued` | will be launched or resumed by the listener: a saved event, a failed launch under the cap, a reserved resume or a queued reply |
+| `pending_pass` | has an event waiting to be its next pass |
+| `waiting_for_resume` | was interrupted and will be resumed |
+| `within_limit` | is not old enough, or its kind has no limit |
+| `confirm_not_yet`, `confirm_failed` | was refused by `confirm`, or `confirm` gave no answer |
+| `unknown_state` | has a status or outcome this version does not know, or a state that could not be read |
+| `folder_refused` | is recorded with another project root, or its folder is a link or not a directory |
+| `nothing_to_remove` | has only files that match `keep` |
+| `not_removable` | has files the engine could not remove, such as those of a `run_as` login (§7). They do not count as freed, and each pass tries again |
+| `changed` | was active while the pass ran |
+
+A folder without a `runs` row is reported and left alone. Age counts from the last
+activity: the newest of the last driver's last sign of life, the last journal row and the
+last event. For a keyed run that is its latest pass.
+
+**`confirm`** starts in the run folder, so a script in the project root is
+`../../../<name>`. Keep it outside the run folder, where a worker could have written it.
+It reads `{ "run_id", "event_id", "outcome" }` from stdin, with `event_id` null for a run
+started by hand and `outcome` `completed` or `failed`, and it gets the run's settings as
+`CONDUIT_SETTING_*`. Exit 0 allows the cleanup and exit 10 means not yet. Any other exit, a
+timeout or a command that cannot start keeps the files. After ten failures in a row the
+pass stops asking.
+
+**Subflow children.** A child run works in its parent's folder and has none of its own.
+The parent's folder is therefore judged by the parent and by every run recorded with a
+project root in it: a child that is live, held, parked or resumable keeps the folder, and so
+does the parent when only the child has finished. The latest activity of any of them
+counts. A cleanup of the parent covers its children, and none of them can resume
+afterwards. A pass over the child's own flow never touches the parent's folder. When a
+cleaned parent takes a new pass, its subflow stations run new children, because the outputs
+of the old ones are gone.
+
+**One cleanup** happens in this order. (1) One write transaction checks every rule except
+`confirm` again, takes the run's lease and those of its children, and records the cleanup
+in `run_cleanups`. (2) The files go with the leases held. (3) The record is marked finished
+and the leases are put back as they were. The folder must be exactly
+`<project_root>/.conduit/runs/<run-id>`, compared by real path right before the deletion.
+Every entry is opened through its parent directory's descriptor without following links,
+so a folder that is swapped for a link during the walk leads nowhere else. A link in the
+folder is removed and what it names is not. Other mounts are not entered.
+This needs Linux; elsewhere every folder is kept as `folder_refused`. A process that dies in step 2 leaves an unfinished
+record, and the next pass finishes it with the `keep` patterns the record holds.
+
+**Afterwards** `run status` says when the files were removed, and it and the cost reports
+give the same figures as before. `conduit resume` refuses the run, by hand and from the
+listener. A run whose cards had concluded can still take a new pass (§4A), which starts
+with only the kept files. A flow that keeps a checkout or a cache in the run folder between
+passes must be able to create it again. A cleaned run with unfinished cards takes no pass;
+`conduit run delete` removes its record so that the subject can start over.
+`conduit run delete` refuses a run that a live process holds.
+
+**Alerts.** The listener sends one alert to the flow's channel when a pass removed nothing
+while more than ten runs are past their limit and blocked, when the folders still use more
+than `max_size_gb` afterwards, or when the pass failed. The first two name the first kept run
+and the reason. The database records the day's pass, so a restart repeats neither.
+
 ### Skipping a station (`skip_when`)
 
 Fan-out children are homogeneous: each one walks the same station chain. A station can
@@ -869,7 +971,9 @@ for a human, and a parked run are refused, never reopened; each still has work a
 finishes, and a parked run is resumed by the parked-run machinery, not by a pass. A run
 whose first launch failed before seeding any card (no cards, recorded halted or left
 `running` by a dead lease holder) is refused too: it has no pass to follow, and a plain
-`conduit run` with the same run id retries that launch in place. Checkpoints, outbox keys, rework counters, and
+`conduit run` with the same run id retries that launch in place. A concluded run whose
+files the retention rules removed (§4) takes a pass too, and starts it with only the kept
+files. Checkpoints, outbox keys, rework counters, and
 journal spans are all keyed per card, so a pass never replays or collides with an earlier
 pass. The run's token budget and cost cap are ceilings over all passes together: `--append-pass` caps a
 pass at what earlier passes left and refuses one when nothing is left, and `conduit
@@ -1845,8 +1949,10 @@ write-lock contention at batch scale (rev-1 M1).
 | `station_outputs` | checkpointed typed output per `(card, station, attempt)` + **binding stamp** (§5) |
 | `outbox` | effectful-side-effect intent log + idempotency keys (§5) |
 | `active_workers` | claimed slots, pooled worker identity (`pid`, `pid_start_time`) and **heartbeat lease** (`lease_until`) (§9, rev-1 H8) |
-| `runs` | per-run lease including clock and cgroup identity (`holder_clock`, `holder_cgroup`), workspace, flow version, status, outcome, halt cause, stop cause (§3) and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
+| `runs` | per-run lease including clock and cgroup identity (`holder_clock`, `holder_cgroup`), workspace, flow version, status, outcome, halt cause, stop cause (§3), last sign of life of a driver (`last_active_at`) and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
 | `run_settings` | the setting values each pass started with, and their sources (§4) |
+| `run_cleanups` | runs whose files the `retention` rules removed: when, with which `keep` patterns, whether it finished, and the run whose folder it was (§4) |
+| `retention_passes` | per flow: when the listener last started its daily pass, and the process that is pruning now (§4) |
 | `pending_hitl_resumes` | selections awaiting lease acquisition by the next driver |
 | `resume_notices` | pending operator notifications for stopped recoveries |
 | `subflow_holds` | child run and attempt that a held parent must recheck |

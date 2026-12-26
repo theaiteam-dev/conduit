@@ -13,12 +13,17 @@ sig = "70c416eade89d9be"
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/persistence/db.ts#SCHEMA_VERSION"
-sig = "ff0ad33d9c5e415a"
+sig = "ff7be4390947f89c"
 
 [[bindings]]
 doc = "CLAUDE.md"
 target = "src/run/interruption.ts#acquireResumeLease"
-sig = "77f3c940692194d1"
+sig = "5a9c280c7a52c1d6"
+
+[[bindings]]
+doc = "CLAUDE.md"
+target = "src/run/run-cleanup.ts#finishRunCleanup"
+sig = "dfadbdb0323940ac"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -38,12 +43,12 @@ sig = "f266c90d1416d66d"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/cli/main.ts#admitAppendPass"
-sig = "aef08ab2b6134072"
+sig = "748cd281e2354ce2"
 
 [[bindings]]
 doc = "SPEC.md"
 target = "src/cli/main.ts#cmdRun"
-sig = "634827464b5a503d"
+sig = "73edf26808b730c2"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -84,6 +89,11 @@ sig = "f43892b3082ceea1"
 doc = "SPEC.md"
 target = "src/flow/load.ts#validateOverlap"
 sig = "628a62f47032a145"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/flow/load.ts#validateRetention"
+sig = "9a2f0bd7ef4a2b8b"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -178,7 +188,7 @@ sig = "9e1b191a9ef4e321"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/interruption.ts#interruptedRun"
-sig = "6989069864457eb9"
+sig = "459f0b7a9b6304cb"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -192,13 +202,28 @@ sig = "b9df1d46ce1ee043"
 
 [[bindings]]
 doc = "SPEC.md"
+target = "src/run/retention.ts#pruneRunFolders"
+sig = "737ef154f9f2e86b"
+
+[[bindings]]
+doc = "SPEC.md"
 target = "src/run/run-allowance.ts#trackDriveTime"
-sig = "7aea0490c3d261a1"
+sig = "2326eda254707b84"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/run/run-cleanup.ts#beginRunCleanup"
+sig = "3cc1368f26f33189"
 
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/run-cost.ts#runCost"
 sig = "108aa1c5b5cb05d2"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/run/run-folder.ts#cleanRunFolder"
+sig = "3a61ad20e4b4ba6a"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -238,7 +263,7 @@ sig = "2f4cae9de1ccff32"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/run-passes.ts#checkRunAppendable"
-sig = "ffc4f3ef78e5b7ae"
+sig = "b1a99ebd4bf43d1f"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -337,6 +362,11 @@ sig = "d1b9a71cca791a92"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"
+target = "src/ingress/daily-retention.ts#createDailyRetention"
+sig = "48d89b04dbc86280"
+
+[[bindings]]
+doc = "docs/ingress-listener.md"
 target = "src/ingress/drain.ts#drainRuns"
 sig = "832ba468a8c9d8f0"
 
@@ -383,7 +413,7 @@ sig = "9bc82be06b4cfe6d"
 [[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/run/run-allowance.ts#trackDriveTime"
-sig = "7aea0490c3d261a1"
+sig = "2326eda254707b84"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"
@@ -403,7 +433,7 @@ sig = "d700190944be8d82"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "97b796961e774406"
+sig = "70a6af9762aa65e6"
 
 [[bindings]]
 doc = "docs/installation.md"
@@ -458,12 +488,17 @@ sig = "aa5cd83d94082911"
 [[bindings]]
 doc = "docs/run-json.md"
 target = "src/run/run-json.ts#buildRunStatus"
-sig = "3f4ec148d182470f"
+sig = "b81b7ce60c53e524"
 
 [[bindings]]
 doc = "docs/run-json.md"
 target = "src/run/run-json.ts#buildRunUsage"
 sig = "db0af00f4c12f926"
+
+[[bindings]]
+doc = "docs/run-json.md"
+target = "src/run/run-json.ts#buildRunsPrune"
+sig = "b590667636b6199e"
 
 [[bindings]]
 doc = "docs/run-json.md"

@@ -108,8 +108,10 @@ export interface RetentionDeps {
   /** This process's station cgroup (`cgroupIdentity`), or null. */
   cgroup: string | null;
   /** Test seams. */
-  confirm?: (confirm: NonNullable<FlowRetention['confirm']>, input: ConfirmInput, cwd: string, env: Record<string, string>) => Promise<ConfirmVerdict>;
+  confirm?: (confirm: NonNullable<FlowRetention['confirm']>, input: ConfirmInput, cwd: string, env: Record<string, string>, signal?: AbortSignal) => Promise<ConfirmVerdict>;
   clean?: typeof cleanRunFolder;
+  /** Ends the pass: kills a running `confirm`, and starts no other cleanup. */
+  signal?: AbortSignal;
 }
 
 // ---------------------------------------------------------------------------
@@ -255,11 +257,11 @@ function confirmInput(db: ConduitDB, runId: string, outcome: RetentionKind): Con
   return { run_id: runId, event_id: event?.event_id ?? null, outcome };
 }
 
-const runConfirm: NonNullable<RetentionDeps['confirm']> = async (confirm, input, cwd, env) => {
+const runConfirm: NonNullable<RetentionDeps['confirm']> = async (confirm, input, cwd, env, signal) => {
   try {
     const result = await runDeterministic(
       { command: confirm.command, args: confirm.args },
-      { allowlist: [confirm.command], cwd, env, stdin: JSON.stringify(input), maxStdoutBytes: MAX_CONFIRM_STDOUT_BYTES, timeoutMs: confirm.timeoutSeconds * 1000 },
+      { allowlist: [confirm.command], cwd, env, stdin: JSON.stringify(input), maxStdoutBytes: MAX_CONFIRM_STDOUT_BYTES, timeoutMs: confirm.timeoutSeconds * 1000, ...(signal !== undefined && { signal }) },
     );
     if (result.timedOut === true) return { verdict: 'failed', detail: `it did not finish in ${confirm.timeoutSeconds} seconds` };
     if (result.stdoutTooLong === true) return { verdict: 'failed', detail: 'it printed more than 1 MiB to stdout' };
@@ -375,14 +377,16 @@ export async function pruneRunFolders(
   const oldestFirst = (a: Candidate, b: Candidate): number => a.lastActiveAt - b.lastActiveAt;
   let confirmFailures = 0;
   const remove = async (c: Candidate, pastLimit: boolean): Promise<void> => {
+    deps.signal?.throwIfAborted();
     const kind = c.limitKind;
     if (rules.confirm !== undefined) {
       if (confirmFailures >= MAX_CONFIRM_FAILURES) {
         return keepRun(c, { reason: 'confirm_failed', detail: `not asked: confirm failed for ${MAX_CONFIRM_FAILURES} runs in a row` }, pastLimit);
       }
       const answer = await (deps.confirm ?? runConfirm)(
-        rules.confirm, confirmInput(db, c.run.run_id, kind), c.path, settingsEnv(readRunSettings(db.getStateDb(), c.run.run_id) ?? []),
+        rules.confirm, confirmInput(db, c.run.run_id, kind), c.path, settingsEnv(readRunSettings(db.getStateDb(), c.run.run_id) ?? []), deps.signal,
       );
+      deps.signal?.throwIfAborted();
       confirmFailures = answer.verdict === 'failed' ? confirmFailures + 1 : 0;
       if (answer.verdict === 'not_yet') return keepRun(c, { reason: 'confirm_not_yet', detail: 'confirm answered not yet' }, pastLimit);
       if (answer.verdict === 'failed') return keepRun(c, { reason: 'confirm_failed', detail: `confirm failed: ${answer.detail}` }, pastLimit);

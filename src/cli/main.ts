@@ -3536,7 +3536,7 @@ async function cmdRunManage(argv: string[], deps: CliDeps): Promise<number> {
   const lease = acquireRunLease(deps.db, runId, process.pid, deps.now());
   if (!lease.acquired) {
     deps.io.err(formatRunLeaseConflict(runId, lease.holderPid));
-    return 1;
+    return EXIT_RUN_LEASE_CONFLICT;
   }
   deps.db.deleteRun(runId);
   deps.io.out(`run ${runId}: deleted`);
