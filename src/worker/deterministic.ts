@@ -142,9 +142,9 @@ export function unsafeCommandTokens(cmd: DeterministicCommand): UnsafeCommandTok
   });
 }
 
-/** JSON-quote a string, escaping every control, format and non-ASCII space character too. */
+/** JSON-quote a string, escaping every other character that prints as nothing or as blank space. */
 function quoteVisible(s: string): string {
-  return JSON.stringify(s).replace(/(?! )[\p{C}\p{Z}]/gu, (c) =>
+  return JSON.stringify(s).replace(/(?! )[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}]/gu, (c) =>
     c.split('').map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''),
   );
 }

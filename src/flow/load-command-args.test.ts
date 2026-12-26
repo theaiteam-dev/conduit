@@ -58,10 +58,10 @@ describe('deterministic command and args at load (issue #229)', () => {
   });
 
   it('prints control and invisible characters escaped', () => {
-    const [error] = load(String.raw`command: tool, args: ["a\n\e[31m\x7f\u202e\u00a0b"]`);
-    expect(error!.message).toContain(String.raw`args[0] "a\n\u001b[31m\u007f\u202e\u00a0b"`);
-    expect(error!.message).toContain(String.raw`'\n', '\u001b', '[', '\u007f', '\u202e', '\u00a0'.`);
-    expect(error!.message).not.toMatch(/[\u0000-\u001f\u007f-\u00a0\u202e]/);
+    const [error] = load(String.raw`command: tool, args: ["a\n\e[31m\x7f\u202e\u00a0\u034fb"]`);
+    expect(error!.message).toContain(String.raw`args[0] "a\n\u001b[31m\u007f\u202e\u00a0\u034fb"`);
+    expect(error!.message).toContain(String.raw`'\n', '\u001b', '[', '\u007f', '\u202e', '\u00a0', '\u034f'.`);
+    expect(error!.message).not.toMatch(/[\u0000-\u001f\u007f-\u00a0\u202e\u034f]/);
   });
 
   it('prints quotes and backslashes so each stays readable', () => {
@@ -84,6 +84,13 @@ describe('deterministic command and args at load (issue #229)', () => {
     expect(load(`command: tool, args: [${value}]`)).toEqual([{
       code: 'INVALID_COMMAND_ARG',
       message: `station 'render' args[0] must be a string, but YAML reads it as ${type}. Put the value in quotes`,
+    }]);
+  });
+
+  it('refuses an empty command: on a station that declares no next', () => {
+    expect(load('command: ', 'inputs: [r.json]')).toEqual([{
+      code: 'INVALID_COMMAND_ARG',
+      message: "station 'render' command must be a string, but YAML reads it as null. Put the value in quotes",
     }]);
   });
 

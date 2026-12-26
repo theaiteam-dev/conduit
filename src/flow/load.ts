@@ -792,7 +792,8 @@ function validateCommandArgs(station: RawStation): FlowValidationError[] {
     errors.push({ code: 'INVALID_COMMAND_ARG', message: `${name} ${what}` });
   };
   // A stand-in for a token that is not text, so positions stay right and one
-  // bad entry does not hide the others. A missing command is reported elsewhere.
+  // bad entry does not hide the others. An absent command is
+  // MISSING_DETERMINISTIC_COMMAND, on a station that declares `next`.
   const text = (value: unknown, position: string): string => {
     if (typeof value === 'string') return value;
     const type = value === null ? 'null' : Array.isArray(value) ? 'a list' : typeof value === 'object' ? 'a mapping' : `a ${typeof value}`;
@@ -801,7 +802,7 @@ function validateCommandArgs(station: RawStation): FlowValidationError[] {
   };
   if (!Array.isArray(args)) invalid('args must be a list of strings');
   const cmd = {
-    command: command === undefined || command === null ? '' : text(command, 'command'),
+    command: command === undefined ? '' : text(command, 'command'),
     args: Array.isArray(args) ? args.map((arg, i) => text(arg, `args[${i}]`)) : [],
   };
   for (const token of unsafeCommandTokens(cmd)) {
