@@ -159,6 +159,8 @@ export interface AgentSdkHarnessAdapterConfig {
   containment?: Containment;
   /** Engine-default run_as login (issue #181, CONDUIT_HARNESS_USER). A station's own run_as wins. */
   runAs?: string;
+  /** Models that cost nothing (issue #235, CONDUIT_FREE_MODELS). */
+  freeModels?: readonly string[];
 }
 
 /** Longest wait for the killed CLI's `exit` event before the adapter gives up on it. */
@@ -298,6 +300,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
       const queryFn: AgentSdkQueryFn = config.query ?? (await import('@anthropic-ai/claude-agent-sdk')).query;
       const containment = config.containment ?? (await resolveContainment());
       const model = call.model ?? config.model;
+      const pricing = { model, freeModels: config.freeModels };
       const structured = call.tools.includes('StructuredOutput');
       const outputFormat = structured
         ? { type: 'json_schema' as const, schema: structuredOutputSchema(call.outputFields ?? []) }
@@ -825,7 +828,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         // An agent the CLI did not load wins over everything: whatever ran, ran as the wrong agent. It holds
         // the card, as an agent the kernel cannot resolve at dispatch does, and the spend is billed.
         if (st.agentNotLoaded !== undefined) {
-          const usage = buildKnownUsage(result, rateLimit);
+          const usage = buildKnownUsage(result, rateLimit, pricing);
           fail(
             `the CLI did not load agent '${agent}' (${st.agentNotLoaded}); check the agent name and the plugin dirs`,
             HARNESS_GATE_HOLD_CODE,
@@ -834,7 +837,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         }
         // A hold wins over everything else: a human is asked, and the call's spend is still billed.
         if (st.held !== undefined) {
-          const usage = buildKnownUsage(result, rateLimit);
+          const usage = buildKnownUsage(result, rateLimit, pricing);
           fail(
             `the tool gate held the card on ${st.held.toolName} (${st.held.code}): ${st.held.reason}`,
             HARNESS_GATE_HOLD_CODE,
@@ -843,7 +846,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         }
         const failedOnItsOwn = iteratorError !== undefined || result === null;
         if (st.idledOut && failedOnItsOwn) {
-          const usage = buildKnownUsage(result, rateLimit);
+          const usage = buildKnownUsage(result, rateLimit, pricing);
           fail(
             'invocation produced no output for longer than the idle timeout and was killed',
             'harness-idle-timeout',
@@ -851,7 +854,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           );
         }
         if (st.timedOut && failedOnItsOwn) {
-          const usage = buildKnownUsage(result, rateLimit);
+          const usage = buildKnownUsage(result, rateLimit, pricing);
           fail('invocation exceeded its timeout and was killed', 'harness-timeout', usage !== undefined ? { usage } : undefined);
         }
 
@@ -864,7 +867,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
             isRateLimited(result, rateLimit, `${st.stderrTail}\n${errorText}`.trim())
           ) {
             const resetAtMs = bindingResetAtMs(rateLimit);
-            const usage = buildKnownUsage(result, rateLimit);
+            const usage = buildKnownUsage(result, rateLimit, pricing);
             fail(`provider rate limit: ${result?.result ?? rateLimit?.status ?? 'no detail reported'}`, 'harness-rate-limited', {
               ...(resetAtMs !== undefined ? { resetAtMs } : {}),
               ...(rateLimit !== undefined ? { rateLimit } : {}),
@@ -883,7 +886,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
               : errorText !== ''
                 ? errorText
                 : 'the stream ended without a result message';
-          const usage = buildKnownUsage(result, rateLimit);
+          const usage = buildKnownUsage(result, rateLimit, pricing);
           fail(
             `exited${exitCode !== undefined ? ` with code ${exitCode}` : ''}: ${detail}`,
             'harness-nonzero-exit',
@@ -894,10 +897,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
         if (typeof result.usage !== 'object' || result.usage === null || Array.isArray(result.usage)) {
           fail('response payload had a missing or malformed usage object');
         }
-        if (typeof result.total_cost_usd !== 'number') {
-          fail('response payload had a missing or non-numeric total_cost_usd');
-        }
-        const usage = buildKnownUsage(result, rateLimit);
+        const usage = buildKnownUsage(result, rateLimit, pricing);
         if (usage === undefined) fail('response payload had a missing or malformed usage object');
         if (structured) {
           if (result.subtype !== 'success') fail('StructuredOutput requires a successful terminal result', 'harness-invalid-structured-output', { usage });

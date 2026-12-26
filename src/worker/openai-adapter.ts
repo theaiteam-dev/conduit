@@ -22,11 +22,13 @@
  *
  * NFR-6 cost invariant:
  *   - costUsd is the explicit Number() of the gateway's
- *     `x-litellm-response-cost` response header, or 0 when the header is
- *     absent. It is never a silent guess.
+ *     `x-litellm-response-cost` response header, 0 included. It is null when
+ *     the header is absent or not a cost, unless the operator lists the model
+ *     in CONDUIT_FREE_MODELS (issue #235). It is never a silent guess.
  */
 
 import type { ModelAdapter, ModelCall, ModelResponse } from './adapter';
+import { callCost, parseCostHeader, parseFreeModels } from './call-cost';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -594,7 +596,7 @@ async function executeModelCall(
   // ── Parse response ────────────────────────────────────────────────────────
   // `usage` is typed as optional and its fields as `unknown` because vision
   // gateways may omit the object entirely, return null fields, or return
-  // string token counts. The NaN guards below mirror the costUsd pattern and
+  // string token counts. The NaN guards below
   // ensure we never propagate NaN/undefined into the returned ModelResponse.
   const data = (await response.json()) as {
     choices?: unknown;
@@ -658,7 +660,7 @@ async function executeModelCall(
   const usage = data.usage;
 
   // NFR-6 (tokens): explicit 0 when usage is absent, a field is missing, or a
-  // field coerces to a non-finite number — same discipline as costUsd below.
+  // field coerces to a non-finite number.
   // Optional chaining guards against `data.usage` being undefined entirely.
   const promptTokens = Number.isFinite(Number(usage?.prompt_tokens))
     ? Number(usage?.prompt_tokens)
@@ -673,11 +675,8 @@ async function executeModelCall(
     ? Number(usage?.completion_tokens)
     : 0;
 
-  // NFR-6: explicit 0 when the gateway does not report cost or reports a
-  // non-numeric value; never NaN, never a silent guess.
-  const costHeader = response.headers.get('x-litellm-response-cost');
-  const parsedCost = costHeader !== null ? Number(costHeader) : NaN;
-  const costUsd = Number.isFinite(parsedCost) ? parsedCost : 0;
+  // NFR-6, issue #235: a missing or unusable header is an unknown cost, not 0.
+  const costUsd = callCost(parseCostHeader(response.headers.get('x-litellm-response-cost')), req.model, parseFreeModels(env));
 
   // finish_reason (the original reasoning-response parsing work): surfaced so the transform layer can tell an
   // answerless TRUNCATION ('length' — the model ran out of token budget while

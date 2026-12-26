@@ -281,12 +281,19 @@ fields from `calls` down, over all rows.
 | `cache_read_input_tokens` | number or null | Input read from a cache. Null when no call reported a split. |
 | `cache_creation_input_tokens` | number or null | Input written to a cache. Null when no call reported it. Transform calls never do. |
 | `output_tokens` | number | Output tokens. |
-| `cost_usd` | number or null | The cost the providers reported. Null when no call reported one, never 0. |
+| `cost_usd` | number or null | The cost the providers reported. Null when no call reported one. 0 means the provider reported 0, or the model is in `CONDUIT_FREE_MODELS`. The sum is complete only when `calls_without_cost` and `calls_without_usage` are both 0. |
 | `duration_ms` | number or null | The calls' durations added up, so overlapping calls count twice. Null when none was recorded. |
 
-- A stored cost of 0 is read as "not reported". Both Codex adapters always store
-  0, and transform calls do when the gateway sends no cost header. Conduit has no
-  price table: to get dollars from tokens, apply your own prices.
+- A call has no reported cost when its provider sent no figure or one that is not
+  a number of 0 or more. That is every call of the two Codex adapters, and a
+  transform call whose gateway sends no `x-litellm-response-cost` header. Conduit
+  has no price table: to get dollars from tokens, apply your own prices. For a
+  model that costs nothing, set
+  [`CONDUIT_FREE_MODELS`](./installation.md#models-that-cost-nothing).
+- Calls journaled before issue #235 stored 0 both for a reported 0 and for a
+  missing cost. The two cannot be told apart, so they read as 0 and are not in
+  `calls_without_cost`. A total over older runs can therefore be too low without
+  saying so.
 - A transform critic is recorded under the maker's station with the span
   `transform`. When both use the same model they share a row.
 - A gateway that leaves `usage` out of a transform response is recorded as zero
@@ -294,7 +301,9 @@ fields from `calls` down, over all rows.
 - A subflow station's spend is reported once, from the child run's own calls. It
   appears when the child returns. If the station recorded more than the child's
   calls account for, the difference is a row with the span `subflow`, no adapter
-  and `calls: 1`.
+  and `calls: 1`. If the child's calls are no longer in the journal, the station's
+  own record is one row with `calls: 1`, and its `calls_without_cost` is the
+  child's count, which can be higher.
 
 ## `conduit.run-export/v1`
 
@@ -353,7 +362,7 @@ Every row has every field. The ones its `kind` does not use are null.
 | `adapter`, `model` | string or null | What made the call. |
 | `usage_unknown` | boolean | The call was made and its usage could not be recovered. |
 | `input_tokens_total`, `uncached_input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens` | number or null | As in a usage row. Null when not reported. |
-| `cost_usd` | number or null | As in a usage row. |
+| `cost_usd` | number or null | As in a usage row. On a subflow span it is the child run's total, and `attributes.calls_without_cost` is the number of calls that total leaves out. |
 | `duration_ms` | number or null | How long it took. |
 | `prompt_version` | string or null | The effective prompt version that went into the binding stamp. |
 | `agent`, `agent_sha256` | string or null | The named harness agent and the hash of its definition file. |

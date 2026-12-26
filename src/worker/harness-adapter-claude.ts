@@ -25,6 +25,7 @@ import type {
   HarnessAdapter, HarnessInvocation, HarnessResult, BinaryProbe,
   RateLimitSnapshot, RateLimitWindow, KnownUsage,
 } from './harness-adapter';
+import { callCost, parseCost } from './call-cost';
 import { runHarnessProcess } from './harness-runner';
 import { createHarnessEventEmitter } from './harness-events';
 import { claudeResultBreakdown, mapClaudeStreamLine, rateLimitWindowsFromInfo } from './harness-events-claude';
@@ -37,6 +38,8 @@ export interface ClaudeHarnessAdapterConfig {
   projectRoot: string;
   /** Engine-default run_as login (issue #181, CONDUIT_HARNESS_USER). A station's own run_as wins. */
   runAs?: string;
+  /** Models that cost nothing (issue #235, CONDUIT_FREE_MODELS). */
+  freeModels?: readonly string[];
   /** Env var names visible to the child (NFR-Security-2), sourced from engine config. */
   envAllowlist: string[];
   /** Binary to invoke. Defaults to 'claude' (resolved via PATH). */
@@ -257,12 +260,12 @@ export function dominantModel(
 export function buildKnownUsage(
   payload: ClaudeResultPayload | null,
   rateLimit: RateLimitSnapshot | undefined,
+  pricing: { model?: string; freeModels?: readonly string[] } = {},
 ): KnownUsage | undefined {
   if (payload === null) return undefined;
   if (typeof payload.usage !== 'object' || payload.usage === null || Array.isArray(payload.usage)) {
     return undefined;
   }
-  if (typeof payload.total_cost_usd !== 'number') return undefined;
 
   // The session's cumulative figure, summed across modelUsage entries, with
   // `usage` as the fallback (issue #108, see claudeResultBreakdown). The last
@@ -291,7 +294,9 @@ export function buildKnownUsage(
 
   return {
     tokens,
-    cost: payload.total_cost_usd,
+    // A missing or unusable figure is an unknown cost (issue #235). It is null by design on a resumed session
+    // whose own share could not be worked out (harness-session-billing.ts).
+    cost: callCost(parseCost(payload.total_cost_usd), pricing.model ?? billedModel, pricing.freeModels),
     breakdown,
     ...(billedModel !== undefined ? { model: billedModel } : {}),
     ...(rateLimit !== undefined ? { rateLimit } : {}),
@@ -501,6 +506,7 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
       const args: string[] = ['-p', '--output-format', 'stream-json', '--verbose'];
       // Station wins over the adapter's configured default (FR-10, WI-589).
       const model = call.model ?? config.model;
+      const pricing = { model, freeModels: config.freeModels };
       if (model !== undefined) {
         args.push('--model', model);
       }
@@ -601,7 +607,7 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
         // that usage when the event was kept (issue #26); without one the figure
         // stays absent, never zero.
         const { result: idlePayload, rateLimit: idleRateLimit } = parseClaudeStream(spawnResult.stdout);
-        const idleUsage = buildKnownUsage(idlePayload, idleRateLimit);
+        const idleUsage = buildKnownUsage(idlePayload, idleRateLimit, pricing);
         fail(
           'invocation produced no output for longer than the idle timeout and was killed',
           'harness-idle-timeout',
@@ -644,7 +650,7 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
           // AC5) — when the payload carries a complete usage/cost figure,
           // fold it into the throw so the executor bills it rather than
           // recording a failed-and-therefore-free attempt.
-          const usage = buildKnownUsage(payload, rateLimit);
+          const usage = buildKnownUsage(payload, rateLimit, pricing);
           fail(
             `provider rate limit: ${payload?.result ?? rateLimit?.status ?? 'no detail reported'}`,
             'harness-rate-limited',
@@ -664,7 +670,7 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
         // Same recovery as the rate-limit branch above: a crash after the
         // provider already billed the call is not a free attempt (issue #26
         // AC5).
-        const crashUsage = buildKnownUsage(payload, rateLimit);
+        const crashUsage = buildKnownUsage(payload, rateLimit, pricing);
         fail(
           `exited with code ${spawnResult.exitCode}: ${detail}`,
           'harness-nonzero-exit',
@@ -682,16 +688,13 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
       if (typeof payload.usage !== 'object' || payload.usage === null || Array.isArray(payload.usage)) {
         fail('response payload had a missing or malformed usage object');
       }
-      if (typeof payload.total_cost_usd !== 'number') {
-        fail('response payload had a missing or non-numeric total_cost_usd');
-      }
 
       // A successful call with a missing/malformed usage object already
       // `fail()`ed above — claude throws rather than reporting unknown, and
       // that is deliberate (AC4). buildKnownUsage returning undefined here
-      // would therefore be unreachable, not a silent success; the two guard
-      // clauses above are what keep it that way.
-      const knownUsage = buildKnownUsage(payload, rateLimit);
+      // would therefore be unreachable, not a silent success; the guard
+      // clause above is what keeps it that way.
+      const knownUsage = buildKnownUsage(payload, rateLimit, pricing);
       if (knownUsage === undefined) {
         fail('response payload had a missing or malformed usage object');
       }

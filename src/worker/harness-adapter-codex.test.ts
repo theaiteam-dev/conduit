@@ -338,7 +338,7 @@ describe('codex-exec adapter: capability-envelope tool expression (the original 
 // ---------------------------------------------------------------------------
 
 describe('codex-exec adapter: structured usage parsing (real schema)', () => {
-  it('reads token counts from the terminal turn.completed usage event; cost is a best-effort 0', async () => {
+  it('reads token counts from the terminal turn.completed usage event; the cost is unknown, not 0', async () => {
     const adapter = makeAdapter({ run: makeRun({ stdout: RECORDED_SUCCESS }).run });
 
     const result = await adapter.invoke(invocation());
@@ -346,10 +346,10 @@ describe('codex-exec adapter: structured usage parsing (real schema)', () => {
     // input_tokens (1200) + output_tokens (340) + reasoning_output_tokens (120)
     // = 1660. reasoning_output_tokens is a BILLED output counter, so it IS
     // summed; cached_input_tokens is not. Real codex usage carries no cost, so
-    // cost is a documented best-effort 0 — never fabricated, never dropped.
+    // the cost is null: unknown, never fabricated (issue #235).
     expect(result.usage).toEqual({
       tokens: 1660,
-      cost: 0,
+      cost: null,
       breakdown: {
         inputTokens: 944, outputTokens: 460,
         cacheReadInputTokens: 256, cacheCreationInputTokens: 0,
@@ -357,7 +357,7 @@ describe('codex-exec adapter: structured usage parsing (real schema)', () => {
     });
   });
 
-  it('REGRESSION (Lynch/Amy re-review): a usage event WITHOUT a cost field → tokens extracted, cost 0, NOT unknown', async () => {
+  it('REGRESSION (Lynch/Amy re-review): a usage event WITHOUT a cost field → tokens extracted, cost null, usage NOT unknown', async () => {
     // This is the real-world path the fabricated-cost fixtures failed to cover:
     // codex's turn.completed never carries total_cost_usd, so the genuinely-known
     // token counts must still be reported — never discarded as {unknown:true},
@@ -373,7 +373,7 @@ describe('codex-exec adapter: structured usage parsing (real schema)', () => {
     // 800 input + 200 output + 50 reasoning = 1050.
     expect(result.usage).toEqual({
       tokens: 1050,
-      cost: 0,
+      cost: null,
       breakdown: {
         inputTokens: 736, outputTokens: 250,
         cacheReadInputTokens: 64, cacheCreationInputTokens: 0,
@@ -396,7 +396,7 @@ describe('codex-exec adapter: structured usage parsing (real schema)', () => {
     // input (100+300) + output (40+60) + reasoning (20+15) = 400 + 100 + 35 = 535.
     expect(result.usage).toEqual({
       tokens: 535,
-      cost: 0,
+      cost: null,
       breakdown: {
         inputTokens: 360, outputTokens: 135,
         cacheReadInputTokens: 40, cacheCreationInputTokens: 0,
@@ -413,7 +413,7 @@ describe('codex-exec adapter: structured usage parsing (real schema)', () => {
 
     expect(a.usage).toEqual({
       tokens: 165,
-      cost: 0,
+      cost: null,
       breakdown: {
         inputTokens: 100, outputTokens: 65,
         cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
@@ -422,7 +422,7 @@ describe('codex-exec adapter: structured usage parsing (real schema)', () => {
     // Missing reasoning_output_tokens contributes 0 — never NaN, never dropped tokens.
     expect(b.usage).toEqual({
       tokens: 140,
-      cost: 0,
+      cost: null,
       breakdown: {
         inputTokens: 100, outputTokens: 40,
         cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
@@ -440,7 +440,7 @@ describe('codex-exec adapter: structured usage parsing (real schema)', () => {
     const result = await makeAdapter({ run: makeRun({ stdout }).run }).invoke(invocation());
     expect(result.usage).toEqual({
       tokens: 15,
-      cost: 0,
+      cost: null,
       breakdown: {
         inputTokens: 10, outputTokens: 5,
         cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
@@ -455,6 +455,30 @@ describe('codex-exec adapter: structured usage parsing (real schema)', () => {
 
     // PRD §NFR-2: a usage-less success is journaled unknown, never { cost: 0 }.
     expect(result.usage).toEqual({ unknown: true });
+  });
+
+  it.each([
+    ['a figure', 0.02, 0.02],
+    ['an explicit 0', 0, 0],
+    ['no cost', undefined, null],
+    ['a cost that is not a number', 'free', null],
+    ['a negative cost', -1, null],
+  ])('issue #235, cost: %s', async (_label, cost, expected) => {
+    const turn = (total: unknown) => JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5, total_cost_usd: total } });
+    const usageOf = async (stdout: string) => (await makeAdapter({ run: makeRun({ stdout }).run }).invoke(invocation())).usage;
+    expect(await usageOf(turn(cost))).toMatchObject({ tokens: 15, cost: expected });
+    // One turn without a figure leaves the call's cost unknown, in either order.
+    const both = expected === null ? null : expected + 1;
+    expect(await usageOf(`${turn(cost)}\n${turn(1)}`)).toMatchObject({ tokens: 30, cost: both });
+    expect(await usageOf(`${turn(1)}\n${turn(cost)}`)).toMatchObject({ tokens: 30, cost: both });
+  });
+
+  it('a free model costs 0, matched on the requested model', async () => {
+    const costOf = async (model?: string) =>
+      (await makeAdapter({ freeModels: ['local'], run: makeRun({ stdout: RECORDED_SUCCESS }).run }).invoke(invocation({ model }))).usage;
+    expect(await costOf('local')).toMatchObject({ cost: 0 });
+    expect(await costOf('gpt')).toMatchObject({ cost: null });
+    expect(await costOf()).toMatchObject({ cost: null });
   });
 
   it('forward-compat: IF a future codex build emitted total_cost_usd, the adapter would use it (defensive branch)', async () => {
@@ -532,7 +556,7 @@ describe('codex-exec adapter: usage carried through a billed throw (issue #26 AC
     // input (100+300) + output (40+60) + reasoning (20+15) = 535.
     expect(usageFromThrow(err)).toEqual({
       tokens: 535,
-      cost: 0,
+      cost: null,
       breakdown: {
         inputTokens: 360, outputTokens: 135,
         cacheReadInputTokens: 40, cacheCreationInputTokens: 0,
@@ -555,7 +579,7 @@ describe('codex-exec adapter: usage carried through a billed throw (issue #26 AC
     expect((err as { code?: string }).code).toBe('harness-nonzero-exit');
     expect(usageFromThrow(err)).toEqual({
       tokens: 1050,
-      cost: 0,
+      cost: null,
       breakdown: {
         inputTokens: 736, outputTokens: 250,
         cacheReadInputTokens: 64, cacheCreationInputTokens: 0,
@@ -586,7 +610,7 @@ describe('codex-exec adapter: usage carried through a billed throw (issue #26 AC
     expect((err as { code?: string }).code).toBe('harness-idle-timeout');
     expect(usageFromThrow(err)).toEqual({
       tokens: 80,
-      cost: 0,
+      cost: null,
       breakdown: {
         inputTokens: 45, outputTokens: 30,
         cacheReadInputTokens: 5, cacheCreationInputTokens: 0,

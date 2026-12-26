@@ -17,6 +17,7 @@
 
 import { createAgentSdkHarnessAdapter } from './harness-adapter-agent-sdk';
 import { createClaudeHarnessAdapter } from './harness-adapter-claude';
+import { parseCost } from './call-cost';
 import { createCodexAppServerHarnessAdapter } from './harness-adapter-codex-app-server';
 import { createCodexHarnessAdapter } from './harness-adapter-codex';
 import { createOpenCodeHarnessAdapter } from './harness-adapter-opencode';
@@ -224,7 +225,8 @@ export interface KnownUsage {
    * breakdown the budgets count this figure at weight 1.
    */
   tokens: number;
-  cost: number;
+  /** Reported cost in USD. Null means the provider reported none, not free (issue #235). */
+  cost: number | null;
   /** The per-class split, when the adapter can report one. */
   breakdown?: UsageBreakdown;
   /** Model the provider actually billed, when reported (fills the `model` column). */
@@ -286,7 +288,8 @@ export function usageFromThrow(err: unknown): UsageReport | undefined {
   const usage = (err as BilledHarnessError).usage;
   if (typeof usage !== 'object' || usage === null) return undefined;
   if ('unknown' in usage) return usage.unknown === true ? { unknown: true } : undefined;
-  return typeof usage.tokens === 'number' && typeof usage.cost === 'number' ? usage : undefined;
+  // A missing cost must not lose the tokens (issue #235).
+  return typeof usage.tokens === 'number' ? { ...usage, cost: parseCost(usage.cost) } : undefined;
 }
 
 /** Result of probing a harness adapter's underlying binary without invoking it. */
@@ -607,6 +610,7 @@ export function buildHarnessDefinitionRegistry(
         ...(configDef.isolateConfig !== undefined ? { isolateConfig: configDef.isolateConfig } : {}),
         ...(configDef.services !== undefined ? { services: configDef.services } : {}),
         ...(configDef.runAs !== undefined ? { runAs: configDef.runAs } : {}),
+        ...(configDef.freeModels !== undefined ? { freeModels: [...configDef.freeModels] } : {}),
         run: deps.run,
         probe: deps.probe,
       });

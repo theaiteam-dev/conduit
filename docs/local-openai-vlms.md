@@ -20,6 +20,10 @@ export CONDUIT_BASE_URL="http://localhost:11434/v1"
 export CONDUIT_API_KEY="local-dev-key"
 ```
 
+A local gateway usually reports no cost, so its calls read as unknown in
+`conduit run status`. To record them as $0, list the models in
+[`CONDUIT_FREE_MODELS`](./installation.md#models-that-cost-nothing).
+
 The gateway must expose `/chat/completions` and accept OpenAI-compatible image
 content parts for the models used by image stations.
 

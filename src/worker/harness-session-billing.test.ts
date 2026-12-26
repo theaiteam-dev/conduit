@@ -166,13 +166,13 @@ describe('OwnRequestUsage.bill across several result messages', () => {
 describe('OwnRequestUsage.bill cost scaling', () => {
   const msgUsage = { input_tokens: 50, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
 
-  it('bills no cost when the result has no usable token breakdown, rather than the whole reported total', () => {
+  it('reports the cost as unknown when the result has no usable token breakdown, rather than the whole reported total', () => {
     const own = new OwnRequestUsage();
     own.add({ type: 'assistant', message: { id: 'm1', model: 'a', usage: msgUsage } });
     for (const result of [{ total_cost_usd: 9 }, { total_cost_usd: 9, usage: 'bad' }]) {
-      const billed = own.bill(result) as { total_cost_usd: number; modelUsage: Record<string, Record<string, number>> };
-      expect(billed.total_cost_usd).toBe(0);
-      expect(billed.modelUsage['a']!.costUSD).toBe(0);
+      const billed = own.bill(result) as { total_cost_usd: number | null; modelUsage: Record<string, Record<string, number | null>> };
+      expect(billed.total_cost_usd).toBeNull();
+      expect(billed.modelUsage['a']!.costUSD).toBeNull();
     }
   });
 

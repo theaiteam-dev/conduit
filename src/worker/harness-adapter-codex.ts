@@ -40,6 +40,7 @@
  */
 
 import type { HarnessAdapter, HarnessInvocation, HarnessResult, BinaryProbe, KnownUsage } from './harness-adapter';
+import { callCost, parseCost } from './call-cost';
 import { runHarnessProcess } from './harness-runner';
 import type { HarnessCommand, HarnessRunnerConfig, HarnessSpawnResult } from './harness-runner';
 
@@ -48,6 +49,8 @@ export interface CodexHarnessAdapterConfig {
   projectRoot: string;
   /** Engine-default run_as login (issue #181, CONDUIT_HARNESS_USER). A station's own run_as wins. */
   runAs?: string;
+  /** Models that cost nothing (issue #235, CONDUIT_FREE_MODELS). */
+  freeModels?: readonly string[];
   /** Env var names visible to the child (NFR-Security-2), sourced from engine config. */
   envAllowlist: string[];
   /** Binary to invoke. Defaults to 'codex' (resolved via PATH). */
@@ -84,7 +87,8 @@ interface AccumulatedUsage {
   cachedInputTokens: number;
   outputTokens: number;
   reasoningTokens: number;
-  cost: number;
+  /** Null once any turn reported no usable cost, which every real codex turn does. */
+  cost: number | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -203,10 +207,10 @@ function accumulateUsage(stdout: string): AccumulatedUsage | null {
         total.outputTokens += usage.output_tokens ?? 0;
         total.reasoningTokens += usage.reasoning_output_tokens ?? 0;
         // Real codex usage carries no cost; sum it only for a hypothetical
-        // future build that emits total_cost_usd (see invoke()).
-        if (typeof usage.total_cost_usd === 'number') {
-          total.cost += usage.total_cost_usd;
-        }
+        // future build that emits total_cost_usd (see invoke()). The call has
+        // one cost, so one turn without a figure makes it unknown.
+        const cost = parseCost(usage.total_cost_usd);
+        total.cost = total.cost === null || cost === null ? null : total.cost + cost;
       }
     }
   }
@@ -220,17 +224,17 @@ function accumulateUsage(stdout: string): AccumulatedUsage | null {
  * `harness-nonzero-exit`, per issue #26 AC5), so the shape cannot drift
  * between "this call succeeded" and "this call failed but was billed".
  */
-function knownUsageFrom(usage: AccumulatedUsage): KnownUsage {
+function knownUsageFrom(usage: AccumulatedUsage, model: string | undefined, freeModels: readonly string[] | undefined): KnownUsage {
   // Token counts ARE genuinely available and useful for budget/andon
   // accounting even without a cost figure — extract them unconditionally
   // rather than discarding known tokens alongside an absent cost. Codex
   // charges for reasoning_output_tokens, so they are part of the output
   // total; counts are the sum across every per-turn turn.completed event.
   const tokens = usage.inputTokens + usage.outputTokens + usage.reasoningTokens;
-  // Codex's real usage schema carries no cost field — cost stays a
-  // best-effort 0 (documented as "unavailable", not a real signal); any
+  // Codex's real usage schema carries no cost field, so the cost is unknown
+  // unless the operator lists the model as free (issue #235); any
   // total_cost_usd a future build emits is summed by accumulateUsage.
-  const cost = usage.cost;
+  const cost = callCost(usage.cost, model, freeModels);
 
   return {
     tokens,
@@ -259,8 +263,8 @@ export function createCodexHarnessAdapter(config: CodexHarnessAdapterConfig): Ha
   return {
     name: 'codex-exec',
     // True: the adapter genuinely reports token counts from the terminal
-    // turn.completed event. Cost is a best-effort 0 (codex's real schema
-    // carries no cost field at all) — see the cost derivation in invoke().
+    // turn.completed event. Cost is unknown (codex's real schema
+    // carries no cost field at all): see knownUsageFrom().
     reportsUsage: true,
     // Codex gates via sandbox/approval modes, not a per-tool allowlist — the
     // legacy all-or-nothing flag stays FALSE so boolean-only callers remain
@@ -341,7 +345,7 @@ export function createCodexHarnessAdapter(config: CodexHarnessAdapterConfig): Ha
       // timeout or a non-zero exit can still carry the tokens the provider
       // already billed — unlike claude, codex CAN recover usage from a kill.
       const usage = accumulateUsage(spawnResult.stdout);
-      const billedUsage = usage !== null ? knownUsageFrom(usage) : undefined;
+      const billedUsage = usage !== null ? knownUsageFrom(usage, model, config.freeModels) : undefined;
 
       if (spawnResult.idledOut) {
         // Same usage recovery as the wall-clock branch below (issue #26 AC5):

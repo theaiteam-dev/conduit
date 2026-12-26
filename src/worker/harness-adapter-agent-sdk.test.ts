@@ -937,6 +937,30 @@ describe('agent-sdk adapter: timeouts', () => {
   });
 });
 
+describe('agent-sdk adapter: cost (issue #235)', () => {
+  const costOf = async (cost: unknown, extra: Partial<AgentSdkHarnessAdapterConfig> = {}) => {
+    const { query } = scripted(async function* () {
+      yield { ...RESULT_OK, total_cost_usd: cost };
+    });
+    return (await makeAdapter(query, extra).invoke(invocation({ gate: allowAll, model: 'local' }))).usage;
+  };
+
+  it.each([
+    ['a figure', 0.0123, 0.0123],
+    ['an explicit 0', 0, 0],
+    ['no cost', undefined, null],
+    ['a cost that is not a number', 'free', null],
+    ['a negative cost', -1, null],
+  ])('%s', async (_label, cost, expected) => {
+    expect(await costOf(cost)).toMatchObject({ tokens: 100, cost: expected });
+  });
+
+  it('a free model costs 0 only when no figure was reported', async () => {
+    expect(await costOf(undefined, { freeModels: ['local'] })).toMatchObject({ cost: 0 });
+    expect(await costOf(0.5, { freeModels: ['local'] })).toMatchObject({ cost: 0.5 });
+  });
+});
+
 describe('agent-sdk adapter: failures', () => {
   it('classifies a missing login on the assistant error, not on subtype', async () => {
     const { query } = scripted(async function* () {

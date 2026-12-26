@@ -147,6 +147,7 @@ describe('issue #156: run status and journal inspect print cache figures', () =>
       '  draft: cache read 600 of 1000 input tokens (60.0%), 1 call(s)',
       '  polish: no cache figure, 1 call(s)',
       '  research: cache read 700 of 1000 input tokens (70.0%), cache creation 200, 1 call(s)',
+      'cost: $0.1200',
     ]);
   });
 
@@ -155,9 +156,9 @@ describe('issue #156: run status and journal inspect print cache figures', () =>
     const lines: string[] = [];
     expect(await main(['journal', 'inspect', 'c1', '--run', 'job-c'], deps(lines))).toBe(0);
     expect(lines).toEqual([
-      '[c1] research@0 research.harness cache read 700 of 1000 input tokens (70.0%), cache creation 200',
-      '[c1] draft@0 draft.transform cache read 600 of 1000 input tokens (60.0%)',
-      '[c1] polish@0 polish.transform',
+      '[c1] research@0 research.harness cache read 700 of 1000 input tokens (70.0%), cache creation 200 cost $0.1000',
+      '[c1] draft@0 draft.transform cache read 600 of 1000 input tokens (60.0%) cost $0.0100',
+      '[c1] polish@0 polish.transform cost $0.0100',
     ]);
   });
 });

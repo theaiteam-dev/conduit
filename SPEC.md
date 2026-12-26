@@ -1661,6 +1661,14 @@ write-lock contention at batch scale (rev-1 M1).
   it ports to standard backends. The journal can emit the per-station cost table for any
   run on demand. **Never parse provider transcripts for telemetry** — the journal is the
   source of truth.
+- **A missing cost is unknown, never $0** (issue #235). A call's cost is the figure its
+  provider reported, and an explicit 0 is a figure. When the provider reports none, or one
+  that is not a finite number of 0 or more, the journal stores NULL and the call's tokens
+  count as usual. Every total states how many calls it leaves out: `$1.24 + 3 calls with no
+  reported cost`, or `unknown` when no call has a figure. A subflow span records its child's
+  count, grandchildren included, as `calls_without_cost`. The operator may name the models
+  that cost nothing in `CONDUIT_FREE_MODELS`; a call to one with no reported figure costs 0.
+  Conduit has no price table and never derives a cost from tokens.
 - **Retention (rev-1 M2):** journal rows compact to summaries after N runs; large tool
   i/o goes to content-addressed blobs with the journal holding refs. The journal has a
   size budget.

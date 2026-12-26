@@ -17,7 +17,7 @@
  *
  *     inputTokens  = finite(usage?.prompt_tokens)      // else 0
  *     outputTokens = finite(usage?.completion_tokens)  // else 0
- *     costUsd      = finite(Number(costHeader))        // else 0  (UNCHANGED)
+ *     costUsd      = finite(Number(costHeader))        // else null (issue #235)
  *
  * Well-formed responses (text-only OR vision) parse exactly as today (NFR-1).
  *
@@ -162,16 +162,16 @@ describe('vision usage — malformed usage is coerced to finite counts (AC3)', (
 });
 
 // ===========================================================================
-// AC4 — costUsd remains finite in all cases; the existing cost-header path is
-//        unchanged (absent / non-numeric / empty header → 0, never NaN).
+// AC4 — costUsd is a finite number or null; the existing cost-header path is
+//        unchanged (absent / non-numeric / empty header → null, never NaN).
 // ===========================================================================
 
-describe('vision usage — costUsd stays finite for odd cost headers (AC4)', () => {
+describe('vision usage — costUsd is unknown for odd cost headers (AC4)', () => {
   it.each([
     ['an absent cost header', null],
     ['a non-numeric cost header', 'free'],
     ['an empty cost header', ''],
-  ])('keeps costUsd finite (0) with %s', async (_label, cost) => {
+  ])('costUsd is null with %s', async (_label, cost) => {
     const { fetchFn } = makeFetchStub(() =>
       rawResponse(withText('x', { prompt_tokens: 100, completion_tokens: 10 }), { cost }),
     );
@@ -179,13 +179,12 @@ describe('vision usage — costUsd stays finite for odd cost headers (AC4)', () 
 
     const res = await adapter.call(visionCall());
 
-    expect(Number.isFinite(res.costUsd)).toBe(true);
-    expect(res.costUsd).toBe(0);
+    expect(res.costUsd).toBeNull();
   });
 
-  it('a vision response missing BOTH usage and cost yields all-finite accounting (no NaN anywhere)', async () => {
-    // The worst case for the consumption andon: nothing reported. Every field
-    // must still be a finite number so the andon is never NaN-poisoned.
+  it('a vision response missing BOTH usage and cost yields finite tokens and an unknown cost (no NaN anywhere)', async () => {
+    // The worst case for the consumption andon: nothing reported. The tokens
+    // must still be finite numbers so the andon is never NaN-poisoned.
     const { fetchFn } = makeFetchStub(() => rawResponse(withText('x'), { cost: null }));
     const adapter = createOpenAiAdapter({ fetchFn, env: envWithKey() });
 
@@ -193,10 +192,9 @@ describe('vision usage — costUsd stays finite for odd cost headers (AC4)', () 
 
     expect(Number.isFinite(res.inputTokens)).toBe(true);
     expect(Number.isFinite(res.outputTokens)).toBe(true);
-    expect(Number.isFinite(res.costUsd)).toBe(true);
     expect(res.inputTokens).toBe(0);
     expect(res.outputTokens).toBe(0);
-    expect(res.costUsd).toBe(0);
+    expect(res.costUsd).toBeNull();
   });
 });
 

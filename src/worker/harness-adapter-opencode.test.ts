@@ -92,7 +92,7 @@ interface Scenario {
   part(o: { callID: string; tool: string; status: 'pending' | 'running' | 'completed' | 'error'; input?: Json; metadata?: Json; sessionID?: string; messageID?: string }): void;
   /** Send permission.asked and resolve with the reply body, or undefined when the server stops first. */
   ask(o: { permission: string; patterns?: unknown; metadata?: Json; tool?: { messageID: string; callID: string } | null; sessionID?: string; always?: string[]; id?: string; raw?: Json }): Promise<Json | undefined>;
-  assistant(messageID: string, o?: { cost?: number; tokens?: Json; sessionID?: string; error?: Json; providerID?: string; modelID?: string }): void;
+  assistant(messageID: string, o?: { cost?: unknown; tokens?: Json; sessionID?: string; error?: Json; providerID?: string; modelID?: string }): void;
   idle(sessionID?: string): void;
   child(id: string, parentID: string): void;
   status(status: Json, sessionID?: string): void;
@@ -200,7 +200,7 @@ function fakeOpenCode(scenario: (s: Scenario) => Promise<void> | void, opts: Fak
         info: {
           id: messageID, role: 'assistant', sessionID: o.sessionID ?? sessionID,
           providerID: o.providerID ?? 'openai', modelID: o.modelID ?? 'gpt-fake',
-          cost: o.cost ?? 0,
+          cost: 'cost' in o ? o.cost : 0,
           tokens: o.tokens ?? { total: 0, input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
           time: { created: 1 },
           ...(o.error !== undefined ? { error: o.error } : {}),
@@ -1183,6 +1183,36 @@ describe('opencode adapter: sessions and usage', () => {
     expect(usage.breakdown).toEqual({ inputTokens: 90, outputTokens: 115, cacheReadInputTokens: 490, cacheCreationInputTokens: 5 });
     expect(usage.model).toBe('gpt-fake');
     expect(o.events.filter((e) => e.type === 'usage')).toMatchObject([{ tokens: 700 }]);
+  });
+
+  it.each([
+    ['a figure', 0.02, 0.02],
+    ['an explicit 0', 0, 0],
+    ['no cost', undefined, null],
+    ['a cost that is not a number', 'free', null],
+    ['a negative cost', -1, null],
+  ])('issue #235, cost: %s', async (_label, cost, expected) => {
+    const o = await run((s) => {
+      s.assistant('m1', { cost, tokens: USAGE_1 });
+      s.idle();
+    });
+    expect(o.result!.usage).toMatchObject({ tokens: 1000, cost: expected });
+    const event = o.events.find((e) => e.type === 'usage');
+    if (expected === null) expect(event).not.toHaveProperty('costUsd');
+    else expect(event).toMatchObject({ costUsd: expected });
+  });
+
+  it('one billed message without a cost makes the call unknown; an empty one does not', async () => {
+    const costOf = async (tokens?: Json) => {
+      const o = await run((s) => {
+        s.assistant('m1', { cost: 0.02, tokens: USAGE_1 });
+        s.assistant('m2', { cost: undefined, tokens });
+        s.idle();
+      });
+      return (o.result!.usage as KnownUsage).cost;
+    };
+    expect(await costOf(USAGE_1)).toBeNull();
+    expect(await costOf()).toBe(0.02);
   });
 
   it('ignores a user message and a message from a session outside the tree when summing usage', async () => {

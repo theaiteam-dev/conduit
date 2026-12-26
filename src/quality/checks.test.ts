@@ -68,6 +68,7 @@ import { join } from 'node:path';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import type { Lane, StationOutput } from '../types/kernel';
+import { runCost } from '../run/run-cost';
 import { openConduitDB, DEFAULT_RUN_ID, type ConduitDB } from '../persistence/db';
 import type { ModelAdapter, ModelCall, ModelResponse } from '../worker/adapter';
 import type { HarnessAdapter, HarnessInvocation, HarnessResult } from '../worker/harness-adapter';
@@ -816,9 +817,10 @@ describe('runRankCheck (rank / curate)', () => {
     await runRankCheck(rankConfig({ adapter, runId: 'run-beta', hitlEnabled: true }));
 
     // The rank critic's tokens/cost belong to the run that ran the check...
-    expect(db.getRunUsageTotals('run-beta')).toEqual({ tokens: 28, costUsd: 0.02 });
+    expect(db.getRunUsageTotals('run-beta')).toEqual({ tokens: 28 });
+    expect(runCost(db, 'run-beta')).toEqual({ usd: 0.02, callsWithoutCost: 0 });
     // ...not the 'default' sweep (the before per-run usage attribution mis-attribution).
-    expect(db.getRunUsageTotals(DEFAULT_RUN_ID)).toEqual({ tokens: 0, costUsd: 0 });
+    expect(db.getRunUsageTotals(DEFAULT_RUN_ID)).toEqual({ tokens: 0 });
   });
 });
 

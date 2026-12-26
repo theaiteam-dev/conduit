@@ -69,6 +69,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { openConduitDB, DEFAULT_RUN_ID, type ConduitDB } from '../persistence/db';
+import { runCost } from '../run/run-cost';
 import type { ModelAdapter, ModelCall, ModelResponse } from './adapter';
 import { runTransformStation, coerciveParseCandidates } from './transform';
 import type {
@@ -568,6 +569,7 @@ describe('runTransformStation — journal usage (OTel GenAI)', () => {
       'gen_ai.usage.cache_creation_input_tokens': 0,
       'gen_ai.request.model': 'gpt-4o-mini',
       cost_usd: 0.0123,
+      calls_without_cost: 0,
     });
   });
 });
@@ -591,9 +593,10 @@ describe('runTransformStation — per-run usage attribution (the original per-ru
     );
 
     // Tokens + cost land under the run that actually made the call...
-    expect(db.getRunUsageTotals('run-alpha')).toEqual({ tokens: 42, costUsd: 0.05 });
+    expect(db.getRunUsageTotals('run-alpha')).toEqual({ tokens: 42 });
+    expect(runCost(db, 'run-alpha')).toEqual({ usd: 0.05, callsWithoutCost: 0 });
     // ...and NOT under the 'default' namespace (the before per-run usage attribution mis-attribution).
-    expect(db.getRunUsageTotals(DEFAULT_RUN_ID)).toEqual({ tokens: 0, costUsd: 0 });
+    expect(db.getRunUsageTotals(DEFAULT_RUN_ID)).toEqual({ tokens: 0 });
   });
 });
 

@@ -176,6 +176,9 @@ prints `no cache figure` rather than 0%; a station with some prints how many
 adapter reported it: the transform adapter reports cache reads alone.
 `conduit journal inspect` appends the same split to each span that has one.
 
+The next line is the run's reported cost, with the number of calls that reported
+none (`cost: $1.24 + 3 calls with no reported cost`).
+
 ## What this validates
 
 - The event-driven worker pool is wired into the production binary (`cmdRun` /

@@ -14,6 +14,7 @@
  * forwards them, which keeps this function stateless.
  */
 
+import { parseCost } from './call-cost';
 import type { RateLimitWindow, UsageBreakdown } from './harness-adapter';
 import type { HarnessEventBody } from './harness-events';
 
@@ -157,13 +158,14 @@ function mapResult(event: Json): HarnessEventBody[] {
   // reports no figure.
   if (!isObject(event.usage)) return [];
   const breakdown = claudeResultBreakdown(event)!;
+  const cost = parseCost(event.total_cost_usd);
   return [
     {
       type: 'usage',
       tokens:
         breakdown.inputTokens + breakdown.outputTokens + breakdown.cacheReadInputTokens + breakdown.cacheCreationInputTokens,
       breakdown,
-      ...(typeof event.total_cost_usd === 'number' ? { costUsd: event.total_cost_usd } : {}),
+      ...(cost !== null && { costUsd: cost }),
     },
   ];
 }

@@ -7,6 +7,7 @@
  */
 
 import { isAbsolute } from 'node:path';
+import { parseFreeModels } from './call-cost';
 import { HARNESS_USER_ENV, RUN_AS_NAME_RE } from './run-as';
 
 export type HarnessConfigResult =
@@ -61,6 +62,8 @@ export interface HarnessAdapterConfigDef {
    * station's own `worker.run_as` wins.
    */
   runAs?: string;
+  /** Models that cost nothing (issue #235). From `CONDUIT_FREE_MODELS`, which applies to every adapter. */
+  freeModels?: string[];
 }
 
 const BOOLEAN_VALUES: Record<string, boolean> = { '1': true, true: true, '0': false, false: false };
@@ -94,6 +97,8 @@ export function parseHarnessConfig(env: Record<string, string | undefined>): Har
       return { ok: false, error: `harness config: ${HARNESS_USER_ENV} "${harnessUser}" is not a valid login name` };
     }
   }
+
+  const freeModels = parseFreeModels(env);
 
   const prefixToNames = new Map<string, string[]>();
   for (const name of names) {
@@ -196,6 +201,7 @@ export function parseHarnessConfig(env: Record<string, string | undefined>): Har
     }
 
     if (harnessUser !== undefined) def.runAs = harnessUser;
+    if (freeModels.length > 0) def.freeModels = freeModels;
 
     defs.push(def);
   }

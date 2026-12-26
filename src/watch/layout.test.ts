@@ -83,3 +83,18 @@ describe('trailSegments trimming', () => {
     expect(text(row([{ rework: true }, { rework: false }]), 10)).toBe('«██');
   });
 });
+
+test.each([
+  [{ usd: 1.24, callsWithoutCost: 0 }, '$1.24', '$1.24 · '],
+  [{ usd: 1.24, callsWithoutCost: 3 }, '$1.24+?', '$1.24 + 3 calls with no reported cost · '],
+  [{ usd: null, callsWithoutCost: 3 }, '?', 'unknown (3 calls with no reported cost) · '],
+  [{ usd: null, callsWithoutCost: 0 }, '·', 'no model calls · '],
+])('issue #235: a card with cost %j shows %s in its row', (cost, cell, status) => {
+  const view = deriveView(foldEvents(emptyFold(), scenarioEvents), {
+    runId: SCENARIO_RUN, mode: 'live', context: scenarioContext, snapshot: scenarioSnapshot, nowSec: SCENARIO_NOW,
+  });
+  view.rows[0]!.cost = cost;
+  const lines = layoutScreen({ view, selected: 0, width: 200, height: 30 });
+  expect(lines.some((line) => line.some((s) => s.text === cell.padStart(9)))).toBe(true);
+  expect(lines.map((line) => line.map((s) => s.text).join('')).join('\n')).toContain(status);
+});

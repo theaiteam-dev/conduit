@@ -5175,7 +5175,7 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
       // Usage MUST come from the adapter's structured result, never scraped text.
       let usageKnown = false;
       let reportedTokens = 0;
-      let reportedCost = 0;
+      let reportedCost: number | null = null;
       let journalUsage: JournalSpanInput['usage'];
       let rateLimitAttrs: Record<string, unknown> = {};
       if (!('unknown' in invokeResult.usage)) {
@@ -5380,13 +5380,12 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
 
       // Same StationOutput envelope shape a transform station builds (WI-289).
       // (This is the kernel-level card usage field, independent of the journal
-      // row below — an unknown adapter usage fills it with a harmless zero
-      // rather than leaving the required field unset.)
+      // row below — an unknown adapter usage has no cost figure either.)
       const output: StationOutput<unknown> = {
         payload: validated.value,
         findings_hash: computeFindingsHash(validated.value),
         return_to: null, // harness maker always proceeds — no back-edge, mirrors transform
-        usage: usageKnown ? { tokens: reportedTokens, cost: reportedCost } : { tokens: 0, cost: 0 },
+        usage: usageKnown ? { tokens: reportedTokens, cost: reportedCost } : { tokens: 0, cost: null },
       };
       stationOutput = output;
 
@@ -5520,7 +5519,10 @@ export interface SubflowSpend {
   /** Weighted child spend already taken from the parent allowance. */
   deductedTokens?: number;
   tokens?: number;
-  costUsd?: number;
+  /** The costs the child's calls reported, added up. Null when none did. */
+  costUsd?: number | null;
+  /** The child's calls that reported no cost, grandchildren included (issue #235). */
+  callsWithoutCost?: number;
   byAdapter?: AdapterUsage[];
 }
 
@@ -5548,18 +5550,18 @@ function subflowFoldParts(result: SubflowSpend, weights: FlowTokenWeights | unde
     usage: {
       tokens:
         breakdown.inputTokens + breakdown.outputTokens + breakdown.cacheReadInputTokens + breakdown.cacheCreationInputTokens,
-      cost: 0,
+      cost: null, // The child's cost is one figure on the subflow span, not split per share.
       breakdown,
     },
   }));
   const covered = parts.reduce((n, p) => n + p.usage.tokens, 0);
-  if (tokens > covered) parts.push({ adapter: null, usage: { tokens: tokens - covered, cost: 0 } });
+  if (tokens > covered) parts.push({ adapter: null, usage: { tokens: tokens - covered, cost: null } });
   if (result.deductedTokens) {
     // The credit is already weighted. Fold only new budget tokens at weight
     // one. The diagnostic span still reports the full raw child usage.
     const cumulative = parts.reduce((sum, { usage, adapter }) =>
       sum + weightedUsageTokens(usage.tokens, usage.breakdown, resolveTokenWeights(weights, adapter)), 0);
-    return [{ adapter: null, usage: { tokens: Math.max(0, cumulative - result.deductedTokens), cost: 0 } }];
+    return [{ adapter: null, usage: { tokens: Math.max(0, cumulative - result.deductedTokens), cost: null } }];
   }
   return parts;
 }
@@ -5756,8 +5758,10 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
       const journalUsage = !usageKnown
         ? undefined
         : childBreakdown !== undefined
-          ? harnessJournalUsage({ tokens: result.tokens ?? 0, cost: result.costUsd ?? 0, breakdown: childBreakdown }, '')
-          : { model: '', inputTokens: result.tokens ?? 0, outputTokens: 0, costUsd: result.costUsd ?? 0 };
+          ? harnessJournalUsage({ tokens: result.tokens ?? 0, cost: result.costUsd ?? null, breakdown: childBreakdown }, '')
+          : { model: '', inputTokens: result.tokens ?? 0, outputTokens: 0, costUsd: result.costUsd ?? null };
+      // Issue #235: the span's cost is a sum, so it says how many calls it is missing.
+      const costGap = result.callsWithoutCost ? { calls_without_cost: result.callsWithoutCost } : {};
 
       // Subflow spans record only bindingStamp as provenance: a subflow
       // station has no prompt, so its stamp is computed with an empty
@@ -5769,7 +5773,7 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
         db.appendJournalSpan({
           runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.subflow`, bindingStamp,
           adapter: `subflow:${childFlowPath}`, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
-          attributes: { child_run_id: childRunId, outcome: scrapReason, cause },
+          attributes: { child_run_id: childRunId, outcome: scrapReason, cause, ...costGap },
         });
         if (result.outcome === 'held') {
           // A new attempt would use a fresh child id and lose the original
@@ -5792,7 +5796,7 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
         db.appendJournalSpan({
           runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.subflow`, bindingStamp,
           adapter: `subflow:${childFlowPath}`, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
-          attributes: { child_run_id: childRunId, outcome: scrapReason, cause },
+          attributes: { child_run_id: childRunId, outcome: scrapReason, cause, ...costGap },
         });
         continue;
       }
@@ -5803,14 +5807,14 @@ async function executeSubflowStation(args: SubflowArgs): Promise<boolean> {
         payload: null, // like a deterministic station, outputs live on disk
         findings_hash: computeFindingsHash(inputHashes.join(':')),
         return_to: null,
-        usage: { tokens: result.tokens ?? 0, cost: result.costUsd ?? 0 },
+        usage: { tokens: result.tokens ?? 0, cost: result.costUsd ?? null },
       };
       stationOutput = output;
 
       db.appendJournalSpan({
         runId, cardId, station: stationId, attempt: attemptIndex, name: `${stationId}.subflow`, bindingStamp,
         adapter: `subflow:${childFlowPath}`, durationMs, usageUnknown: !usageKnown, usage: journalUsage,
-        attributes: { child_run_id: childRunId, outcome: 'success' },
+        attributes: { child_run_id: childRunId, outcome: 'success', ...costGap },
       });
 
       writeCheckpoint(stateDb, { run: runId, flow: String(flow.version), card: cardId, station: stationId, attempt: card.attempt }, {

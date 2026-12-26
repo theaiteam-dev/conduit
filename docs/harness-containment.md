@@ -237,7 +237,9 @@ What it does not cover, beyond the gaps listed above for every gated adapter:
   the next invoke. It still runs.
 - **Subagent creation** is not asked. The commands a subagent runs are, and carry the
   subagent's thread id as `agentId`.
-- **Usage carries no cost.** Codex reports tokens only, so `cost` is 0, as for `codex-exec`.
+- **Usage carries no cost.** Codex reports tokens only, so the cost is unknown (NULL in the
+  journal, never 0), as for `codex-exec`. `CONDUIT_FREE_MODELS` declares a model that costs
+  nothing.
 
 The app-server starts detached, in its own cgroup where the host allows it, and is killed with
 `killContained` on a timeout, an idle timeout, a hold and every other exit. Codex starts each
@@ -312,7 +314,8 @@ that arrives anyway is rejected (`POST /question/:id/reject`) and held.
 
 Usage is the last value per assistant message id, summed over every session in the tree. Cost
 is what opencode reports: it was present for OpenAI and was not looked at for other providers.
-A model or provider opencode has no price for reports 0.
+A model or provider opencode has no price for reports 0, and Conduit records that 0 as reported.
+A billed message with no cost makes the whole call's cost unknown.
 
 Errors. A 401 or a `ProviderAuthError` is a `harness-nonzero-exit` classified as an
 authentication failure. An `APIError` with status 429, or rate-limit wording on a retryable
@@ -1083,7 +1086,7 @@ call's difference includes what the interrupted turn spent. A resumed call with 
 baseline journals `lifecycle session-baseline-missing` and is billed its own requests (each
 assistant message's usage, once per request), which leaves out the side-task requests only
 `modelUsage` reports; its cost is the reported total scaled by its share of the reported
-tokens. The returned usage, the budget folds and the journaled usage event all get the
+tokens, or unknown when the result has no token breakdown to scale by. The returned usage, the budget folds and the journaled usage event all get the
 billed figure. The baseline never enters the child's config dir.
 
 The CLI restores a session's totals on `--resume` from a cost entry it writes into the

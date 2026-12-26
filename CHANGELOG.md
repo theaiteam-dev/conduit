@@ -80,6 +80,24 @@ historical context, not public releases or public repository history.
 
 ### Changed
 
+- A model call with no reported cost is now recorded as unknown, not as $0
+  ([#235](https://github.com/theaiteam-dev/conduit/issues/235)). Before, every
+  Codex call and every transform call without a cost header stored 0, so totals
+  looked complete when they were not.
+  - `conduit run status`, the summary of a halted run and `journal inspect` now
+    print the cost and what it leaves out, for example `cost: $1.24 + 3 calls
+    with no reported cost`, or `cost: unknown (...)` when no call has a figure.
+    Calls in subflows count at any depth.
+  - In `run usage --json`, `cost_usd` is still a number or null and
+    `calls_without_cost` still counts the calls it leaves out. A 0 is new there:
+    it means the provider reported 0 or the model is declared free. Read
+    `calls_without_cost` before treating a total as complete.
+  - `CONDUIT_FREE_MODELS` lists models that cost nothing, by exact name. See
+    [Models that cost nothing](./docs/installation.md#models-that-cost-nothing).
+  - A `claude-headless` or `agent-sdk` result with token usage and no usable
+    cost no longer fails the call.
+  - Calls recorded before the upgrade keep their 0. A missing cost and a real 0
+    cannot be told apart in them, so they count as $0.
 - Every resume `conduit listen` starts gets only what is left of the run's token
   and wall-clock budgets
   ([#226](https://github.com/theaiteam-dev/conduit/issues/226)). Before, each

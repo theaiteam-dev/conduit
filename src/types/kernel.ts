@@ -636,7 +636,8 @@ export interface StationOutput<TPayload> {
   usage:
     | {
         tokens: number;
-        cost: number;
+        /** Reported cost in USD, or null when none was reported (issue #235). */
+        cost: number | null;
       }
     | { unknown: true };
 }

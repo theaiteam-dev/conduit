@@ -67,6 +67,7 @@ import { join, resolve } from 'node:path';
 import type {
   BinaryProbe, HarnessAdapter, HarnessInvocation, HarnessResult, KnownUsage, RateLimitSnapshot, RateLimitWindow,
 } from './harness-adapter';
+import { callCost } from './call-cost';
 import {
   containedSpawn, resolveExecutable,
   type ContainedProcess, type ContainedProcessHandlers, type ContainedSpawn,
@@ -86,6 +87,8 @@ export interface CodexAppServerHarnessAdapterConfig {
   projectRoot: string;
   /** Engine-default run_as login (issue #181, CONDUIT_HARNESS_USER). A station's own run_as wins. */
   runAs?: string;
+  /** Models that cost nothing (issue #235, CONDUIT_FREE_MODELS). */
+  freeModels?: readonly string[];
   /** Env var names visible to the child (NFR-Security-2), sourced from engine config. */
   envAllowlist: string[];
   /** Codex binary. Defaults to `codex`, resolved on PATH. A path is used as given. */
@@ -1053,8 +1056,8 @@ export function createCodexAppServerHarnessAdapter(config: CodexAppServerHarness
           }
           return {
             tokens,
-            // Codex reports no cost, as codex-exec's stream does not.
-            cost: 0,
+            // Codex reports no cost, as codex-exec's stream does not (issue #235).
+            cost: callCost(null, model ?? st.billedModel, config.freeModels),
             breakdown: {
               inputTokens: Math.max(0, input - cached - cacheWrite),
               outputTokens: output,
@@ -1069,7 +1072,7 @@ export function createCodexAppServerHarnessAdapter(config: CodexAppServerHarness
         const withUsage = usage !== undefined ? { usage } : undefined;
 
         if (usage !== undefined) {
-          emit?.({ type: 'usage', tokens: usage.tokens, breakdown: usage.breakdown! });
+          emit?.({ type: 'usage', tokens: usage.tokens, breakdown: usage.breakdown!, ...(usage.cost !== null && { costUsd: usage.cost }) });
         }
         if (rateLimit !== undefined) {
           emit?.({

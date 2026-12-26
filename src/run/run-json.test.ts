@@ -483,9 +483,14 @@ describe('buildRunUsage', () => {
     })]);
   });
 
-  it.each(['codex-exec', 'codex-app-server'])('%s stores a cost of 0 because Codex reports none, so the cost is null', (adapter) => {
-    span('build.harness', { adapter, usage: { model: 'gpt', inputTokens: 10, outputTokens: 5, costUsd: 0, cacheReadInputTokens: 90, cacheCreationInputTokens: 0 } });
+  it.each(['codex-exec', 'codex-app-server'])('%s reports no cost, so the cost is null and the call is counted', (adapter) => {
+    span('build.harness', { adapter, usage: { model: 'gpt', inputTokens: 10, outputTokens: 5, costUsd: null, cacheReadInputTokens: 90, cacheCreationInputTokens: 0 } });
     expect(buildRunUsage(db, RUN).rows[0]).toMatchObject({ calls_without_cost: 1, cost_usd: null, cache_creation_input_tokens: 0 });
+  });
+
+  it('a stored cost of 0 is a reported 0', () => {
+    span('draft.transform', { usage: { model: 'm', inputTokens: 5, outputTokens: 1, costUsd: 0 } });
+    expect(buildRunUsage(db, RUN).totals).toMatchObject({ calls: 1, calls_without_cost: 0, cost_usd: 0 });
   });
 
   it('rows are split by span kind, and a maker and a transform critic on one model share one', () => {
@@ -554,7 +559,7 @@ describe('buildRunUsage', () => {
   });
 
   it('the text form has a line per row, a total, and says what is missing', () => {
-    span('draft.transform', { usage: { model: 'm', inputTokens: 5, outputTokens: 1, costUsd: 0 } });
+    span('draft.transform', { usage: { model: 'm', inputTokens: 5, outputTokens: 1, costUsd: null } });
     const lines = formatRunUsage(buildRunUsage(db, RUN));
     expect(lines[0]).toBe('run job-1: 1 call(s), 6 raw tokens, 6 budget tokens of run max_tokens 6000');
     expect(lines[2]!.split(/\s+/)).toEqual([RUN, 'draft', 'transform', '-', 'm', '1', '5', '-', '1', '-']);
@@ -601,7 +606,7 @@ describe('buildRunExport', () => {
 
   it('does not call the input of a span without a cache split uncached', () => {
     seedRun('done', 'complete');
-    span('draft.transform', { usage: { model: 'm', inputTokens: 70, outputTokens: 1, costUsd: 0 } });
+    span('draft.transform', { usage: { model: 'm', inputTokens: 70, outputTokens: 1, costUsd: null } });
     expect(buildRunExport(db, RUN, NOW).spans[0]).toMatchObject({
       input_tokens_total: 70, uncached_input_tokens: null, cache_read_input_tokens: null, cost_usd: null,
     });
