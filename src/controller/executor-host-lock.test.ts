@@ -51,16 +51,16 @@ const locked = (args: string[]) =>
   `  - { id: render, wip: 5, worker: { kind: deterministic, command: sh, args: ${JSON.stringify(args)}, host_lock: { name: gpu } }, next: done }\n`;
 const OTHER = '  - { id: other, worker: { kind: deterministic, command: touch, args: [other-ran] }, next: done }\n';
 
-async function drive(stations: string, options: { liveness?: number; onSleep?: () => void } & Partial<RunEngineArgs> = {}) {
-  const { liveness = 1, onSleep, ...over } = options;
+async function drive(stations: string, options: { wallClock?: number; onSleep?: () => void } & Partial<RunEngineArgs> = {}) {
+  const { wallClock = 60, onSleep, ...over } = options;
   writeFileSync(join(dir, 'flow.yaml'), `
 flow: f
 project_root: .
 flow_version: 1
 budgets:
-  run: { wall_clock_minutes: 600, max_tokens: 1000 }
+  run: { wall_clock_minutes: ${wallClock}, max_tokens: 1000 }
   per_card: { max_execution_attempts: 1 }
-  liveness: { no_progress_minutes: ${liveness} }
+  liveness: { no_progress_minutes: 1 }
 terminal_lanes: [done, scrap, hold]
 security: { bash: { allow: [sh, "true", touch] } }
 stations:
@@ -112,7 +112,7 @@ describe('waiting for a host lock', () => {
   it('counts toward the wall clock of the run', async () => {
     seed('a', 'render');
     holdElsewhere();
-    const stop = await drive(locked(['ran.sh']));
+    const stop = await drive(locked(['ran.sh']), { wallClock: 2 });
     expect(stop?.code).toBe('budget_exceeded');
     expect(card('a')).toMatchObject({ lane: 'render', status: 'ready', attempt: 0 });
   });
