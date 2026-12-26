@@ -586,6 +586,11 @@ container's user, which is root here: pass `--user conduit` to `exec`, and start
 check's command with `setpriv --reuid=conduit --regid=conduit --init-groups --inh-caps=-all
 --bounding-set=-all --`.
 
+**What the engine could still do.** With `CAP_SETUID` a compromised engine can become uid 0 in
+the container and change files root owns, the engine's source included unless the root
+filesystem is read-only. It gains no other capability by doing so. `run_as` needs the grant;
+without it, a station with `run_as` holds its card.
+
 **What the caller can influence.** The script names every program by absolute path and reads
 one variable, `HOME`, which only the engine receives. Neither `PATH` nor an argument can
 choose what runs as root. Two things are outside its control. Loader variables such as

@@ -73,6 +73,16 @@ console.log(JSON.stringify({
   cgroup: readFileSync("/proc/self/cgroup", "utf8").trim(),
 }));
 MAIN
+cat >"$scratch/become-root.ts" <<'MAIN'
+import { dlopen, FFIType } from "bun:ffi";
+import { readFileSync } from "node:fs";
+const libc = dlopen("libc.so.6", { setresuid: { args: [FFIType.u32, FFIType.u32, FFIType.u32], returns: FFIType.i32 } });
+if (libc.symbols.setresuid(0, 0, 0) !== 0 || process.getuid?.() !== 0) throw Error("did not become uid 0");
+const caps = (status: string) => ["CapPrm", "CapEff", "CapBnd"].map((name) => new RegExp(`${name}:\\s+(\\S+)`).exec(status)![1]).join(" ");
+console.log("uid 0 before exec:", caps(readFileSync("/proc/thread-self/status", "utf8")));
+console.log("uid 0 after exec:", caps(Bun.spawnSync(["/bin/cat", "/proc/self/status"]).stdout.toString()));
+MAIN
+chmod 755 "$scratch"; chmod 644 "$scratch/become-root.ts"
 cat >"$scratch/trap" <<'TRAP'
 #!/bin/sh
 echo "TRAP $0 as $(/usr/bin/id -u)" >&2
@@ -173,6 +183,11 @@ has '"NoNewPrivs":"1"'
 has '"home":"/home/conduit"'
 has '"parent":"tini"'
 has '"cgroup":"0::/conduit-entry-1"'
+# CAP_SETUID lets the engine become uid 0. That must not bring other capabilities back.
+"$runtime" run --rm $writable --user root --entrypoint /usr/local/bin/conduit-entry \
+  -v "$scratch/become-root.ts:/app/src/cli/main.ts:ro" "$probe" >"$scratch/out"
+has "uid 0 before exec: $two $two $two"
+has "uid 0 after exec: $two"
 echo "ok: conduit, two capabilities in every set, no_new_privs, its own cgroup, under tini"
 
 start $writable --user root --read-only --tmpfs=/tmp -- listen --flows pass=/data/pass.yaml --port 8119 --global-alert-channel test
@@ -185,7 +200,8 @@ grep -q '^tini ' "$scratch/processes" || fail 'tini is not running'
 grep -q '^bun ' "$scratch/processes" || fail 'the engine is not running'
 if grep ' 0$' "$scratch/processes"; then fail 'a root process remains'; fi
 as_conduit grep -q '^tini$' /proc/1/comm || fail 'PID 1 is not tini'
-if as_conduit sh -c 'echo $$ >/sys/fs/cgroup/cgroup.procs' 2>/dev/null; then fail 'conduit can leave its cgroup'; fi
+test "$(as_conduit sh -c '(echo $$ >/sys/fs/cgroup/cgroup.procs) 2>/dev/null && echo moved || echo refused')" = refused ||
+  fail 'conduit can leave its cgroup'
 "$runtime" stop -t 30 "$container" >/dev/null
 test "$(exit_code)" = 0 || fail "stop: listener exit code $(exit_code), expected 0"
 drop
@@ -221,6 +237,7 @@ echo "ok: says so, runs as conduit, doctor reports run-as"
 echo "== $runtime: started as root, without the power to switch users"
 if report --user root --cap-drop=ALL -- doctor; then fail 'the engine started'; fi
 if [ -s "$scratch/out" ]; then fail 'the engine ran'; fi
+grep -q '^setpriv: ' "$scratch/err" || { cat "$scratch/err" >&2; fail 'setpriv did not refuse'; }
 echo "ok: the engine does not start"
 
 echo "== $runtime: started as another user"

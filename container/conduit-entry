@@ -23,7 +23,8 @@ set -eu
 say() { echo "conduit-entry: $*" >&2; }
 
 # Create a cgroup below this process's own, give it to $uid:$gid and move in.
-# Below its own, not at the mount point: with the host's cgroup namespace the
+# In a private cgroup namespace its own is `/`, the mount point, which is the
+# container's cgroup. With the host's namespace it is a longer path, and the
 # mount point is outside the container's cgroup and its limits.
 enter_cgroup() {
   own=
