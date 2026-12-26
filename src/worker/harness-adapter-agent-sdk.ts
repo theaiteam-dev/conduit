@@ -246,7 +246,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
       const containment = config.containment ?? await resolveContainment();
       const service = await startHarnessService(def, call.runAs, containment, call.timeoutMs, call.confinement?.helper);
       let result: HarnessResult | undefined;
-      let failure: { code?: string; usage?: unknown; resetAtMs?: number; rateLimit?: unknown } | undefined;
+      let failure: { code?: string; exitCode?: number; usage?: unknown; resetAtMs?: number; rateLimit?: unknown } | undefined;
       let cleanupFailed = false;
       try {
         call.onServiceGuard?.(service.contains);
@@ -273,6 +273,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           : 'service invocation failed';
         fail(reason, failure?.code ?? 'harness-nonzero-exit', {
           ...(usage && !service.contains(usage) ? { usage } : {}),
+          ...(typeof failure?.exitCode === 'number' ? { exitCode: failure.exitCode } : {}),
           ...(failure?.resetAtMs !== undefined ? { resetAtMs: failure.resetAtMs } : {}),
           ...(failure?.rateLimit && !service.contains(failure.rateLimit) ? { rateLimit: failure.rateLimit } : {}),
         });
@@ -886,7 +887,7 @@ export function createAgentSdkHarnessAdapter(config: AgentSdkHarnessAdapterConfi
           fail(
             `exited${exitCode !== undefined ? ` with code ${exitCode}` : ''}: ${detail}`,
             'harness-nonzero-exit',
-            usage !== undefined ? { usage } : undefined,
+            { ...(exitCode !== undefined ? { exitCode } : {}), ...(usage !== undefined ? { usage } : {}) },
           );
         }
 

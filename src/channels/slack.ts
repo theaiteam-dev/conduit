@@ -19,6 +19,7 @@ import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DEFAULT_RUN_ID, type ConduitDB } from '../persistence/db';
+import { cardStop } from '../run/stop-cause';
 import {
   writePendingIntent,
   commitIntent,
@@ -120,6 +121,8 @@ export interface EgressResult {
    * When set, `posted` is false and the side effect was NOT re-fired.
    */
   escalatedToHold?: boolean;
+  /** The outbox key of the unresolved send, set by `egressSendFile` when it escalates to hold. */
+  idempotencyKey?: string;
   /**
    * The reconcile-FSM decision applied to a pending-on-entry intent (WI-602) —
    * absent when the intent was 'none' or already 'committed' on entry (no
@@ -347,7 +350,7 @@ export async function egressSendFile(
     // reconcileOnResume (which cannot await a real network probe). No
     // reconciler at all preserves WI-598's hold-only base behaviour exactly.
     if (!reconciler) {
-      return { posted: false, escalatedToHold: true };
+      return { posted: false, escalatedToHold: true, idempotencyKey };
     }
 
     const intent = getPendingIntentPayload(stateDb, idempotencyKey, runId) ?? {};
@@ -365,7 +368,7 @@ export async function egressSendFile(
     }
     if (verdict === 'unknown') {
       // Fail-closed — never guess landed; leave the row pending, unchanged.
-      return { posted: false, escalatedToHold: true, reconcileDecision: 'escalate' };
+      return { posted: false, escalatedToHold: true, idempotencyKey, reconcileDecision: 'escalate' };
     }
 
     // verdict === 'not_landed': reuse the EXISTING pending row — never re-insert.
@@ -491,7 +494,7 @@ export function applyHitlReply(
   // the row was actually held — guard against a concurrent transition. Scoped to
   // run_id so a same-id card in another run is never flipped (run-namespacing).
   const update = stateDb
-    .prepare(`UPDATE cards SET status = 'ready' WHERE id = $id AND run_id = $runId AND status = 'held'`)
+    .prepare(`UPDATE cards SET status = 'ready', stop_cause_json = NULL WHERE id = $id AND run_id = $runId AND status = 'held'`)
     .run({ $id: cardId, $runId: runId });
 
   if (update.changes === 0) return { resumed: false };
@@ -616,24 +619,29 @@ export function applyHoldTimeout(
   const stateDb = db.getStateDb();
   let changes = 0;
 
+  // The cause goes on the card. A card_log terminal row would be dropped: the
+  // hold already wrote one for this station and attempt, naming the question.
+  const cause = (applied: 'scrap' | 'escalate'): string =>
+    JSON.stringify(cardStop('hold_timed_out', { applied }, `nobody answered in time (${correlationId})`));
+
   switch (onTimeout) {
     case 'scrap':
       changes = stateDb
-        .prepare(`UPDATE cards SET status = 'scrapped', lane = 'scrap' WHERE id = $id AND run_id = $runId`)
-        .run({ $id: cardId, $runId: runId }).changes;
+        .prepare(`UPDATE cards SET status = 'scrapped', lane = 'scrap', stop_cause_json = $cause WHERE id = $id AND run_id = $runId`)
+        .run({ $cause: cause('scrap'), $id: cardId, $runId: runId }).changes;
       break;
 
     case 'escalate':
       // Route to the hold terminal lane — stays held awaiting human intervention.
       changes = stateDb
-        .prepare(`UPDATE cards SET lane = 'hold', status = 'held' WHERE id = $id AND run_id = $runId`)
-        .run({ $id: cardId, $runId: runId }).changes;
+        .prepare(`UPDATE cards SET lane = 'hold', status = 'held', stop_cause_json = $cause WHERE id = $id AND run_id = $runId`)
+        .run({ $cause: cause('escalate'), $id: cardId, $runId: runId }).changes;
       break;
 
     case 'proceed_with_findings':
       // Allow the card to re-enter dispatch; the tick will advance it.
       changes = stateDb
-        .prepare(`UPDATE cards SET status = 'ready' WHERE id = $id AND run_id = $runId`)
+        .prepare(`UPDATE cards SET status = 'ready', stop_cause_json = NULL WHERE id = $id AND run_id = $runId`)
         .run({ $id: cardId, $runId: runId }).changes;
       break;
   }

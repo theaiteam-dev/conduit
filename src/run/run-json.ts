@@ -17,7 +17,9 @@ import { deriveKeyedIngressRunId } from '../ingress/run-id';
 import { readFlowBudgetView } from './budget-usage';
 import { isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness } from './run-lock';
 import { checkRunAppendable, leafRows, nextPassNumber, rawTokens, runBudgetTokens, type RunNotAppendableState } from './run-passes';
-import { formatReleaseAt, getRunState, type RunStateResult } from './run-state';
+import { formatReleaseAt, getRunState, getRunStopCause, type RunStateResult } from './run-state';
+import { isDeepStrictEqual } from 'node:util';
+import { parseStopCause, type CardStopCause, type RunStopCause } from './stop-cause';
 
 export const RUN_STATUS_SCHEMA = 'conduit.run-status/v1';
 export const RUN_USAGE_SCHEMA = 'conduit.run-usage/v1';
@@ -63,6 +65,8 @@ export interface StoppedCardJson {
   station: string;
   attempt: number;
   reason: string | null;
+  /** Why, as a code (issue #217). Null when it was not recorded. */
+  cause: CardStopCause | null;
 }
 
 export interface RunPassesJson {
@@ -89,6 +93,8 @@ export interface RunStatusJson {
   created_at: string | null;
   driven: boolean;
   release_at: string | null;
+  /** Why the run stopped. Null for a run that completed or that a live process drives. */
+  cause: RunStopCause | null;
   cards: { total: number; done: number; scrapped: number; held: number; unfinished: number };
   stopped_cards: StoppedCardJson[];
   passes: RunPassesJson;
@@ -102,12 +108,13 @@ interface CardRow {
   status: string;
   attempt: number;
   rework_count: number;
+  stop_cause_json: string | null;
 }
 
 function cardRows(db: ConduitDB, runId: string): CardRow[] {
   return db
     .getStateDb()
-    .prepare('SELECT id, parent_id, lane, status, attempt, rework_count FROM cards WHERE run_id = $r ORDER BY id')
+    .prepare('SELECT id, parent_id, lane, status, attempt, rework_count, stop_cause_json FROM cards WHERE run_id = $r ORDER BY id')
     .all({ $r: runId }) as CardRow[];
 }
 
@@ -116,23 +123,30 @@ function cardRows(db: ConduitDB, runId: string): CardRow[] {
  * 'scrap' or 'hold': the station it was working and the reason come from its
  * last 'terminal' card_log entry. A move with no recorded reason has no such
  * entry, and then the move itself names the station. A card with neither is
- * still in a station's lane, so the lane is the station.
+ * still in a station's lane, so the lane is the station. The cause is the
+ * card's own, not the log's: a card that is held and then scrapped in one
+ * attempt keeps its first 'terminal' entry. When the entry does not carry the
+ * card's cause, the reason is the cause's message, so that both describe the
+ * same stop.
  */
 export function describeStoppedCard(
   db: ConduitDB,
   runId: string,
-  card: { id: string; lane: string; status: string; attempt: number },
+  card: Pick<CardRow, 'id' | 'lane' | 'status' | 'attempt' | 'stop_cause_json'>,
 ): StoppedCardJson {
   const log = db.getCardLogForRun(runId, card.id);
   const last = log.findLast((entry) => entry.kind === 'terminal');
   const move = log.findLast((entry) => entry.kind === 'entered_lane' && entry.destLane === card.lane && entry.sourceLane !== card.lane);
+  const cause = parseStopCause<CardStopCause>(card.stop_cause_json);
+  const logged = last?.kind === 'terminal' ? last.cause : null;
   return {
     card_id: card.id,
     lane: card.lane,
     status: card.status,
     station: last?.station ?? (card.lane === 'scrap' || card.lane === 'hold' ? move?.station : undefined) ?? card.lane,
     attempt: card.attempt,
-    reason: last?.reason ?? null,
+    reason: cause !== null && !isDeepStrictEqual(logged, cause) ? cause.message : (last?.reason ?? null),
+    cause,
   };
 }
 
@@ -226,6 +240,7 @@ export function buildRunStatus(
       created_at: run === null ? null : isoSeconds(run.created_at),
       driven,
       release_at: state.status === 'parked' ? formatReleaseAt(state.releaseAt) : null,
+      cause: getRunStopCause(db, runId, liveness),
       cards: counts,
       stopped_cards: stopped,
       passes: buildPasses(db, runId, driven, now),
@@ -444,6 +459,7 @@ export interface ExportCardLogJson {
   findings: string[] | null;
   return_to: string | null;
   reason: string | null;
+  cause: CardStopCause | null;
 }
 
 export interface ExportSpanJson {
@@ -527,6 +543,7 @@ function exportCardLog(entry: StoredCardLogEntry): ExportCardLogJson {
     findings: entry.kind === 'gate_verdict' ? entry.findings : null,
     return_to: entry.kind === 'gate_verdict' ? entry.returnTo : null,
     reason: entry.kind === 'terminal' || entry.kind === 'skip' ? entry.reason : null,
+    cause: entry.kind === 'terminal' ? entry.cause : null,
   };
 }
 
@@ -612,7 +629,7 @@ export function buildRunExport(
     schema: RUN_EXPORT_SCHEMA,
     run_id: runId,
     status: buildRunStatus(db, runId, now, opts.liveness),
-    cards: cardRows(db, runId).map(({ id, ...card }) => ({ card_id: id, ...card })),
+    cards: cardRows(db, runId).map(({ id, stop_cause_json: _, ...card }) => ({ card_id: id, ...card })),
     card_log: db.getCardLogForRun(runId).map(exportCardLog),
     spans: db.getJournalSpansForRun(runId).map(exportSpan),
     ...(opts.harnessEvents === true && { harness_events: db.getHarnessEventsForRun(runId).map(exportHarnessEvent) }),

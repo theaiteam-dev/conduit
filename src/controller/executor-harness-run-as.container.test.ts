@@ -227,6 +227,8 @@ echo "\${SERVICE_PID#pid-}"`],
     }
     expect(db.getCard(DEFAULT_RUN_ID, 'entry')).toMatchObject({ lane: 'hold', status: 'held' });
     expect(terminalReasons(db).join('\n')).toContain('service-binding-leaked');
+    const { stop_cause_json } = db.getStateDb().query('SELECT stop_cause_json FROM cards').get() as { stop_cause_json: string };
+    expect(JSON.parse(stop_cause_json)).toMatchObject({ code: 'service_binding_exposed', detail: { check: 'found' } });
     const spans = db.getJournalSpansForRun(DEFAULT_RUN_ID, 'entry').filter(sp => sp.name === 'coder.harness');
     expect(spans).toHaveLength(attempts.length);
     expect(spans.at(-1)?.attributes.outcome).toBe('service-binding-leaked');

@@ -1,6 +1,7 @@
 import type { ConduitDB, RunRecord } from '../persistence/db';
 import { claimIsLive, interruptedRun, RESUME_LIMIT } from './interruption';
 import type { Status } from '../types/kernel';
+import { parseStopCause, runStop, type RunStopCause } from './stop-cause';
 import { isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness } from './run-lock';
 
 export type RunStateResult =
@@ -18,9 +19,10 @@ export type RunStateResult =
    * The run left `unfinished` cards outside a terminal lane and no live process
    * holds the run lease, so nothing is driving it: the engine recorded a halt
    * (andon, liveness stall), or the driver died without recording one (issue
-   * #83). `flow` is for the resume command.
+   * #83). `flow` is for the resume command. `cause` is why it stopped (issue
+   * #217), null when the run was recorded before causes were.
    */
-  | { status: 'halted'; unfinished: number; flow: string; recovery?: 'pending' | 'stopped' }
+  | { status: 'halted'; unfinished: number; flow: string; cause: RunStopCause | null; recovery?: 'pending' | 'stopped' }
   /**
    * A launch that failed before seeding any card (issue #83, `isFailedLaunch`):
    * the run has no cards and nothing drives it. Nothing ran, so there is
@@ -183,8 +185,23 @@ export function formatParkedRun(runId: string, flow: string, releaseAt: number):
 }
 
 /** The `run status` line for a halt that left cards unfinished (issue #83). */
-export function formatHaltedRun(runId: string, flow: string, unfinished: number): string {
-  return `halted with ${unfinished} unfinished card${unfinished === 1 ? '' : 's'}; resume with: ${resumeCommand(runId, flow)}`;
+export function formatHaltedRun(runId: string, state: Extract<RunStateResult, { status: 'halted' }>): string {
+  const { cause, unfinished, flow } = state;
+  return `halted${cause === null ? '' : ` (${formatRunStop(cause)})`} with ${unfinished} unfinished card${unfinished === 1 ? '' : 's'}; resume with: ${resumeCommand(runId, flow)}`;
+}
+
+/** A run's cause in a few words: its code, and the one detail that narrows it most. */
+function formatRunStop(cause: RunStopCause): string {
+  switch (cause.code) {
+    case 'budget_exceeded':
+      return `${cause.code}: ${cause.detail.budget}`;
+    case 'stalled':
+      return `${cause.code}: ${cause.detail.blocking_reason}`;
+    case 'engine_error':
+      return cause.detail.http_status === undefined ? cause.code : `${cause.code}: HTTP ${cause.detail.http_status}`;
+    default:
+      return cause.code;
+  }
 }
 
 /**
@@ -207,6 +224,38 @@ export function resumeCommand(runId: string, flow: string): string {
  */
 function shellQuote(value: string): string {
   return /^[A-Za-z0-9_./:@=-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+/**
+ * Why a run stopped (issue #217), or null when it completed, is still driven by
+ * a live process, or was recorded before causes were.
+ *
+ * Two causes are read from the state rather than the column. Taking the lease to
+ * drive a run clears the stored cause, so unfinished cards behind a dead lease
+ * holder with none stored are `driver_died`. One that is stored there is the
+ * holder's own: it recorded why it stopped and could not release the lease. A launch killed before it
+ * seeded a card is `launch_failed`, as `getRunState` reports it.
+ */
+export function getRunStopCause(db: ConduitDB, runId: string, liveness: LeaseLiveness = {}): RunStopCause | null {
+  const row = db
+    .getStateDb()
+    .prepare(
+      `SELECT stop_cause_json AS cause,
+              EXISTS (SELECT 1 FROM cards c WHERE c.run_id = r.run_id AND c.status NOT IN ('complete', 'scrapped', 'held')) AS unfinished
+       FROM runs r WHERE run_id = $r`,
+    )
+    .get({ $r: runId }) as { cause: string | null; unfinished: number } | null;
+  if (row === null) return null;
+  const holder = peekRunLeaseHolder(db, runId);
+  if (holder !== null) {
+    if (isLeaseHolderAlive(holder, liveness)) return null;
+    if (row.unfinished && row.cause === null) return runStop('driver_died', {}, `the process driving the run (pid ${holder.holderPid}) died without recording why`);
+  }
+  const stored = parseStopCause<RunStopCause>(row.cause);
+  if (stored === null && isFailedLaunch(db, db.getRun(runId), liveness)) {
+    return runStop('launch_failed', {}, 'the launch ended before any card was seeded');
+  }
+  return stored;
 }
 
 /**
@@ -296,11 +345,11 @@ export function getRunState(
     const interrupted = interruptedRun(db, runId, liveness);
     if (interrupted) {
       const stopped = interrupted.stopped || (interrupted.attempts >= RESUME_LIMIT && !claimIsLive(interrupted.claim));
-      return { status: 'halted', unfinished, flow: run.flow, recovery: stopped ? 'stopped' : 'pending' };
+      return { status: 'halted', unfinished, flow: run.flow, cause: getRunStopCause(db, runId, liveness), recovery: stopped ? 'stopped' : 'pending' };
     }
   }
   if (!driven && (run.status === 'halted' || holder !== null)) {
-    return { status: 'halted', unfinished, flow: run.flow };
+    return { status: 'halted', unfinished, flow: run.flow, cause: getRunStopCause(db, runId, liveness) };
   }
   return { status: 'running' };
 }

@@ -60,6 +60,7 @@
  * resume, named agents.
  */
 
+import { redactEnvSecrets } from '../run/stop-cause';
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -1132,13 +1133,14 @@ export function createCodexAppServerHarnessAdapter(config: CodexAppServerHarness
           });
         }
         // Authentication uses the nonzero-exit class the executor already handles: retrying will not help.
-        const tail = st.stderrTail.trim();
+        // Masked before the cut below, which could leave the end of a credential.
+        const tail = redactEnvSecrets(st.stderrTail).trim();
         fail(
           authFailed
             ? `authentication failed: ${finalError?.message ?? detailText}`
             : `${detailText}${outcome.kind !== 'turn' && tail !== '' ? `: ${tail.slice(-300)}` : ''}`,
           'harness-nonzero-exit',
-          withUsage,
+          { ...withUsage, ...(exitCode !== undefined ? { exitCode } : {}) },
         );
       } finally {
         // A throw here would replace the call's own result or error, so report it and move on.

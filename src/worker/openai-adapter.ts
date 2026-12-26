@@ -396,6 +396,16 @@ async function transientStatusDelayMs(response: Response, attempt: number): Prom
   return (delaySecs + 2) * 1000;
 }
 
+/** The gateway answered with an HTTP error status. */
+export class ModelGatewayError extends Error {
+  constructor(
+    message: string,
+    readonly httpStatus: number,
+  ) {
+    super(message);
+  }
+}
+
 /**
  * Create a ModelAdapter that speaks the OpenAI chat/completions protocol
  * against a configurable gateway (LiteLLM by default).
@@ -575,8 +585,9 @@ async function executeModelCall(
     // bare status alone ("HTTP 400") hid causes like a context-window overrun
     // that would otherwise take a round-trip to reproduce and inspect.
     const describedBody = describeGatewayErrorBody(errorBody, apiKey);
-    throw new Error(
+    throw new ModelGatewayError(
       `Model gateway returned HTTP ${response.status}` + (describedBody ? `: ${describedBody}` : ''),
+      response.status,
     );
   }
 

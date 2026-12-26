@@ -45,6 +45,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConduitDB, type ConduitDB } from './db';
+import { cardStop, type CardStopCause } from '../run/stop-cause';
 
 // ---------------------------------------------------------------------------
 // The contract under test. These types live in db.ts once B.A. implements the
@@ -76,7 +77,7 @@ type CardLogEntryInput =
       findings: string[];
       returnTo: string | null;
     })
-  | (CardLogBase & { kind: 'terminal'; reason: string });
+  | (CardLogBase & { kind: 'terminal'; reason: string; cause: CardStopCause });
 
 type StoredCardLogEntry =
   | (CardLogBase & {
@@ -91,7 +92,7 @@ type StoredCardLogEntry =
       findings: string[];
       returnTo: string | null;
     })
-  | (CardLogBase & { kind: 'terminal'; reason: string });
+  | (CardLogBase & { kind: 'terminal'; reason: string; cause: CardStopCause });
 
 interface CardLogDB extends ConduitDB {
   appendCardLog(entry: CardLogEntryInput): void;
@@ -239,6 +240,7 @@ describe('append / read identity and ordering (AC2, FR-2)', () => {
       attempt: 1,
       kind: 'terminal',
       reason: 'rework_cap',
+      cause: cardStop('kernel_error', {}, 'rework_cap'),
     });
 
     expect(db!.getCardLog('card_order').map((e) => e.attempt)).toEqual([2, 0, 1]);
@@ -252,6 +254,7 @@ describe('append / read identity and ordering (AC2, FR-2)', () => {
       attempt: 0,
       kind: 'terminal',
       reason: 'hold:escalation',
+      cause: cardStop('kernel_error', {}, 'hold:escalation'),
     });
     db!.appendCardLog({
       runId: DEFAULT_RUN_ID,
@@ -260,6 +263,7 @@ describe('append / read identity and ordering (AC2, FR-2)', () => {
       attempt: 0,
       kind: 'terminal',
       reason: 'scrap:no_progress',
+      cause: cardStop('kernel_error', {}, 'scrap:no_progress'),
     });
 
     const a = db!.getCardLog('card_A');
@@ -371,6 +375,7 @@ describe('terminal entries (AC5, FR-4)', () => {
       attempt: 2,
       kind: 'terminal',
       reason: 'rework_cap',
+      cause: cardStop('kernel_error', {}, 'rework_cap'),
     });
 
     const entry = db!.getCardLog('card_term')[0]!;
@@ -438,6 +443,7 @@ describe('idempotent append under replay (AC6, FR-7, NFR-3)', () => {
       attempt: 0,
       kind: 'terminal',
       reason: 'rework_cap',
+      cause: cardStop('kernel_error', {}, 'rework_cap'),
     });
 
     expect(db!.getCardLog('card_kinds').map((e) => e.kind)).toEqual([
@@ -493,6 +499,7 @@ describe('empty log lookup (AC7)', () => {
       attempt: 0,
       kind: 'terminal',
       reason: 'scrap',
+      cause: cardStop('kernel_error', {}, 'scrap'),
     });
     expect(db!.getCardLog('still-empty')).toEqual([]);
   });

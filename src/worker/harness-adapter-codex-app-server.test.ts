@@ -1449,6 +1449,21 @@ describe('codex-app-server adapter: failures', () => {
     expect(err.message).toContain('fatal config error');
   });
 
+  it('masks a credential that the cut of the stderr tail would split (issue #217)', async () => {
+    process.env.TAIL_TEST_API_KEY = 'sk-live-0123456789abcdef';
+    try {
+      const server = fakeServer((p) => {
+        p.stderr(`sk-live-0123456789abcdef${'.'.repeat(290)}`);
+        p.exit(2);
+      });
+      const err = await rejection(adapterWith(server).invoke(invocation()));
+      expect(err.message).toContain('.'.repeat(290));
+      expect(err.message).not.toContain('abcdef');
+    } finally {
+      delete process.env.TAIL_TEST_API_KEY;
+    }
+  });
+
   it('fails when the process exits during the handshake instead of waiting for a response', async () => {
     const server = fakeServer(() => {}, { silent: true });
     const wrapped: ContainedSpawn = (spec, handlers) => {

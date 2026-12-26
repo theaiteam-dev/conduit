@@ -102,7 +102,7 @@ export function acquireResumeLease(
       state.query('UPDATE runs SET resume_attempts = MAX(0, resume_attempts - 1) WHERE run_id = ?').run(runId);
     }
     // A crash while driving a previously parked run is an interruption.
-    state.query(`UPDATE runs SET flow_version = ?, halt_cause = NULL, outcome = CASE WHEN outcome = 'parked' THEN NULL ELSE outcome END
+    state.query(`UPDATE runs SET flow_version = ?, halt_cause = NULL, stop_cause_json = NULL, outcome = CASE WHEN outcome = 'parked' THEN NULL ELSE outcome END
                  WHERE run_id = ?`).run(version, runId);
     return lease;
   }).immediate());

@@ -65,7 +65,7 @@ conduit run status --run job-1 --json | jq -e '.outcome == "complete"'
 
 Adding a field keeps the version, so a reader must ignore fields it does not
 know. The same goes for a new value of `code`, `blocked_by`, `span`, `kind` or
-`reason_class`. Renaming or removing a field, or changing what it means, gets a
+`reason_class`, and for a new key in a stop cause's `detail`. Renaming or removing a field, or changing what it means, gets a
 new version in `schema`. The `attributes` of an exported span are passed through
 as stored and are outside this promise.
 
@@ -81,11 +81,21 @@ as stored and are outside this promise.
   "created_at": "2026-12-25T02:52:11.000Z",
   "driven": false,
   "release_at": null,
+  "cause": {
+    "code": "budget_exceeded",
+    "detail": { "budget": "wall_clock", "limit": 600, "used": 612 },
+    "message": "andon: run halted — wall_clock budget exceeded"
+  },
   "cards": { "total": 3, "done": 1, "scrapped": 1, "held": 0, "unfinished": 1 },
   "stopped_cards": [
     {
       "card_id": "entry-job-1", "lane": "scrap", "status": "scrapped", "station": "execute", "attempt": 1,
-      "reason": "deterministic station 'execute' failed (exit 1)"
+      "reason": "deterministic station 'execute' failed (exit 1)",
+      "cause": {
+        "code": "nonzero_exit",
+        "detail": { "exit_code": 1, "attempts": 2 },
+        "message": "deterministic station 'execute' failed (exit 1)"
+      }
     }
   ],
   "passes": {
@@ -105,6 +115,7 @@ as stored and are outside this promise.
 | `created_at` | string or null | When the run was registered. |
 | `driven` | boolean | Whether the process that holds the run's lease is alive. |
 | `release_at` | string or null | When the provider's rate limit is expected to clear. Set only when `state` is `parked`. |
+| `cause` | object or null | Why the run stopped, as a [stop cause](#stop-causes). Null for a run that completed, while a live process drives the run, and for a run that stopped before the engine recorded causes. |
 | `cards` | object | Card counts. `total` is the sum of the other four. |
 | `cards.done` | number | Cards in the `done` lane. |
 | `cards.scrapped` | number | Cards in the `scrap` lane. |
@@ -115,8 +126,9 @@ as stored and are outside this promise.
 | `stopped_cards[].lane` | string | Its lane now, `scrap` or `hold` for most. |
 | `stopped_cards[].status` | string | Its execution status. |
 | `stopped_cards[].station` | string | The station it was at when it stopped. |
-| `stopped_cards[].attempt` | number | The execution attempt it was on. |
+| `stopped_cards[].attempt` | number | The execution attempt it was on, counted from 0. |
 | `stopped_cards[].reason` | string or null | The recorded reason. This is text for people and its wording can change. |
+| `stopped_cards[].cause` | object or null | Why this card stopped, as a [stop cause](#stop-causes). Null when it was not recorded. |
 | `passes` | object | Whether the run can take another [pass](./installation.md#step-5--run-the-flow-with-conduit-run). |
 | `passes.last` | number | The number of the run's latest pass. 1 for a run that never took another, 0 for one with no pass. |
 | `passes.can_append` | boolean | Whether the run is in a state that `conduit run --append-pass` accepts. The token budget is not part of this: compare `budget.used` with `budget.max` in the usage object. |
@@ -146,6 +158,86 @@ engine's container, not a second container.
 `conduit run --json` for a run id that already ran prints that run's status, as
 does a repeat of a pass event the run has already taken. `conduit resume --json`
 of an unknown run prints `state: "not_found"` and exits 0, like the text command.
+
+## Stop causes
+
+A scrapped or held card and a stopped run each carry a cause:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `code` | string | One of the codes below. Decide on this. |
+| `detail` | object | Facts for that code, `{}` when it has none. The tables list the keys. |
+| `message` | string | Text for people. Its wording can change. |
+
+A cause is null when it was not recorded, as for a card or run that stopped
+before the state database was at schema version 15. `driver_died` and
+`launch_failed` can still be reported for such a run, because the engine can
+read them from the run's state.
+
+An error message from a harness adapter or a model gateway is cut to 500
+characters. Where a cause's `message` or a stopped card's `reason` holds the
+value of an environment variable whose name looks like a credential's
+(`..._KEY`, `..._TOKEN` and so on), the value is replaced with `[REDACTED]`.
+Values shorter than 6 characters are not. The spans of retried attempts can
+still hold what a deterministic command wrote to stderr, as it was.
+
+### Why a card stopped
+
+When a card ran out of execution attempts, the code is the last attempt's and
+`detail` also has `attempts`, the number made.
+
+| `code` | Meaning | `detail` |
+|---|---|---|
+| `timeout` | A command or harness call was killed for running too long. | `bound` (`wall_clock`, or `idle` for no output), `limit_seconds` (null when the station sets none), `exit_code` (null when there is none) |
+| `nonzero_exit` | A command or harness process exited nonzero by itself. An exit of 137 that is not the engine's timeout is here, not in `timeout`. | `exit_code` |
+| `invoke_failed` | A harness call failed in any other way. | `adapter`, `adapter_code` (the adapter's own code, or null) |
+| `output_missing` | A declared output was not written. | `files` |
+| `output_invalid` | The output does not parse, breaks its schema, or was cut off. | `problem` (`unparseable`, `schema` or `truncated`), `file` (or null) |
+| `model_unsupported` | The model cannot take the input, such as an image. | `model` (or null) |
+| `integrity_violation` | A write landed outside the card's owned paths. | `paths` |
+| `service_binding_exposed` | An output holds a private value of the call's [invocation service](./harness-adapter-registration.md#provider-contract), or could not be checked for one. | `check` (`found` or `failed`) |
+| `flow_routed` | Nothing failed: the station's own `next` is a terminal lane other than `done`. | `lane` |
+| `rework_cap` | The gate rejected the card as often as its `rework_cap` allows. | `gate`, `cap` |
+| `no_progress` | The gate found the same things twice in a row. | `gate` |
+| `critic_failed` | The gate's critic gave no usable verdict. | `gate`, `critic_reason` |
+| `no_selection` | A rank check could ask nobody for a choice, and its policy is to scrap. | none |
+| `awaiting_human` | Held for a person's choice. | `correlation_id` |
+| `hold_timed_out` | Nobody answered before `hold_timeout_seconds`. | `applied` (`scrap` or `escalate`) |
+| `tool_gate_hold` | The tool gate stopped a harness call because it needs a person. | `role` (`maker` or `critic`) |
+| `rate_limit_not_clearing` | The provider refused too many times in a row. | `parks` |
+| `effect_unresolved` | A side effect was started and may or may not have happened. Check before running it again. | `idempotency_key` |
+| `delivery_failed` | A file could not be sent. | `file` |
+| `setup_failed` | The engine could not prepare the station, so nothing ran. | `what`: `prompt`, `inputs`, `outputs`, `adapter`, `agent`, `login`, `capabilities`, `session`, `rank`, `delivery`, `gate`, `subflow`, `worker` or `skip_when` |
+| `fan_out_rejected` | The proposed child cards failed validation. | `validation_code` |
+| `fan_in_failed` | The children did not meet the merge rule. | `rule` (`child_scrapped`, `child_held` or `quorum_unmet`) |
+| `subflow_failed` | The child run did not finish. | `child_run_id`, `child_cause` (the child run's own cause, or null) |
+| `wave_budget` | The cards under one parent spent more than `budgets.per_wave` allows. | `parent_id`, `budget` (`tokens` or `dispatches`), `limit`, `used` |
+| `worker_spawn_failed` | A worker process could not be started. | none |
+| `kernel_error` | The card was in a contradictory state. | none |
+
+A card's current cause is in `stopped_cards[]`. The `card_log` keeps one
+`terminal` row per station and attempt, so a card that was held for a person and
+then scrapped at its deadline shows only the hold there. Its `reason` in
+`stopped_cards[]` is then the current cause's `message`.
+
+### Why a run stopped
+
+If several apply, the code is the one that ended the run. A run that went over
+budget with one scrapped card is `budget_exceeded`, and the card has its own cause.
+
+| `code` | Meaning | `detail` |
+|---|---|---|
+| `cards_stopped` | The engine had nothing left to do, and some cards are scrapped or held. Both numbers are 0 when the cards rest in terminal lanes of the flow's own. | `scrapped`, `held` |
+| `awaiting_human` | Every card not done is held for a person's choice, or waits on one that is. | `card_ids`, the held ones |
+| `rate_limited` | The run parked until a provider's rate limit clears. | `release_at`, and `budget` (`tokens` or `wall_clock`), the one that ended the wait |
+| `budget_exceeded` | The run went over `budgets.run`, or over the budget its parent run left it. | `budget` (`tokens` or `wall_clock`), `limit`, `used`: budget tokens or seconds |
+| `stalled` | Unfinished cards were left with nothing the engine may do. | `blocking_reason`: `no_legal_action`, `hold_awaiting_human`, `dependency_scrapped`, `no_idle_worker`, or `unknown` when the liveness watchdog cannot tell |
+| `engine_error` | The engine threw. | `http_status`, only when a model gateway returned one |
+| `launch_failed` | The launch failed before a card was created. | none |
+| `driver_died` | The process that drove the run died without recording anything. The engine works this out when you read the run. | none |
+
+A run halted by a budget reads `halted (budget_exceeded: wall_clock) with 1
+unfinished card; resume with: ...` in the text form of `run status`.
 
 ## `conduit.run-usage/v1`
 
@@ -248,6 +340,7 @@ Every row has every field. The ones its `kind` does not use are null.
 | `findings` | array of strings, or null | `gate_verdict` | What the critic found. |
 | `return_to` | string or null | `gate_verdict` | The lane a rejected card went back to. |
 | `reason` | string or null | `terminal`, `skip` | Why the card stopped, or the predicate that skipped the station. |
+| `cause` | object or null | `terminal` | The same as a [stop cause](#stop-causes). |
 
 ### `spans[]`
 
@@ -268,7 +361,7 @@ Every row has every field. The ones its `kind` does not use are null.
 | `invocation_id` | string or null | The harness call. Joins to `harness_events`. |
 | `child_run_id` | string or null | The child run of a subflow station. Its tokens are the child's, so do not add both. |
 | `created_at` | string or null | When the row was written. |
-| `attributes` | object | As stored. Outside the version promise. |
+| `attributes` | object | As stored. Outside the version promise. A failed attempt that was retried has its [stop cause](#stop-causes) in `attributes.cause`, on the `deterministic.retry` and `harness` spans. |
 
 ### `harness_events[]`
 

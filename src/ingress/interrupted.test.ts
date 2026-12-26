@@ -14,6 +14,7 @@ import { resumeInterruptedRuns } from './interrupted';
 import type { ParkedResumeDeps } from './parked';
 import { redriveOnBoot } from './recovery';
 import { createRunSlots, keyedRunSlotId } from './run-slots';
+import { cardStop } from '../run/stop-cause';
 
 let dir: string;
 let db: ConduitDB;
@@ -282,7 +283,7 @@ test('a clean budget halt has no dead holder, so a failed event neither resumes 
   expect(calls).toEqual([]);
   expect(attempts('r')).toBe(0);
   expect(db.getIngressEvent('r')?.spawn_attempts).toBe(1);
-  expect(getRunState(db, 'r')).toEqual({ status: 'halted', unfinished: 1, flow: '/my flows/a.yaml' });
+  expect(getRunState(db, 'r')).toEqual({ status: 'halted', unfinished: 1, flow: '/my flows/a.yaml', cause: null });
 });
 
 test('a manual resume invalidates an automatic child still loading its flow', () => {
@@ -306,7 +307,7 @@ test('a reply after the recovery supervisor exits still resumes the waiting card
   seed('r');
   const correlation = 'hitl::r::c::work::0';
   deps.resumeSpawn = async () => {
-    db.appendCardLog({ runId: 'r', kind: 'terminal', cardId: 'c', station: 'work', attempt: 0, reason: correlation });
+    db.appendCardLog({ runId: 'r', kind: 'terminal', cardId: 'c', station: 'work', attempt: 0, reason: correlation, cause: cardStop('awaiting_human', { correlation_id: correlation }, correlation) });
     db.getStateDb().exec(`
       UPDATE cards SET status = 'held';
       UPDATE runs SET holder_pid = NULL, status = 'halted', outcome = 'halted', halt_cause = 'hitl'
@@ -329,7 +330,7 @@ test('a reply after the recovery supervisor exits still resumes the waiting card
 
 test('an earlier selection request cannot hide a later escalation hold', async () => {
   seed('r');
-  db.appendCardLog({ runId: 'r', kind: 'terminal', cardId: 'c', station: 'work', attempt: 0, reason: 'hitl::r::c::work::0' });
+  db.appendCardLog({ runId: 'r', kind: 'terminal', cardId: 'c', station: 'work', attempt: 0, reason: 'hitl::r::c::work::0', cause: cardStop('awaiting_human', { correlation_id: 'hitl::r::c::work::0' }, 'hitl::r::c::work::0') });
   deps.resumeSpawn = async () => {
     db.getStateDb().exec(`
       UPDATE cards SET status = 'held', attempt = 1;

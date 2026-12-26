@@ -267,6 +267,8 @@ export interface HarnessResult {
 export interface BilledHarnessError extends Error {
   code?: string;
   usage?: UsageReport;
+  /** The CLI's exit code, when the process ended with one (issue #217). */
+  exitCode?: number;
 }
 
 /**

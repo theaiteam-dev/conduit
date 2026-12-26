@@ -40,6 +40,7 @@ import { dropHarnessSession, harnessSessionKeyJson } from '../run/harness-sessio
 import { harnessSessionDir, harnessSessionsRoot, removeHarnessSessionDir } from '../worker/harness-session-store';
 import {
   getRunState,
+  getRunStopCause,
   getRunParkedRelease,
   formatParkedRun,
   formatHaltedRun,
@@ -57,6 +58,7 @@ import {
   EXIT_PASS_REFUSED,
   EXIT_RUN_LEASE_CONFLICT,
 } from '../run/run-passes';
+import { cardStop, runStop, safeErrorText, type RunStopCause } from '../run/stop-cause';
 import { getHarnessOccupancy, formatHarnessOccupancy } from '../run/harness-occupancy';
 import { getCacheUsage, formatCacheUsage, formatSpanCacheSplit } from '../run/cache-usage';
 import { formatBudgetTokens } from '../run/budget-usage';
@@ -95,7 +97,7 @@ import { flowHarnesses } from '../flow/station-harnesses';
 import { reclaimOrphanedWorkers } from '../dispatch/claim';
 import { ensureCheckpointSchema, reconcileOnResume } from '../checkpoint/checkpoint';
 import { runExecutor, resolveSlackFetchTimeoutMs, resolveSocketConnectionsOpenUrl, type SubflowSeam, type SubflowInvocation } from '../controller/executor';
-import { createOpenAiAdapter } from '../worker/openai-adapter';
+import { createOpenAiAdapter, ModelGatewayError } from '../worker/openai-adapter';
 import { cmdReply } from './reply';
 import { renderFlow } from './explain-renderer';
 import {
@@ -323,7 +325,11 @@ export interface CliDeps {
   now: () => number;
   db: ConduitDB;
   adapter: ModelAdapter;
-  runEngine: (args: RunEngineArgs) => Promise<void>;
+  /**
+   * Drives the run and returns why it stopped, or null when every card is at
+   * `done`. A test fake that returns nothing records no cause.
+   */
+  runEngine: (args: RunEngineArgs) => Promise<RunStopCause | null | void>;
   prereqs: PrereqProbe[];
   /**
    * Optional loader for the `conduit watch` module (issue #89), a test seam so
@@ -793,10 +799,38 @@ export function updateRunStatus(
   runId: string,
   status: string,
   outcome: string | null,
+  /** Why the run stopped (issue #217). Null for a run that is starting. */
+  stop: RunStopCause | null,
 ): void {
   db.getStateDb()
-    .prepare(`UPDATE runs SET status = $status, outcome = $outcome WHERE run_id = $run_id`)
-    .run({ $status: status, $outcome: outcome, $run_id: runId });
+    .prepare(`UPDATE runs SET status = $status, outcome = $outcome, stop_cause_json = $stop WHERE run_id = $run_id`)
+    .run({ $status: status, $outcome: outcome, $stop: stop === null ? null : JSON.stringify(stop), $run_id: runId });
+}
+
+/**
+ * The cause for a run the engine never finished driving: it threw, or the
+ * launch failed first. A run with no cards has nothing to resume, which
+ * `getRunState` reports as `launch_failed`, so its cause says the same.
+ */
+function failureStop(db: ConduitDB, runId: string, err: unknown): RunStopCause {
+  const message = safeErrorText(err);
+  if (!db.getStateDb().query('SELECT 1 FROM cards WHERE run_id = ? LIMIT 1').get(runId)) {
+    return runStop('launch_failed', {}, message);
+  }
+  return runStop('engine_error', err instanceof ModelGatewayError ? { http_status: err.httpStatus } : {}, message);
+}
+
+/**
+ * Record a run whose engine threw while `conduit resume` drove it. The caller
+ * still holds the lease and releases it. Never throws, so the error that
+ * caused it is the one reported.
+ */
+function recordEngineFailure(deps: CliDeps, runId: string, err: unknown): void {
+  try {
+    updateRunStatus(deps.db, runId, 'halted', 'halted', failureStop(deps.db, runId, err));
+  } catch (recordErr) {
+    deps.io.err(`resume: could not record why run ${JSON.stringify(runId)} stopped: ${String(recordErr)}`);
+  }
 }
 
 /**
@@ -814,27 +848,36 @@ export function updateRunStatus(
  * Returns whether the run parked, so cmdRun can keep its failure summary for
  * the halts that ARE failures.
  */
-function recordRunExit(deps: CliDeps, runId: string, completed: boolean, flowPath: string, cause?: HaltCause): { parked: boolean } {
+function recordRunExit(
+  deps: CliDeps,
+  runId: string,
+  completed: boolean,
+  flowPath: string,
+  /** Why the engine stopped. Not recorded for a completed run. */
+  stop: RunStopCause | null,
+  cause?: HaltCause,
+): { parked: boolean } {
   const parked = completed ? null : getRunParkedRelease(deps.db, runId, deps.now());
   const status = completed ? 'done' : 'halted';
   const outcome = completed ? 'complete' : parked ? 'parked' : 'halted';
   const haltCause = outcome === 'halted' ? cause ?? null : null;
+  const stopJson = completed || stop === null ? null : JSON.stringify(stop);
   const state = deps.db.getStateDb();
   // Publish the verdict and release ownership in one write. A later driver
   // must never have its verdict overwritten by the process it replaced.
   try {
     withBusyRetry(() => state.query(`
-      UPDATE runs SET status = ?, outcome = ?, halt_cause = ?, holder_pid = NULL, holder_start_time = NULL,
+      UPDATE runs SET status = ?, outcome = ?, halt_cause = ?, stop_cause_json = ?, holder_pid = NULL, holder_start_time = NULL,
                       holder_clock = NULL, holder_cgroup = NULL, lease_acquired_at = NULL
       WHERE run_id = ? AND holder_pid = ?
-    `).run(status, outcome, haltCause, runId, process.pid));
+    `).run(status, outcome, haltCause, stopJson, runId, process.pid));
   } catch (err) {
     // If only the release fails, a dead PID must not turn a deliberate
     // budget halt into another invocation with a fresh budget.
     withBusyRetry(() => state.query(`
-      UPDATE runs SET status = ?, outcome = ?, halt_cause = ?, resume_stopped = CASE WHEN ? = 'complete' THEN 0 ELSE 1 END
+      UPDATE runs SET status = ?, outcome = ?, halt_cause = ?, stop_cause_json = ?, resume_stopped = CASE WHEN ? = 'complete' THEN 0 ELSE 1 END
       WHERE run_id = ? AND holder_pid = ?
-    `).run(status, outcome, haltCause, outcome, runId, process.pid));
+    `).run(status, outcome, haltCause, stopJson, outcome, runId, process.pid));
     deps.io.err(`run: could not release lease for ${JSON.stringify(runId)}. Check the run manually. ${String(err)}`);
   }
   if (parked !== null) {
@@ -914,9 +957,9 @@ export function formatRunState(runId: string, state: RunStateResult): string {
     case 'halted':
       if (state.recovery === 'pending') return `run ${runId}: interrupted. The listener will resume this run.`;
       if (state.recovery === 'stopped') {
-        return `run ${runId}: the listener stopped trying. ${formatHaltedRun(runId, state.flow, state.unfinished)}`;
+        return `run ${runId}: the listener stopped trying. ${formatHaltedRun(runId, state)}`;
       }
-      return `run ${runId}: ${formatHaltedRun(runId, state.flow, state.unfinished)}`;
+      return `run ${runId}: ${formatHaltedRun(runId, state)}`;
     case 'launch_failed':
       return `run ${runId}: ${formatLaunchFailedRun()}`;
     case 'terminal':
@@ -1017,8 +1060,8 @@ function parseProjectRootFlag(
 export function buildHaltedRunSummary(db: ConduitDB, runId: string): string[] {
   const rows = db
     .getStateDb()
-    .prepare("SELECT id, lane, status, attempt FROM cards WHERE run_id = $run_id AND lane != 'done' ORDER BY id")
-    .all({ $run_id: runId }) as { id: string; lane: string; status: string; attempt: number }[];
+    .prepare("SELECT id, lane, status, attempt, stop_cause_json FROM cards WHERE run_id = $run_id AND lane != 'done' ORDER BY id")
+    .all({ $run_id: runId }) as Parameters<typeof describeStoppedCard>[2][];
 
   return rows.map((row) => {
     const { station, reason } = describeStoppedCard(db, runId, row);
@@ -1657,10 +1700,10 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   // the way out of a failure, and an error here must not replace the one that
   // caused it. The record and the release are caught separately, so a failed
   // record still releases the lease.
-  const abandonLaunch = (): void => {
+  const abandonLaunch = (err: unknown): void => {
     try {
       if (deps.db.getRun(effectiveRunId)?.status === 'running') {
-        updateRunStatus(deps.db, effectiveRunId, 'halted', 'halted');
+        updateRunStatus(deps.db, effectiveRunId, 'halted', 'halted', failureStop(deps.db, effectiveRunId, err));
       }
     } catch (err) {
       deps.io.err(
@@ -1757,7 +1800,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
           // A concluded pass can be followed by a new version. A failed seed must keep the previous pin.
           // Invalidate the previous supervisor before it can mistake this pass for its own.
           const pin = deps.db.getStateDb().query(`
-            UPDATE runs SET flow_version = ?, holder_cgroup = ?, halt_cause = NULL, resume_claim = NULL
+            UPDATE runs SET flow_version = ?, holder_cgroup = ?, halt_cause = NULL, stop_cause_json = NULL, resume_claim = NULL
             WHERE run_id = ? AND holder_pid = ?
           `).run(flow.version, cgroup, effectiveRunId, process.pid);
           if (pin.changes !== 1) throw new Error('lost the run lease before seeding the pass');
@@ -1765,7 +1808,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
           if (passEvents.length > 0) deps.db.recordPassEvents(effectiveRunId, passNumber ?? 1, passEvents);
           // A pass reopens a finished run: 'running' until this process records how
           // the pass ended, exactly as a fresh registration starts.
-          if (passNumber !== null) updateRunStatus(deps.db, effectiveRunId, 'running', null);
+          if (passNumber !== null) updateRunStatus(deps.db, effectiveRunId, 'running', null, null);
         })();
       } catch (err) {
         // The seed transaction above did not commit — whatever branch got us
@@ -1817,7 +1860,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
         // refusal both clean up identically. A retried failed launch keeps
         // its row, recorded halted again, since that failure is on record.
         if (appendPass || registration.retried) {
-          abandonLaunch();
+          abandonLaunch('another launch consumed one of the --pass-event ids first');
         } else {
           deps.db.deleteRun(effectiveRunId);
         }
@@ -1851,13 +1894,11 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
         .get(...terminalLanes) as { n: number };
 
       if (n === 0) {
-        refuse(
-          deps,
-          'usage',
+        const message =
           'no runnable card in DB and no --input/--input-inline provided — ' +
-            'nothing to seed for this run (use --input <file> to provide the entry data)',
-        );
-        abandonLaunch();
+          'nothing to seed for this run (use --input <file> to provide the entry data)';
+        refuse(deps, 'usage', message);
+        abandonLaunch(message);
         return 1;
       }
     }
@@ -1903,7 +1944,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     // not be left held if anything above throws before the engine-drive
     // try/finally takes ownership of releasing it, and the row must not be
     // left reading 'running'.
-    abandonLaunch();
+    abandonLaunch(err);
     throw err;
   }
 
@@ -1942,10 +1983,11 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   }
 
   // ── Run the engine ─────────────────────────────────────────────────────────
+  let stop: RunStopCause | null;
   try {
-    await deps.runEngine(runArgs);
+    stop = (await deps.runEngine(runArgs)) ?? null;
   } catch (err) {
-    abandonLaunch();
+    abandonLaunch(err);
     throw err;
   } finally {
     pool?.dispose();
@@ -1956,7 +1998,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   const completed = seededCardId !== null
     ? deps.db.getCard(effectiveRunId, seededCardId)?.lane === 'done'
     : !deps.db.getStateDb().query("SELECT 1 FROM cards WHERE run_id = ? AND lane != 'done' LIMIT 1").get(effectiveRunId);
-  const { parked } = recordRunExit(deps, effectiveRunId, completed, resolvedFlowPath, haltCause);
+  const { parked } = recordRunExit(deps, effectiveRunId, completed, resolvedFlowPath, stop, haltCause);
   if (!completed && !parked) printHaltedRunSummary(deps, effectiveRunId);
   deps.report?.ran(effectiveRunId);
   return completed ? 0 : 1;
@@ -2198,13 +2240,19 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
         deps.db, runId, runMaxTokens, result.flow.budgets?.token_weights, deductedByChild,
       );
       if (passBudgetMaxTokens <= 0) {
+        // Taking the lease cleared the last cause, and this is why the run goes no further.
+        const spent = `earlier work has spent the run token budget (${runMaxTokens})`;
+        const stop = runStop('budget_exceeded', { budget: 'tokens', limit: runMaxTokens, used: runMaxTokens - passBudgetMaxTokens }, spent);
+        try {
+          withBusyRetry(() => deps.db.getStateDb()
+            .query('UPDATE runs SET stop_cause_json = ? WHERE run_id = ? AND holder_pid = ?')
+            .run(JSON.stringify(stop), runId, process.pid));
+        } catch (recordErr) {
+          // The refusal and the lease release must not depend on this write.
+          deps.io.err(`resume: could not record why run ${JSON.stringify(runId)} stopped: ${String(recordErr)}`);
+        }
         releaseRunLease(deps.db, runId, process.pid);
-        refuse(
-          deps,
-          'pass_refused',
-          `error: refusing to resume run ${JSON.stringify(runId)}: earlier work has spent the run token budget ` +
-            `(${runMaxTokens})`,
-        );
+        refuse(deps, 'pass_refused', `error: refusing to resume run ${JSON.stringify(runId)}: ${spent}`);
         if (scopedRunId !== undefined) return 1;
         continue;
       }
@@ -2225,7 +2273,7 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
         for (const hold of repaired) {
           if (result.flow.stations[hold.station]?.kind !== 'subflow') continue;
           // A stale hold cannot rewind an attempt or authorize a different child.
-          const restored = state.query(`UPDATE cards SET status = 'ready', lane = ?, attempt = ?
+          const restored = state.query(`UPDATE cards SET status = 'ready', lane = ?, attempt = ?, stop_cause_json = NULL
                        WHERE run_id = ? AND id = ? AND lane = 'hold' AND status = 'held' AND attempt <= ?`)
             .run(hold.station, hold.attempt, runId, hold.card_id, hold.attempt);
           if (!restored.changes) continue;
@@ -2290,14 +2338,20 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
 
     let verdictRecorded = false;
     try {
-      await deps.runEngine(resumeArgs);
+      let stop: RunStopCause | null;
+      try {
+        stop = (await deps.runEngine(resumeArgs)) ?? null;
+      } catch (err) {
+        recordEngineFailure(deps, runId, err);
+        throw err;
+      }
       // Publish the verdict while still holding the lease. Otherwise a
       // second driver can acquire it before a new park becomes visible.
       const { n: notAtDone } = deps.db
         .getStateDb()
         .prepare("SELECT COUNT(*) AS n FROM cards WHERE run_id = $run_id AND lane != 'done'")
         .get({ $run_id: runId }) as { n: number };
-      recordRunExit(deps, runId, notAtDone === 0, resolve(flowPath), haltCause);
+      recordRunExit(deps, runId, notAtDone === 0, resolve(flowPath), stop, haltCause);
       verdictRecorded = true;
       deps.report?.ran(runId);
     } finally {
@@ -2327,31 +2381,22 @@ interface PendingOutboxRow {
  * reconciler) is consulted to confirm the fail-closed `escalate_hold` verdict —
  * we never auto-commit or auto-fire here. Returns the number escalated.
  */
-function escalatePendingOutboxIntents(db: ConduitDB, io: CliIO, runId?: string): number {
+function escalatePendingOutboxIntents(db: ConduitDB, io: CliIO, runId: string): number {
   const stateDb = db.getStateDb();
   ensureCheckpointSchema(stateDb); // outbox table must exist before we read it.
 
-  // When runId is supplied, scope to outbox intents on the run_id column (#7).
+  // Scope to outbox intents on the run_id column (#7).
   // The outbox table carries a `run_id` column, so filter on it directly rather
   // than json_extract-joining payload→cards on '$.card': simpler, faster, and it
   // never drops an intent whose payload happens to lack a `.card` field.
-  const rows = runId !== undefined
-    ? (stateDb
-        .prepare(
-          `SELECT idempotency_key, payload_json
-           FROM outbox
-           WHERE run_id = $run_id AND delivered_at IS NULL
-           ORDER BY id ASC`,
-        )
-        .all({ $run_id: runId }) as PendingOutboxRow[])
-    : (stateDb
-        .prepare(
-          `SELECT idempotency_key, payload_json
-           FROM outbox
-           WHERE delivered_at IS NULL
-           ORDER BY id ASC`,
-        )
-        .all() as PendingOutboxRow[]);
+  const rows = stateDb
+    .prepare(
+      `SELECT idempotency_key, payload_json
+       FROM outbox
+       WHERE run_id = $run_id AND delivered_at IS NULL
+       ORDER BY id ASC`,
+    )
+    .all({ $run_id: runId }) as PendingOutboxRow[];
 
   let count = 0;
   for (const row of rows) {
@@ -2375,11 +2420,19 @@ function escalatePendingOutboxIntents(db: ConduitDB, io: CliIO, runId?: string):
 
     // Move the affected card to the `hold` lane so it is visible and stalls
     // safely rather than progressing on an unreconciled effect.
-    if (cardId) {
-      const runFilter = runId !== undefined ? 'AND run_id = $run_id' : '';
+    // A card that is already held there keeps the cause it was held with.
+    const card = cardId === null ? null : db.getCard(runId, cardId);
+    if (card !== null && !(card.lane === 'hold' && card.status === 'held')) {
+      const reason = `pending outbox intent '${row.idempotency_key}' was left by an earlier process: the effect may or may not have happened`;
+      const cause = cardStop('effect_unresolved', { idempotency_key: row.idempotency_key }, reason);
+      const entry = { runId, cardId: card.id, station: card.lane, attempt: card.attempt };
+      // The hold comes first: it must not depend on the journal being writable,
+      // and the card carries its own cause.
       stateDb
-        .prepare(`UPDATE cards SET lane = 'hold', status = 'held' WHERE id = $id ${runFilter}`)
-        .run(runId !== undefined ? { $id: cardId, $run_id: runId } : { $id: cardId });
+        .prepare(`UPDATE cards SET lane = 'hold', status = 'held', stop_cause_json = $cause WHERE id = $id AND run_id = $run_id`)
+        .run({ $id: card.id, $run_id: runId, $cause: JSON.stringify(cause) });
+      db.appendCardLog({ ...entry, kind: 'entered_lane', sourceLane: card.lane, destLane: 'hold', reasonClass: 'hold' });
+      db.appendCardLog({ ...entry, kind: 'terminal', reason, cause });
     }
     count++;
   }
@@ -3505,7 +3558,7 @@ export function buildProductionDeps(): CliDeps {
       const completed = withBusyRetry(() => state.transaction(() => {
         if (hasLiveDriver(db, runId)) return false;
         return state.query(`
-          UPDATE runs SET status = 'done', outcome = 'complete',
+          UPDATE runs SET status = 'done', outcome = 'complete', stop_cause_json = NULL,
             holder_pid = NULL, holder_start_time = NULL, holder_clock = NULL, holder_cgroup = NULL, lease_acquired_at = NULL
           WHERE run_id = ? AND input_fingerprint = ?
             AND EXISTS (SELECT 1 FROM cards WHERE run_id = ?)
@@ -3670,6 +3723,8 @@ export function buildProductionDeps(): CliDeps {
       const usage = db.getRunUsageTotals(invocation.runId);
       const byAdapter = runUsageByAdapter(db, invocation.runId);
       const spend = { tokens: usage.tokens, costUsd: usage.costUsd, byAdapter };
+      // Issue #217: read before the outcomes below, all of which carry it.
+      const cause = getRunStopCause(db, invocation.runId);
 
       if (childRun === null) {
         return {
@@ -3680,7 +3735,7 @@ export function buildProductionDeps(): CliDeps {
         };
       }
       if (!spawnResult.ok && spawnResult.interrupted) {
-        return { outcome: 'held' as const, reason: `child run '${invocation.runId}' needs review: ${spawnResult.error}`, ...spend };
+        return { outcome: 'held' as const, reason: `child run '${invocation.runId}' needs review: ${spawnResult.error}`, cause, ...spend };
       }
       if (childRun.status === 'done') {
         return { outcome: 'done' as const, ...spend };
@@ -3689,6 +3744,7 @@ export function buildProductionDeps(): CliDeps {
         return {
           outcome: 'held' as const,
           reason: `child run '${invocation.runId}' needs review: ${spawnResult.error ?? 'unfinished work'}`,
+          cause,
           ...spend,
         };
       }
@@ -3701,12 +3757,14 @@ export function buildProductionDeps(): CliDeps {
         return {
           outcome: 'scrap' as const,
           reason: `child run '${invocation.runId}' scrapped (${scrapCount.n} card(s) in scrap)`,
+          cause,
           ...spend,
         };
       }
       return {
         outcome: 'halted' as const,
         reason: `child run '${invocation.runId}' terminated with status '${childRun.status}'`,
+        cause,
         ...spend,
       };
     },

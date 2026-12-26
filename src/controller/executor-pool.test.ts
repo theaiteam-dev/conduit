@@ -836,6 +836,8 @@ describe('runExecutor pool — START_WORK carries the command (issue #240)', () 
     const { fake, lines, card } = await runPool(flow);
     expect(fake.spawns).toHaveLength(0);
     expect(card).toMatchObject({ lane: 'work', status: 'held', attempt: 0 });
+    const { cause } = db!.getStateDb().query('SELECT stop_cause_json AS cause FROM cards').get() as { cause: string };
+    expect(JSON.parse(cause)).toMatchObject({ code: 'setup_failed', detail: { what: 'worker' } });
     const log = JSON.stringify(db!.getCardLog('c1')) + lines.join('\n');
     expect(log).toContain("cannot send the work of station 'work' to a worker: START_WORK: run.args must be an array of strings");
     expect(log).not.toContain('private-arg');

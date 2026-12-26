@@ -605,7 +605,7 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
         fail(
           'invocation produced no output for longer than the idle timeout and was killed',
           'harness-idle-timeout',
-          idleUsage !== undefined ? { usage: idleUsage } : undefined,
+          { exitCode: spawnResult.exitCode, ...(idleUsage !== undefined ? { usage: idleUsage } : {}) },
         );
       }
 
@@ -615,7 +615,7 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
         // wall-clock bound never emits one — there is nothing in stdout for
         // buildKnownUsage to read. The absent figure stays honestly unknown;
         // it must never be fabricated as a zero.
-        fail('invocation exceeded its timeout and was killed', 'harness-timeout');
+        fail('invocation exceeded its timeout and was killed', 'harness-timeout', { exitCode: spawnResult.exitCode });
       }
 
       // PARSE BEFORE THE EXIT-CODE BAIL (issue #3). A rate-limited call exits
@@ -668,7 +668,7 @@ export function createClaudeHarnessAdapter(config: ClaudeHarnessAdapterConfig): 
         fail(
           `exited with code ${spawnResult.exitCode}: ${detail}`,
           'harness-nonzero-exit',
-          crashUsage !== undefined ? { usage: crashUsage } : undefined,
+          { exitCode: spawnResult.exitCode, ...(crashUsage !== undefined ? { usage: crashUsage } : {}) },
         );
       }
 

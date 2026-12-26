@@ -16,7 +16,7 @@
 import type { StationOutput } from '../types/kernel';
 import { DEFAULT_RUN_ID, type ConduitDB } from '../persistence/db';
 import type { ModelAdapter } from '../worker/adapter';
-import { runTransformStation, type OutputSchema } from '../worker/transform';
+import { runTransformStation, type OutputSchema, type TransformScrap } from '../worker/transform';
 import { computeFindingsHash } from './gate';
 
 // ---------------------------------------------------------------------------
@@ -65,7 +65,7 @@ export type RankDecision =
   | { action: 'await_selection'; shortList: string[]; output: StationOutput<RankCriticVerdict> }
   | { action: 'proceed_with_findings'; shortList: string[]; output: StationOutput<RankCriticVerdict> }
   | { action: 'scrap'; reason: 'no_selection' }
-  | { action: 'scrapped'; reason: 'model-incompatible' };
+  | { action: 'scrapped'; reason: 'model-incompatible'; /** What the critic call hit. */ failure: TransformScrap };
 
 // ---------------------------------------------------------------------------
 // Output schema — validates the critic JSON into RankCriticVerdict
@@ -125,7 +125,7 @@ export async function runRankCheck(config: RankConfig): Promise<RankDecision> {
   });
 
   if (result.status === 'scrapped') {
-    return { action: 'scrapped', reason: 'model-incompatible' };
+    return { action: 'scrapped', reason: 'model-incompatible', failure: result };
   }
 
   const { payload, usage } = result.output;

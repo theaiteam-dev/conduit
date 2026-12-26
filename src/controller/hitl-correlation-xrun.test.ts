@@ -18,6 +18,7 @@
 import { test, expect } from 'bun:test';
 import { openConduitDB } from '../persistence/db';
 import { egressSend, applyHitlReply } from '../channels/slack';
+import { cardStop } from '../run/stop-cause';
 
 const CARD_ID = 'root';
 const STATION = 'select';
@@ -77,8 +78,8 @@ test('a reply resolves to the correct run and never flips the same-id card in an
 
   // Both runs surface their correlation id on the card_log (as the executor does
   // before parking the card held) — run B's row is appended LAST.
-  db.appendCardLog({ runId: RUN_A, kind: 'terminal', cardId: CARD_ID, station: STATION, attempt: 0, reason: corrA });
-  db.appendCardLog({ runId: RUN_B, kind: 'terminal', cardId: CARD_ID, station: STATION, attempt: 0, reason: corrB });
+  db.appendCardLog({ runId: RUN_A, kind: 'terminal', cardId: CARD_ID, station: STATION, attempt: 0, reason: corrA, cause: cardStop('awaiting_human', { correlation_id: corrA }, corrA) });
+  db.appendCardLog({ runId: RUN_B, kind: 'terminal', cardId: CARD_ID, station: STATION, attempt: 0, reason: corrB, cause: cardStop('awaiting_human', { correlation_id: corrB }, corrB) });
 
   // findRunForHitlCorrelation resolves EACH id to its own run — not the newest.
   expect(db.findRunForHitlCorrelation(corrA)).toBe(RUN_A);

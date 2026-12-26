@@ -107,6 +107,13 @@ user or CI consumer actually sees, not internal implementation details.
   pipe's buffer arrives whole, the read commands leave both database files
   byte-identical, and failures are `conduit.error/v1` objects. It runs in the
   `blackbox` job with the rest of the directory.
+- `stop-causes.test.ts`: a program tells runs that all ended `halted` apart by
+  `cause` in `run status --json` (issues #217 and #208). A command that fails
+  until its card is scrapped, a command killed for its timeout and one that
+  exits 137 on its own, both in a pooled worker, a spent wall-clock budget, and
+  a gateway that answers HTTP 400, for `run` and for `resume`. A driver killed
+  with SIGKILL reads `driver_died`. It runs in the `blackbox` job with the rest
+  of the directory.
 - `cache-aware-budget.test.ts`: the run token budget counts cache reads at
   the billing adapter's weight, 0.1 for `claude-headless`, unless the flow's
   `budgets.token_weights` sets one (issue #125, ADR-0014). Two Claude harness

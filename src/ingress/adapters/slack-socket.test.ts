@@ -55,6 +55,7 @@ import {
   type SocketOpenResult,
   type SocketSeam,
 } from './slack-socket';
+import { cardStop } from '../../run/stop-cause';
 
 const APP_TOKEN = 'xapp-1-A0-fake-app-token';
 const NOW_MS = 1_700_000_000_000;
@@ -376,6 +377,7 @@ describe('createSocketModeClient — events_api envelopes', () => {
       station: 'select',
       attempt: 0,
       reason: 'hitl::card-1::select::0',
+      cause: cardStop('awaiting_human', { correlation_id: 'hitl::card-1::select::0' }, 'hitl::card-1::select::0'),
     });
 
     conn.deliver({

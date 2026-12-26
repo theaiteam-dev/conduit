@@ -351,21 +351,21 @@ export function createCodexHarnessAdapter(config: CodexHarnessAdapterConfig): Ha
         fail(
           'invocation produced no output for longer than the idle timeout and was killed',
           'harness-idle-timeout',
-          billedUsage !== undefined ? { usage: billedUsage } : undefined,
+          { exitCode: spawnResult.exitCode, ...(billedUsage !== undefined ? { usage: billedUsage } : {}) },
         );
       }
       if (spawnResult.timedOut) {
         fail(
           'invocation exceeded its timeout and was killed',
           'harness-timeout',
-          billedUsage !== undefined ? { usage: billedUsage } : undefined,
+          { exitCode: spawnResult.exitCode, ...(billedUsage !== undefined ? { usage: billedUsage } : {}) },
         );
       }
       if (spawnResult.exitCode !== 0) {
         fail(
           `exited with code ${spawnResult.exitCode}: ${spawnResult.stderr.slice(0, 500)}`,
           'harness-nonzero-exit',
-          billedUsage !== undefined ? { usage: billedUsage } : undefined,
+          { exitCode: spawnResult.exitCode, ...(billedUsage !== undefined ? { usage: billedUsage } : {}) },
         );
       }
 
