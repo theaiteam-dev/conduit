@@ -11,6 +11,7 @@
 # Run after run-as-container-test.sh builds the image.
 #
 # Usage: scripts/test-deploy-quadlet.sh [image-tag]
+# QUADLET names another generator to test than the installed one.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 image=${1:-conduit-run-as-test}
@@ -41,9 +42,9 @@ wait_for() {
   done
 }
 
-quadlet=
+quadlet=${QUADLET:-}
 for path in /usr/libexec/podman/quadlet /usr/lib/podman/quadlet; do
-  if [ -x "$path" ]; then quadlet=$path; break; fi
+  if [ -z "$quadlet" ] && [ -x "$path" ]; then quadlet=$path; fi
 done
 test -n "$quadlet" || fail "Podman's quadlet generator is not installed"
 
@@ -63,11 +64,18 @@ done
 systemd-analyze --user verify "$units"/*.service 2>"$scratch/log" || fail "$(cat "$scratch/log")"
 echo 'ok: every file is accepted, and so is every unit'
 
-# value <unit> <key>: the last value of a key in a generated unit
-value() { sed -n "s/^$2=//p" "$units/$1.service" | tail -n 1; }
+# command <unit> <key> <program>: the unit's one command for that key and program.
+# These commands use no systemd syntax that sh reads differently, except that
+# newer versions of Podman write a space inside quotes as \x20.
+command() {
+  sed -n "s|^$2=\($3 .*\)|\1|p" "$units/$1.service" | sed 's/\\x20/ /g' >"$scratch/command"
+  test "$(wc -l <"$scratch/command")" -eq 1 || fail "expected one $2=$3 in $1: $(cat "$scratch/command")"
+  cat "$scratch/command"
+}
 
 echo '== the secret'
-starts() { sh -c "$(value conduit-listener ExecStartPre | sed "s|/etc/conduit/listener.env|$scratch/env|")"; }
+command conduit-listener ExecStartPre /usr/bin/grep | sed "s|/etc/conduit/listener.env|$scratch/env|" >"$scratch/check.sh"
+starts() { sh "$scratch/check.sh"; }
 : >"$scratch/env"
 if starts; then fail 'it starts without the secret'; fi
 grep -v '^CONDUIT_IMAGE=' "$example/.env.example" >"$scratch/env"
@@ -90,7 +98,7 @@ docker save "localhost/$name:engine" | podman load -q >/dev/null
 podman build -q -t "localhost/$name:proxy" "$example/proxy" >/dev/null 2>"$scratch/log" || fail "$(cat "$scratch/log")"
 # Podman versions differ in writing `--option=value` or `--option value`.
 run_unit() { # run_unit <unit>: its ExecStart, changed as the header says
-  value "$1" ExecStart | sed \
+  command "$1" ExecStart /usr/bin/podman | sed \
     -e "s|--name[= ]conduit-|--name=$name-|" -e 's| --cidfile[= ][^ ]*||' -e 's| --cgroups[= ]split||' \
     -e "s|registry.example.com/conduit-listener@sha256:0*|localhost/$name:engine|" \
     -e "s|localhost/conduit-proxy:1|localhost/$name:proxy|" \
@@ -98,6 +106,7 @@ run_unit() { # run_unit <unit>: its ExecStart, changed as the header says
     -e "s|/srv/conduit/flow:|$scratch/flow:|" -e "s|/etc/conduit/listener.env|$scratch/env|" \
     -e 's|127.0.0.1:8080:8080|127.0.0.1::8080|' >"$scratch/run.sh"
   grep -q -- "--name=$name-" "$scratch/run.sh" || fail "the container was not renamed: $(cat "$scratch/run.sh")"
+  if grep -q '[%`$]\|\\x' "$scratch/run.sh"; then fail "sh cannot run this: $(cat "$scratch/run.sh")"; fi
   sh -e "$scratch/run.sh" >/dev/null
 }
 run_unit conduit-proxy
@@ -125,8 +134,9 @@ echo 'ok: the listener uses the proxy, which refuses another domain'
 
 deliver slow
 wait_for in_listener test -e /project/started
-stop=$(value conduit-listener ExecStop | sed "s|--cidfile[= ][^ ]*|$name-listener|")
-sh -c "$stop" >/dev/null 2>&1 &
+command conduit-listener ExecStop /usr/bin/podman |
+  sed -e "s|--cidfile[= ][^ ]*|$name-listener|" -e "s| conduit-listener\$| $name-listener|" >"$scratch/stop.sh"
+sh "$scratch/stop.sh" >/dev/null 2>&1 &
 stopping=$!
 # Longer than Podman's default stop timeout of 10 seconds. A container that is
 # stopping takes no `podman exec`, so another one releases the run.

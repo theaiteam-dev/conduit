@@ -57,6 +57,8 @@ The answer has the run's id. `docker compose exec listener bun src/cli/main.ts r
   reaches nothing else.
 - **Your flow.** Mount it at `/flows`, never at `/app`. Its `project_root` is
   `../project`, relative to `flow.yaml`.
+- **Secrets** are environment variables, the only form the engine reads. Anyone who can use
+  the Docker daemon can read them with `docker inspect`, and could start a container as root.
 - **Harness stations.** Add `-f compose.yaml -f compose.conduit-entry.yaml` to each
   command. Harness CLIs also need the proxy: add `HTTPS_PROXY,HTTP_PROXY,NO_PROXY` to the
   adapter's `_ENV` list, because a harness gets only the variables named there.
@@ -96,7 +98,8 @@ echo 'include "/etc/nftables.d/conduit-egress.nft"' >>/etc/nftables.conf
 systemctl enable nftables
 ```
 
-The units do not check that the rules are loaded. Verify it after a reboot, as below.
+The listener's unit does not start while the rules are not loaded. It cannot notice rules
+that are removed while it runs, so do not flush them.
 
 **The images.** The rules also stop these users from pulling, so build or save each
 image as another user and hand it over. Set `Image=` in `conduit-listener.container` to
@@ -131,7 +134,7 @@ above.
 ## The egress proxy
 
 `proxy/allowed-domains.txt` is the allowlist. The proxy opens a tunnel to port 443 of
-those domains, refuses everything else with 403, and logs both (`docker compose logs
+those domains, refuses everything else with 403, private addresses included, and logs both (`docker compose logs
 proxy`, `podman logs conduit-proxy`). Rebuild the image and restart after a change.
 
 A model server on your own network, or one that speaks plain HTTP, does not go through this

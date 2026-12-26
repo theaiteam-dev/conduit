@@ -3,6 +3,8 @@
 #   - the listener's user reaches the allowed domain through the proxy and no other;
 #   - a program of that user that ignores the proxy setting reaches nothing else;
 #   - the proxy's user reaches only port 443 and name servers, on public addresses;
+#   - the proxy refuses an allowed domain that leads to a private address;
+#   - the listener unit's check fails without the rules and passes with them;
 #   - other users, and answers to incoming webhooks, are unaffected;
 #   - the file does not load while the two users do not exist.
 # The rules are loaded in a container's network namespace, which has no network but
@@ -105,7 +107,16 @@ listening() {
 }
 wait_for listening
 
+# The unit's command: a line of its own between single quotes, with nothing for systemd to expand.
+rules_check=$(sed -n "s|^ExecStartPre=/usr/bin/bash -c '\(.*\)'\$|\1|p" "$example/quadlet/conduit/conduit-listener.container")
+test -n "$rules_check" || fail 'the listener unit has no check for the rules'
+rules_loaded() {
+  docker run --rm --network "container:$name" --user "$listener_uid" --entrypoint /usr/bin/bash "$image" -c "$rules_check"
+}
+
 echo '== without the rules'
+if rules_loaded; then fail 'the unit would start without the rules'; fi
+echo 'ok: the unit does not start without the rules'
 check connected 'the listener user ignores the proxy' "$listener_uid" tcp 203.0.113.20 443
 check connected 'the listener user connects to a service on this host' "$listener_uid" tcp 127.0.0.1 5432
 check connected 'the proxy user connects to a private address' "$proxy_uid" tcp 10.99.0.1 443
@@ -113,6 +124,8 @@ check connected 'the proxy user connects to a private address' "$proxy_uid" tcp 
 echo '== with the rules'
 load
 load # a second load replaces the first
+rules_loaded || fail 'the unit does not start with the rules'
+echo 'ok: the unit starts with the rules'
 check '200 origin' 'the allowed domain, through the proxy' "$listener_uid" url https://api.example.com/
 check '403*' 'the other domain, through the proxy' "$listener_uid" url https://other.example.com/
 check 'failed*' 'the allowed domain, ignoring the proxy' "$listener_uid" tcp api.example.com 443
@@ -126,3 +139,9 @@ check 'failed*' 'the proxy user, another port' "$proxy_uid" tcp 203.0.113.20 80
 check 'failed*' 'the proxy user, a private address' "$proxy_uid" tcp 10.99.0.1 443
 check connected 'another user' 4000 tcp 203.0.113.20 80
 check '200 webhook' 'a webhook to the listener user' 4000 url http://127.0.0.1:8080/
+
+# The containers share the hosts file, which the proxy reads when it starts.
+docker exec "$name" sh -c 'sed "s/^203.0.113.10/10.99.0.1/" /etc/hosts >/tmp/hosts && cat /tmp/hosts >/etc/hosts'
+docker restart "$name-proxy" >/dev/null
+wait_for listening
+check '403*' 'an allowed domain with a private address' "$listener_uid" url https://api.example.com/

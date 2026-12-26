@@ -47,6 +47,9 @@ HealthStartPeriod=60s
 #HealthCmd=["setpriv","--reuid=conduit","--regid=conduit","--init-groups","--inh-caps=-all","--bounding-set=-all","--","bun","-e","const r = await fetch('http://127.0.0.1:8080/'); process.exit(r.status === 404 ? 0 : 1)"]
 
 [Service]
+# Do not start without the rules in nftables/conduit-egress.nft: with them, this user
+# cannot send a packet to the discard port. While it can, the unit retries.
+ExecStartPre=/usr/bin/bash -c '! echo 2>/dev/null >/dev/udp/127.0.0.1/9'
 # Do not start with the secret missing or left empty.
 ExecStartPre=/usr/bin/grep -Eq ^EXAMPLE_WEBHOOK_SECRET=.+ /etc/conduit/listener.env
 Restart=always

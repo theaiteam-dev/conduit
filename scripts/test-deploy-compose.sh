@@ -22,8 +22,15 @@ scratch=$(mktemp -d)
 # A shell variable would win over the file under test.
 unset CONDUIT_IMAGE EXAMPLE_WEBHOOK_SECRET CONDUIT_API_KEY CONDUIT_BASE_URL WEBHOOK_PORT
 overlay=
+# The proxy refuses private addresses, so the test's domains need others:
+# 203.0.113.0/24 is reserved for documentation.
+cat >"$scratch/network.yaml" <<'NETWORK'
+networks:
+  outside:
+    ipam: { config: [{ subnet: 203.0.113.0/24 }] }
+NETWORK
 compose() {
-  docker compose -p "$project" --env-file "$scratch/env" -f "$example/compose.yaml" ${overlay:+-f "$overlay"} "$@"
+  docker compose -p "$project" --env-file "$scratch/env" -f "$example/compose.yaml" -f "$scratch/network.yaml" ${overlay:+-f "$overlay"} "$@"
 }
 cleanup() {
   status=$?
@@ -45,12 +52,15 @@ wait_for() {
 }
 
 echo '== an example that is not filled in'
-cp "$example/.env.example" "$scratch/env"
-for value in "CONDUIT_IMAGE=$image" EXAMPLE_WEBHOOK_SECRET=test-secret CONDUIT_API_KEY=test-key; do
-  if compose config >/dev/null 2>"$scratch/error"; then fail "it accepted an empty ${value%%=*}"; fi
-  grep -q "${value%%=*}" "$scratch/error" || fail "the error does not name ${value%%=*}: $(cat "$scratch/error")"
-  sed -i "s|^${value%%=*}=\$|$value|" "$scratch/env"
+sed -e "s|^CONDUIT_IMAGE=\$|&$image|" -e 's/^EXAMPLE_WEBHOOK_SECRET=$/&test-secret/' \
+  -e 's/^CONDUIT_API_KEY=$/&test-key/' "$example/.env.example" >"$scratch/filled"
+for key in CONDUIT_IMAGE EXAMPLE_WEBHOOK_SECRET CONDUIT_API_KEY; do
+  grep -q "^$key=\$" "$example/.env.example" || fail "$key is not empty in .env.example"
+  sed "s|^$key=.*|$key=|" "$scratch/filled" >"$scratch/env"
+  if compose config >/dev/null 2>"$scratch/error"; then fail "it accepted an empty $key"; fi
+  grep -q "$key" "$scratch/error" || fail "the error does not name $key: $(cat "$scratch/error")"
 done
+cp "$scratch/filled" "$scratch/env"
 # Any free port, so that the test does not need 8080.
 echo WEBHOOK_PORT=0 >>"$scratch/env"
 echo 'ok: each empty value is refused by name'
