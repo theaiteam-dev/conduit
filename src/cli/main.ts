@@ -1869,12 +1869,12 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
           refuse(deps, appendPass ? 'pass_refused' : 'engine_error', `error: refusing to start run ${JSON.stringify(effectiveRunId)}: ${message}`);
           return appendPass ? EXIT_PASS_REFUSED : 1;
         }
-        if (seedTargetPath !== undefined) {
-          // It was read before the cleanup, which may have removed it. A failed seed must not bring it back.
-          const existed = existsSync(seedTargetPath);
-          seedPriorState = { existed, content: existed ? readFileSync(seedTargetPath) : Buffer.alloc(0) };
-          seedTargetPreStaged &&= existed;
-        }
+      }
+      if (seedTargetPath !== undefined && isRunCleaned(deps.db, effectiveRunId)) {
+        // It was read before the lease was taken, so a cleanup may have removed it since. A failed seed must not bring it back.
+        const existed = existsSync(seedTargetPath);
+        seedPriorState = { existed, content: existed ? readFileSync(seedTargetPath) : Buffer.alloc(0) };
+        seedTargetPreStaged &&= existed;
       }
       mkdirSync(projectRoot, { recursive: true });
     }

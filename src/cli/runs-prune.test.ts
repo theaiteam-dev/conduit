@@ -61,12 +61,19 @@ ${retention}
     d.appendJournalSpan({ runId: runId!, cardId: `entry-${runId}`, station: 'a', attempt: 0, name: 'a.harness', usage: { model: 'm', inputTokens: 100, outputTokens: 20, costUsd: 0.5 } });
     if (finish === 'done') d.getStateDb().query("UPDATE cards SET lane = 'done', status = 'complete' WHERE run_id = ? AND status = 'ready'").run(runId!);
   };
+  let beforeLease: (() => Promise<unknown>) | undefined;
   async function cli(...argv: string[]) {
     const out: string[] = [];
     const err: string[] = [];
     const deps: CliDeps = {
       io: { out: (l) => out.push(l), err: (l) => err.push(l) }, now, db, runEngine: engine,
       adapter: { call: async () => { throw new Error('no model here'); } }, prereqs: [{ name: 'noop', check: () => ({ ok: true }) }],
+      containment: async () => {
+        const hook = beforeLease;
+        beforeLease = undefined;
+        await hook?.();
+        return { mechanism: 'process-group', reason: 'test' };
+      },
     };
     const code = await main(argv, deps);
     return { code, out: out.join('\n'), err: err.join('\n'), json: () => JSON.parse(out.join('\n')) };
@@ -290,6 +297,19 @@ ${retention}
     } finally {
       insert.mockRestore();
     }
+    expect(files('r1')).toEqual(['report.md']);
+  });
+
+  it('nor one that another process removed between the look at the input and the lease', async () => {
+    await oldRun('r1');
+    beforeLease = () => cli('runs', 'prune', flowPath);
+    const insert = spyOn(db, 'insertCard').mockImplementation(() => { throw new Error('disk full'); });
+    try {
+      await expect(cli('run', flowPath, '--run-id', 'r1', '--input-inline', '{"n":2}', '--append-pass')).rejects.toThrow('disk full');
+    } finally {
+      insert.mockRestore();
+    }
+    expect(getRunCleanup(db, 'r1')!.finishedAt).not.toBeNull();
     expect(files('r1')).toEqual(['report.md']);
   });
 
