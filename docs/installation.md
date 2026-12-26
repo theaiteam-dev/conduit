@@ -614,8 +614,11 @@ not start (an unknown run, a lease conflict, an unreadable flow, a launch that
 failed before seeding). Check the
 run's own state with `conduit run status --run job-1` rather than the resume
 exit code. A run that stopped with unfinished cards and no process driving it
-reports `halted with N unfinished cards; resume with: conduit resume ...`; while
-a resume holds it, it reports `running`. For an interrupted ingress run,
+reports `halted (<cause>) with N unfinished cards; resume with: conduit resume ...`,
+where the cause is one of the [run stop causes](./run-json.md#why-a-run-stopped),
+such as `budget_exceeded: wall_clock`. It is left out for a run that stopped
+before the engine recorded causes. While a resume holds the run, it reports
+`running`. For an interrupted ingress run,
 status says the listener will resume it. If a resume is refused or three
 automatic resumes are interrupted without a completed station, status
 says the listener stopped trying and shows the manual command. Review

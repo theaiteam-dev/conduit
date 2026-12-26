@@ -284,6 +284,24 @@ against the matrix.
 | Parent fanned-out, child scraps | fan-in policy decides (§6): `all` → parent holds/scraps; `quorum(k)`/`best_effort` → proceed with the child dropped. |
 | Parent fanned-out, child lands in `hold` | the child is not a survivor (§6): the parent holds (`child_held`) under every policy, `quorum(k)` and `best_effort` included. |
 
+### Stop causes
+
+Every move of a card to `scrap` or to a hold records a typed **stop cause**
+(`src/run/stop-cause.ts`): a `code`, a `detail` whose shape depends on the code, and a
+`message`. The cause is written to `cards.stop_cause_json` in the same statement as the
+move and cleared when the card leaves `scrap` or the hold. The card's `terminal` card_log
+entry carries it too, but the card's column is the current cause: the log keeps one
+`terminal` entry per station and attempt, so a card held and then scrapped in one attempt
+has only the hold there. A failed attempt that is retried records its cause on its journal
+span. There is no `unknown` code: a stop that fits no code needs a new one, documented in
+[`docs/run-json.md`](docs/run-json.md#stop-causes).
+
+A run that ends without completing records its own cause in `runs.stop_cause_json`, the
+one that ended the loop when several apply, whether the engine returned, threw or never
+started. A completed run has none, and a new pass or a resume clears the last one. One
+cause is derived when the run is read, never stored: `driver_died`, when unfinished cards
+remain and the recorded lease holder is dead.
+
 ---
 
 ## 4. The Routing — `flow.yaml` (the engine/config seam)
@@ -1546,11 +1564,11 @@ write-lock contention at batch scale (rev-1 M1).
 
 | Table | Purpose |
 |---|---|
-| `cards` | `id, parent_id, lane, status, attempt, wave, owned_paths` |
+| `cards` | `id, parent_id, lane, status, attempt, wave, owned_paths`, and the current stop cause (§3) |
 | `station_outputs` | checkpointed typed output per `(card, station, attempt)` + **binding stamp** (§5) |
 | `outbox` | effectful-side-effect intent log + idempotency keys (§5) |
 | `active_workers` | claimed slots, pooled worker identity (`pid`, `pid_start_time`) and **heartbeat lease** (`lease_until`) (§9, rev-1 H8) |
-| `runs` | per-run lease including clock and cgroup identity (`holder_clock`, `holder_cgroup`), workspace, flow version, status, outcome, halt cause and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
+| `runs` | per-run lease including clock and cgroup identity (`holder_clock`, `holder_cgroup`), workspace, flow version, status, outcome, halt cause, stop cause (§3) and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
 | `pending_hitl_resumes` | selections awaiting lease acquisition by the next driver |
 | `resume_notices` | pending operator notifications for stopped recoveries |
 | `subflow_holds` | child run and attempt that a held parent must recheck |
