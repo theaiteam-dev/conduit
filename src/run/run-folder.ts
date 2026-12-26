@@ -199,10 +199,13 @@ export function cleanRunFolder(
   /** Returns whether everything in the directory went. */
   const walk = (dirFd: number, dir: string, keepAll: boolean): boolean => {
     let empty = true;
-    const names = readdirSync(at(dirFd, '.'), { encoding: 'buffer' } as never) as unknown as Buffer[];
+    const names = readdirSync(at(dirFd, '.'), { encoding: 'buffer' } as never) as unknown as Uint8Array[];
     const removable = !dryRun || mayRemoveFrom(dirFd);
-    for (const name of names) {
-      const path = dir === '' ? String(name) : `${dir}/${name}`;
+    for (const raw of names) {
+      // Bun 1.3 returns plain Uint8Arrays here, whose String() is a list of numbers that no `keep` pattern matches.
+      const name = Buffer.from(raw);
+      const text = name.toString('utf8');
+      const path = dir === '' ? text : `${dir}/${text}`;
       try {
         if (!visit(dirFd, name, path, keepAll, removable)) empty = false;
       } catch (err) {

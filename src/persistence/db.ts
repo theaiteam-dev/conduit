@@ -253,11 +253,11 @@ CREATE TABLE IF NOT EXISTS runs (
   -- the listener starts. See src/run/run-allowance.ts.
   driven_seconds INTEGER NOT NULL DEFAULT 0,
   tokens_before_allowance REAL NOT NULL DEFAULT 0,
-  -- v18 (issue #236): the same for the reported cost, in dollars. Calls that reported none are not in it.
-  cost_before_allowance REAL NOT NULL DEFAULT 0,
   -- v20 (issue #222): when a process last drove the run, in epoch seconds. NULL
   -- on a run last driven before v20.
-  last_active_at INTEGER
+  last_active_at INTEGER,
+  -- v18 (issue #236): the same for the reported cost, in dollars. Calls that reported none are not in it.
+  cost_before_allowance REAL NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS ingress_events (
