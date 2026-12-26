@@ -42,7 +42,9 @@ function makeCgroup(): string | null {
     const own = "/sys/fs/cgroup" + /^0::(.*)$/m.exec(readFileSync("/proc/self/cgroup", "utf8"))![1];
     const dir = join(own, `bb-cgroup-lost-${process.pid}-${Date.now()}`);
     mkdirSync(dir);
-    return existsSync(join(dir, "cgroup.kill")) ? dir : null;
+    if (existsSync(join(dir, "cgroup.kill"))) return dir;
+    rmdirSync(dir);
+    return null;
   } catch {
     return null;
   }

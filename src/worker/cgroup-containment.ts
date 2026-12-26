@@ -34,6 +34,7 @@
  * not write), the runners fall back to the process-group kill alone and warn
  * once on stderr. `conduit doctor` reports which mechanism is in use.
  */
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, statfsSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { isOwnerPairGone, isPidAlive, processStartTime, tryOwnerTag } from './owner-tag';
@@ -78,12 +79,16 @@ export class CgroupUnavailableError extends Error {
 /** What the wrapper prints when the child cannot join `procs`, a cgroup.procs path. */
 const joinFailure = (procs: string): string => `conduit: could not join containment cgroup ${procs}`;
 
+/** The end of that line. Random per invocation, so a command that did run cannot print it. */
+const joinMark = (token: string): string => ` [${token}]`;
+
 /**
  * The shell wrapper. `$0` is the cgroup.procs path and `"$@"` the command.
- * `$$` is the shell's pid, which `exec` hands to the command unchanged.
+ * `$$` is the shell's pid, which `exec` hands to the command unchanged. The
+ * `exec` also replaces the shell's argv, so the command never sees `token`.
  */
-const WRAPPER_SCRIPT =
-  `echo $$ > "$0" || { echo "${joinFailure('$0')}" >&2; exit ${CGROUP_JOIN_FAILED_EXIT}; }; ` +
+const wrapperScript = (token: string): string =>
+  `echo $$ > "$0" || { echo "${joinFailure('$0')}${joinMark(token)}" >&2; exit ${CGROUP_JOIN_FAILED_EXIT}; }; ` +
   'exec "$@"';
 
 /**
@@ -92,7 +97,7 @@ const WRAPPER_SCRIPT =
  * login's group) is group-writable, and the kernel's user, a member of that
  * group, can change and remove it afterwards. setpriv and llexec keep the umask.
  */
-const RUN_AS_WRAPPER_SCRIPT = `umask 002; ${WRAPPER_SCRIPT}`;
+const runAsWrapperScript = (token: string): string => `umask 002; ${wrapperScript(token)}`;
 
 /** The shell the wrapper runs under. Absolute, because the child env may carry no PATH. */
 const WRAPPER_SHELL = '/bin/sh';
@@ -385,7 +390,7 @@ export async function detectContainment(options: DetectContainmentOptions = {}):
     }
     const sleepPath = Bun.which('sleep', { PATH: '/usr/bin:/bin' });
     if (sleepPath === null) return fallback('cannot find sleep to probe the cgroup');
-    proc = Bun.spawn([WRAPPER_SHELL, '-c', WRAPPER_SCRIPT, join(probe, 'cgroup.procs'), sleepPath, '30'], {
+    proc = Bun.spawn([WRAPPER_SHELL, '-c', wrapperScript('probe'), join(probe, 'cgroup.procs'), sleepPath, '30'], {
       stdin: 'ignore',
       stdout: 'ignore',
       stderr: 'pipe',
@@ -475,12 +480,16 @@ export function createContainmentResolver(
 export const resolveContainment = createContainmentResolver();
 
 /**
- * The error for a wrapper that could not join `cgroup`, or undefined when the
+ * The error for a wrapper that could not join its cgroup, or undefined when the
  * command ran. The status alone is not enough: a command can exit 125 itself.
  */
-export function cgroupJoinError(cgroup: string, exitCode: number, stderr: string): CgroupUnavailableError | undefined {
-  const message = joinFailure(join(cgroup, 'cgroup.procs'));
-  return exitCode === CGROUP_JOIN_FAILED_EXIT && stderr.trimEnd().endsWith(message) ? new CgroupUnavailableError(message) : undefined;
+export function cgroupJoinError(
+  { cgroup, joinToken }: Pick<ContainedCommand, 'cgroup' | 'joinToken'>, exitCode: number, stderr: string,
+): CgroupUnavailableError | undefined {
+  if (cgroup === undefined || joinToken === undefined || exitCode !== CGROUP_JOIN_FAILED_EXIT) return undefined;
+  return stderr.trimEnd().endsWith(joinMark(joinToken))
+    ? new CgroupUnavailableError(joinFailure(join(cgroup, 'cgroup.procs')))
+    : undefined;
 }
 
 let cgroupSequence = 0;
@@ -489,6 +498,8 @@ let cgroupSequence = 0;
 export interface ContainedCommand {
   argv: string[];
   cgroup: string | undefined;
+  /** Marks this wrapper's join failure, for `cgroupJoinError`. Set iff `cgroup` is. */
+  joinToken?: string;
   /**
    * Make the spawn: call `spawn`, which must spawn `argv` synchronously, and
    * return what it returns. Under run_as (issue #181) the kernel's switch
@@ -584,9 +595,11 @@ export function prepareContainedCommand(
   } catch (err) {
     throw new CgroupUnavailableError(`conduit: cannot create containment cgroup ${cgroup} (${errorText(err)})`);
   }
+  const joinToken = randomUUID();
   return {
-    argv: [WRAPPER_SHELL, '-c', runAs !== undefined ? RUN_AS_WRAPPER_SCRIPT : WRAPPER_SCRIPT, join(cgroup, 'cgroup.procs'), ...inner],
+    argv: [WRAPPER_SHELL, '-c', runAs !== undefined ? runAsWrapperScript(joinToken) : wrapperScript(joinToken), join(cgroup, 'cgroup.procs'), ...inner],
     cgroup,
+    joinToken,
     spawn: runAs !== undefined ? switchingSpawn : plainSpawn,
   };
 }

@@ -518,9 +518,12 @@ describe('runDeterministic: a command that cannot get its own cgroup never ran (
     expect(existsSync(join(dir, 'ran'))).toBe(false);
   });
 
-  it('does not take a command’s own exit 125 for a failed join', () => {
-    expect(cgroupJoinError('/cg/a', 125, 'bad flag\n')).toBeUndefined();
-    expect(cgroupJoinError('/cg/a', 1, 'conduit: could not join containment cgroup /cg/a/cgroup.procs\n')).toBeUndefined();
-    expect(cgroupJoinError('/cg/a', 125, 'sh: Permission denied\nconduit: could not join containment cgroup /cg/a/cgroup.procs\n')).toBeInstanceOf(CgroupUnavailableError);
+  it('does not take a command that prints the same line and exits 125 for a failed join', () => {
+    const line = 'conduit: could not join containment cgroup /cg/a/cgroup.procs';
+    const wrapper = { cgroup: '/cg/a', joinToken: 'token' };
+    expect(cgroupJoinError(wrapper, 125, `${line}\n`)).toBeUndefined();
+    expect(cgroupJoinError(wrapper, 125, `${line} [guess]\n`)).toBeUndefined();
+    expect(cgroupJoinError(wrapper, 1, `${line} [token]\n`)).toBeUndefined();
+    expect(cgroupJoinError(wrapper, 125, `sh: Permission denied\n${line} [token]\n`)?.message).toBe(line);
   });
 });

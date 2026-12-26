@@ -345,7 +345,7 @@ export async function runDeterministic(
     if (cgroup !== undefined) await removeCgroup(cgroup);
   }
 
-  const joinError = cgroup === undefined ? undefined : cgroupJoinError(cgroup, exitCode, stderr);
+  const joinError = cgroupJoinError(contained, exitCode, stderr);
   if (joinError !== undefined) throw joinError;
 
   // Distinguish OUR timeout-kill from a normal exit or an unrelated SIGKILL
