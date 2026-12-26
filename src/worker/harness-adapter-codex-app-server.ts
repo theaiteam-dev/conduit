@@ -38,7 +38,7 @@
  * reported before it, and the in-flight model call is not counted.
  *
  * Usage is the last `total` of each thread, summed across threads, because a
- * subagent reports on its own thread id. Codex reports no cost, so cost is 0,
+ * subagent reports on its own thread id. Codex reports no cost, so cost is null,
  * as for `codex-exec`. `totalTokens` is input plus output and
  * `reasoningOutputTokens` is a subset of the output, so it is not added again.
  *

@@ -30,7 +30,7 @@
  *      A usage event that IS present but lacks a cost figure (codex's real
  *      turn.completed schema never includes total_cost_usd — verified against
  *      the official Codex manual) still reports its genuinely-known token
- *      counts, with cost approximated as 0 rather than discarding the tokens.
+ *      counts, with a null cost rather than discarding the tokens.
  *
  * `outputs` is always `[]` — the executor collects declared outputs from disk
  * (at the paths flow/resolve-output.ts resolves); the codex stream carries no

@@ -26,8 +26,8 @@
  *   1. USAGE SHAPE: codex emits a JSONL event stream vs claude's single JSON
  *      result object. usage.tokens = input_tokens + output_tokens from the
  *      terminal turn.completed event.
- *   2. NO COST SIGNAL: codex's real usage carries no cost, so usage.cost is a
- *      best-effort 0 — the genuinely-known token counts are still reported
+ *   2. NO COST SIGNAL: codex's real usage carries no cost, so usage.cost is
+ *      null (unknown) — the genuinely-known token counts are still reported
  *      (never discarded), never a fabricated cost.
  *   3. TOOL RESTRICTION: codex exec has no per-tool allowlist (it gates via
  *      sandbox / approval modes), so canRestrictTools is FALSE and call.tools is
@@ -47,7 +47,7 @@
  *     projectRoot + timeout + envAllowlist applied.
  *   - NO tools flag is ever added: call.tools is ignored.
  *   - usage.tokens = input_tokens + output_tokens from the terminal usage event;
- *     usage.cost = 0 (real schema has no cost). A success stream with NO usage
+ *     usage.cost = null (real schema has no cost). A success stream with NO usage
  *     event → { unknown: true } (never { tokens:0, cost:0 }).
  *   - a timed-out / non-zero-exit spawn REJECTS with a named ('codex-exec')
  *     error — never a silent success.
