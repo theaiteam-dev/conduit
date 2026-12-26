@@ -22,6 +22,7 @@
 
 import { CgroupUnavailableError, resolveContainment } from './cgroup-containment';
 import { runDeterministic, deterministicCardEnv } from './deterministic';
+import { HOST_LOCK_CHILD_FD } from './host-lock';
 import { handleStartWork } from './harness';
 import type { HarnessTimers, StationRunResult } from './harness';
 import { parseWorkerMessage, serializeWorkerMessage, sanitizeStderrTail } from './ipc-protocol';
@@ -67,7 +68,7 @@ function makeRunStation(
         throw new CgroupUnavailableError(message);
       }
     }
-    const { command, args, allowlist, timeoutMs } = start.run;
+    const { command, args, allowlist, timeoutMs, hostLock } = start.run;
 
     // Inject the same per-card env the synchronous path builds (PATCH 2), sourced
     // from START_WORK. Without this a pool-eligible (plain pure) deterministic
@@ -82,6 +83,7 @@ function makeRunStation(
         cwd: projectRoot,
         timeoutMs,
         env: deterministicCardEnv(start.reworkCount ?? 0, start.attempt),
+        ...(hostLock === true && { hostLockFd: HOST_LOCK_CHILD_FD }),
       },
     );
 

@@ -132,6 +132,25 @@ describe('which command promises JSON', () => {
   });
 });
 
+it('the text status names a card that waits for a host lock, also next to a held card (issue #230)', async () => {
+  const { pid, startTime } = leaseClaimFor(process.pid, 100);
+  db.insertRun({
+    run_id: 'job-1', flow: flowPath, input_fingerprint: 'fp', status: 'running',
+    holder_pid: pid, holder_start_time: startTime, lease_acquired_at: 100,
+  });
+  const card = (id: string, status: 'ready' | 'held') =>
+    db.insertCard({ run_id: 'job-1', id, parent_id: null, lane: 'render', status, attempt: 0, wave: 0, owned_paths: [], rework_count: 0 });
+  card('stopped', 'held');
+  card('queued', 'ready');
+  db.appendJournalSpan({
+    runId: 'job-1', cardId: 'queued', station: 'render', attempt: 0, name: 'render.host-lock-wait', attributes: { host_lock: 'gpu', since: 200 },
+  });
+  const text = async () => (await conduit(['run', 'status', '--run', 'job-1'])).out.join('\n');
+  expect(await text()).toContain("card queued waits for host lock 'gpu' at station 'render' since 1970-01-01T00:03:20.000Z");
+  db.getStateDb().exec('UPDATE runs SET holder_pid = NULL');
+  expect(await text()).not.toContain('waits for host lock');
+});
+
 describe('the read commands', () => {
   const READS = [
     ['run', 'status', '--run', 'job-1', '--json'],

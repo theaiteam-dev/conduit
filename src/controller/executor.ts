@@ -59,6 +59,8 @@ import {
   resolveWriteConfinement,
   type WriteConfinement,
 } from '../worker/landlock-confinement';
+import { HostLockHold, tryHostLock } from '../worker/host-lock';
+import { HOST_LOCK_SPAN, HOST_LOCK_WAIT_SPAN } from '../run/host-lock-waits';
 import { CgroupUnavailableError, resolveContainment } from '../worker/cgroup-containment';
 import { checkKeepSwitchCapabilities, prepareRunAsCall, readRunAsOutput, RUN_AS_FAILED_CODE, SWITCH_CAPS_KEEP, type RunAsSpec } from '../worker/run-as';
 import { attemptClaim, beginWork, renewLease, reconcile } from '../dispatch/claim';
@@ -168,6 +170,9 @@ const LEASE_SECONDS = 600;
  * worker.send() and never reach this wait, so the timeout is production-only.
  */
 const POOL_WAIT_TIMEOUT_MS = 250;
+
+/** How long a card waits before it tries a held host lock again (issue #230). */
+const HOST_LOCK_RETRY_SECONDS = 1;
 
 /** Worker ID prefix for this single-process executor. */
 const WORKER_ID_PREFIX = 'executor';
@@ -536,7 +541,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
   const consumptionStop = (budget: 'tokens' | 'wall_clock', currentNow: number): RunStopCause => {
     // The tick's time is from before its calls, and a gate can have passed since.
     const stoppedAt = now();
-    const message = consumptionHaltMessage(budget, soonestRateLimitGate(db, runId, stoppedAt));
+    const message = consumptionHaltMessage(budget, hasHostLockWait() ? null : soonestRateLimitGate(db, runId, stoppedAt));
     const parked = getRunParkedRelease(db, runId, stoppedAt);
     if (parked !== null) return runStop('rate_limited', { release_at: formatReleaseAt(parked.releaseAt), budget }, message);
     if (budget === 'wall_clock') {
@@ -558,6 +563,75 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
   // skip_when (issue #32): 'run' decisions memoized for the lifetime of this
   // runExecutor call, keyed by (card, lane, attempt) — see applySkipWhen.
   const skipWhenRunMemo = new Set<string>();
+
+  // Issue #230: cards that wait for a host lock held elsewhere, and since
+  // when, keyed by card, station and attempt. In memory, so a resumed run starts
+  // the wait again.
+  const lockWaits = new Map<string, { cardId: string; station: string; attempt: number; since: number }>();
+  /** Drops the waits of cards that no longer wait: a wave budget or a person can move one. */
+  const hasHostLockWait = (): boolean => {
+    for (const [key, { cardId, station, attempt }] of lockWaits) {
+      const card = db.getCard(runId, cardId);
+      if (card?.status !== 'ready' || card.lane !== station || card.attempt !== attempt) lockWaits.delete(key);
+    }
+    return lockWaits.size > 0;
+  };
+  /**
+   * Take a station's host lock for a ready card before the card is claimed.
+   * Returns null when the card must not run now: the lock is held elsewhere, and
+   * the card is gated behind `release_at` until the next try, the run's budget
+   * is spent, or the card was held because the wait ran out or the lock cannot
+   * be used.
+   */
+  const takeHostLock = (cardId: string, station: string, lock: NonNullable<StationConfig['host_lock']>): HostLockHold | null => {
+    const card = db.getCard(runId, cardId);
+    if (card === null || card.lane !== station || card.status !== 'ready') return null;
+    const key = `${slotKey(cardId, station)}\0${card.attempt}`;
+    // Not the tick's clock: a station run earlier in this pass may have taken hours.
+    const at = now();
+    // The loop's own check follows the dispatch and halts the run; a locked
+    // command must not start on the tick that wakes at the deadline.
+    if (checkConsumptionAndon({ runStartedAt, now: at, tokensSpent: getTokensSpent() }, { wallClockSeconds, maxTokens }).tripped) return null;
+    const since = lockWaits.get(key)?.since;
+    const waited = since === undefined ? 0 : at - since;
+    const hold = (cause: CardStopCause): null => {
+      lockWaits.delete(key);
+      escalateToHold(stateDb, db, cardId, station, card, cause, io.err, runId);
+      lastLaneChangeAt = at;
+      return null;
+    };
+    const journal = (span: string, attributes: Record<string, unknown>): void =>
+      db.appendJournalSpan({ runId, cardId, station, attempt: card.attempt, name: `${station}.${span}`, attributes: { host_lock: lock.name, ...attributes } });
+
+    let fd: number | null;
+    try {
+      fd = tryHostLock(lock.name);
+    } catch (lockErr) {
+      return hold(cardStop('setup_failed', { what: 'host_lock' }, `station '${station}' cannot use host lock '${lock.name}': ${(lockErr as Error).message}`));
+    }
+    if (fd !== null) {
+      const held = new HostLockHold(fd);
+      try {
+        journal(HOST_LOCK_SPAN, { waited_seconds: waited });
+      } catch (journalErr) {
+        held.release();
+        throw journalErr;
+      }
+      lockWaits.delete(key);
+      return held;
+    }
+    if (since === undefined) {
+      lockWaits.set(key, { cardId, station, attempt: card.attempt, since: at });
+      journal(HOST_LOCK_WAIT_SPAN, { since: at });
+    } else if (lock.wait_seconds !== undefined && waited >= lock.wait_seconds) {
+      return hold(cardStop('host_lock_timeout', { lock: lock.name, waited_seconds: waited },
+        `station '${station}' waited ${waited}s for host lock '${lock.name}', and it is still held`));
+    }
+    stateDb
+      .prepare("UPDATE cards SET release_at = $at WHERE run_id = $runId AND id = $id AND status = 'ready' AND lane = $lane AND attempt = $attempt")
+      .run({ $at: at + HOST_LOCK_RETRY_SECONDS, $runId: runId, $id: cardId, $lane: station, $attempt: card.attempt });
+    return null;
+  };
 
   // Pool mode: real out-of-process workers report MARK_DONE asynchronously over
   // IPC (vs. the synchronous in-process path). Both seams must be wired.
@@ -989,7 +1063,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
         // A card parked behind a future release_at (issue #3's rate-limit park,
         // or the v10 fan-out stagger) is scheduled, not stalled — the loop is
         // already sleeping toward that gate a few lines below.
-        hasReleaseGatedCard: hasReleaseGatedCards(stateDb, runId, currentNow),
+        hasReleaseGatedCard: hasReleaseGatedCards(stateDb, runId, currentNow) || hasHostLockWait(),
         hasScrappedDep: false,
         hasHoldAwaitingHuman,
         hasReadyButNoIdleWorker,
@@ -1170,8 +1244,8 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
         // Every card waits on a provider's reset, and the soonest comes no
         // earlier than the deadline. Waiting would only spend the wall clock
         // that the resume after the reset needs (issue #226), so park now.
-        // A run that is not parked, because a card is held or only a fan-out
-        // stagger gates it, has no such resume, so it keeps waiting below.
+        // A run that is not parked, because a card is held or waits for a host
+        // lock, or only a fan-out stagger gates it, keeps waiting below.
         if (releaseGate.soonest >= deadline) {
           const parked = getRunParkedRelease(db, runId, currentNow);
           if (parked !== null) {
@@ -1460,6 +1534,12 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
           continue;
         }
 
+        // Issue #230: the host lock comes before the claim, so a waiting card uses
+        // no slot. The worker inherits it, and this copy is closed once it has.
+        // `using` closes it on every way out of this block, a throw included.
+        using hostLock = stationConfig.host_lock && takeHostLock(action.cardId, action.station, stationConfig.host_lock);
+        if (hostLock === null) continue;
+
         // Claim the slot (wip + readiness check inside one IMMEDIATE txn).
         // Spawn AFTER claim so we have a real pid to write. Then update the pid.
         const poolClaim = attemptClaim(db, {
@@ -1497,7 +1577,11 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
         // re-dispatch it, then re-throw so the caller sees the error.
         try {
           // Spawn the worker harness to get the real OS pid.
-          const worker = spawn({ cardId: action.cardId, station: action.station });
+          const worker = spawn({
+            cardId: action.cardId,
+            station: action.station,
+            ...(hostLock !== undefined && { hostLockFd: hostLock.fd }),
+          });
 
           // Retain handle for drain/kill at andon-trip time.
           workerHandles.set(slotKey(action.cardId, action.station), worker);
@@ -1523,6 +1607,8 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
           stateDb
             .prepare('DELETE FROM active_workers WHERE run_id = $runId AND card_id = $cardId AND station = $station')
             .run({ $runId: runId, $cardId: action.cardId, $station: action.station });
+          // A worker that did start got no command, and it holds the host lock.
+          workerHandles.get(slotKey(action.cardId, action.station))?.kill?.();
           workerHandles.delete(slotKey(action.cardId, action.station));
           if (failedCard && failedCard.status !== 'held') {
             escalateToHold(
@@ -1586,6 +1672,9 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
         concurrentBatch.push({ cardId: action.cardId, station: action.station });
       } else {
         // ── Synchronous path (concurrency === 1 or non-concurrent station) ────
+        // Issue #230: the station releases it when its command ends, and `using` on any other way out.
+        using hostLock = stationConfig.host_lock && takeHostLock(action.cardId, action.station, stationConfig.host_lock);
+        if (hostLock === null) continue;
         // Attribute this dispatch (and any model spend during it) to the card for
         // the wave budget; cleared after the station returns.
         currentCardId = action.cardId;
@@ -1618,6 +1707,7 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
           stampHarnessActivity,
           sleep,
           runSubflow,
+          ...(hostLock !== undefined && { hostLock }),
         });
 
         currentCardId = null;
@@ -1995,6 +2085,8 @@ function scrapWaveSubtree(
 
 interface ExecuteStationArgs {
   db: ConduitDB;
+  /** Issue #230: the station's host lock, released when its command has ended. */
+  hostLock?: HostLockHold;
   stateDb: Database;
   runId: string;
   flow: FlowConfig;
@@ -2179,6 +2271,7 @@ async function executeStation(args: ExecuteStationArgs): Promise<boolean> {
       harnessRegistry,
       // the pre-public deterministic failure-reporting review: fresh liveness stamp for slow-failing commands mid-retry.
       stampActivity: stampHarnessActivity,
+      ...(args.hostLock !== undefined && { hostLock: args.hostLock }),
       // issue #26 AC3: a gate critic's billed spend must reach the SAME
       // run/wave accumulators the harness/subflow maker paths already fold
       // into — a deterministic maker itself never calls foldHarnessUsage, but
@@ -2295,6 +2388,8 @@ async function executeStation(args: ExecuteStationArgs): Promise<boolean> {
 // ---------------------------------------------------------------------------
 
 interface DeterministicArgs {
+  /** Issue #230: see `ExecuteStationArgs.hostLock`. */
+  hostLock?: HostLockHold;
   db: ConduitDB;
   stateDb: Database;
   runId: string;
@@ -2335,9 +2430,9 @@ interface DeterministicArgs {
    */
   harnessRegistry?: HarnessRegistry;
   /**
-   * Fresh liveness stamp (the stampHarnessActivity seam) — called when a
-   * deterministic command settles in failure so a slow-failing command's real
-   * wall-clock counts as progress during count-and-retry (the pre-public deterministic failure-reporting review).
+   * Fresh liveness stamp (the stampHarnessActivity seam), called when a
+   * deterministic command settles, so that a command longer than
+   * no_progress_minutes does not read as a stall afterwards.
    */
   stampActivity?: () => void;
   /**
@@ -2777,6 +2872,7 @@ function startWorkCommand(station: StationConfig, allowlist: string[]): StartWor
     allowlist: [...new Set(allowlist)],
     // runDeterministic also ignores a limit that is not above 0.
     ...(Number.isFinite(timeoutMs) && timeoutMs > 0 && { timeoutMs }),
+    ...(station.host_lock !== undefined && { hostLock: true }),
   };
 }
 
@@ -2784,7 +2880,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
   const {
     db, stateDb, runId, stationConfig, stationId, cardId, commandAllowlist, happyPathNext, terminalLanes,
     projectRoot, flow, maxExecutionAttempts, trackingAdapter, currentNow, now, runStartedAt, wallClockSeconds,
-    maxTokens, getTokensSpent, onAndonTrip, harnessRegistry, stampActivity, foldHarnessUsage, err,
+    maxTokens, getTokensSpent, onAndonTrip, harnessRegistry, stampActivity, foldHarnessUsage, err, hostLock,
   } = args;
 
   // Punch-list #8 — per-station wall-clock timeout for the spawned command.
@@ -2824,6 +2920,7 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
         {
           allowlist: commandAllowlist, station: stationId, cwd: projectRoot, timeoutMs, env: deterministicCardEnv(card.rework_count ?? 0, card.attempt ?? 0),
           ...(keepSwitchCaps ? { keepSwitchCaps: true } : {}),
+          ...(hostLock !== undefined && { hostLockFd: hostLock.fd }),
         },
       );
     } catch (runErr) {
@@ -2835,6 +2932,12 @@ async function executeDeterministicStation(args: DeterministicArgs): Promise<boo
         return { held: cardStop('setup_failed', { what: 'containment' }, `station '${stationId}' could not run the command: ${runErr.message}`) };
       }
       throw runErr;
+    } finally {
+      // Before the gate critic, which can take minutes, and other work on the output.
+      hostLock?.release();
+      // The command can run longer than no_progress_minutes. Without this the
+      // next tick reads a run that just finished it as stalled.
+      stampActivity?.();
     }
   };
 

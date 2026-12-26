@@ -50,7 +50,7 @@ function seedRun(status: string, outcome: string | null, over: { runId?: string;
   const live = leaseClaimFor(process.pid, NOW);
   db.insertRun({
     run_id: runId, flow: flowPath, project_root: dir, input_fingerprint: 'fp', status, outcome: outcome ?? undefined,
-    ...(over.holder === 'live' && { holder_pid: live.pid, holder_start_time: live.startTime, lease_acquired_at: NOW }),
+    ...(over.holder === 'live' && { holder_pid: live.pid, holder_start_time: live.startTime, lease_acquired_at: NOW - 600 }),
     ...(over.holder === 'dead' && { holder_pid: DEAD_PID, holder_start_time: 1, lease_acquired_at: NOW }),
   });
   db.getStateDb().prepare('UPDATE runs SET created_at = ? WHERE run_id = ?').run(CREATED, runId);
@@ -113,6 +113,7 @@ const STATUS_SHAPE: Shape = {
     card_id: 'string', lane: 'string', status: 'string', station: 'string', attempt: 'number', reason: 'string|null',
     cause: { code: 'string', detail: 'object', message: 'string' },
   }],
+  host_lock_waits: [{ card_id: 'string', station: 'string', lock: 'string', since: 'string' }],
   passes: { last: 'number', can_append: 'boolean', blocked_by: 'string|null', detail: 'string|null' },
   ingress: {
     flow_id: 'string|null', run_key: ['string'], max_passes: 'number|null', pending_event_id: 'string|null',
@@ -169,7 +170,11 @@ const HARNESS_EVENT_SHAPE: Shape = {
 
 /** A run that fills every nested object at least once. */
 function seedFullRun(): void {
-  seedRun('halted', 'halted');
+  seedRun('running', null, { holder: 'live' });
+  seedCard('queued', 'render', 'ready', { attempt: 0 });
+  db.appendJournalSpan({
+    runId: RUN, cardId: 'queued', station: 'render', attempt: 0, name: 'render.host-lock-wait', attributes: { host_lock: 'gpu', since: NOW - 60 },
+  });
   seedCard(`entry-${RUN}`, 'scrap', 'scrapped');
   terminal(`entry-${RUN}`, 'review', 'rework cap');
   db.upsertKeyedRun({ runId: RUN, flowId: 'pr-review', flowPath, runKey: ['acme/app', '7'], maxPasses: 5 });
@@ -261,7 +266,7 @@ describe('buildRunStatus', () => {
       schema: 'conduit.run-status/v1', run_id: RUN, flow_path: flowPath,
       state: 'terminal', outcome: 'complete', created_at: iso(CREATED), driven: false, release_at: null, cause: null,
       cards: { total: 1, done: 1, scrapped: 0, held: 0, unfinished: 0 },
-      stopped_cards: [],
+      stopped_cards: [], host_lock_waits: [],
       passes: { last: 1, can_append: true, blocked_by: null, detail: null },
       ingress: null,
     });
@@ -339,6 +344,26 @@ describe('buildRunStatus', () => {
       state: 'launch_failed', outcome: 'halted', cards: { total: 0 },
       passes: { last: 0, can_append: false, blocked_by: 'launch_failed' },
     });
+  });
+
+  it('host_lock_waits lists the waiting cards while a process drives the run, and none after it died', () => {
+    const wait = { hostLock: { host_lock: 'gpu', since: NOW - 60 }, taken: { host_lock: 'gpu', waited_seconds: 60 } };
+    seedRun('running', null, { holder: 'live' });
+    seedCard('waits', 'render', 'ready', { attempt: 0 });
+    seedCard('moved', 'other', 'ready', { attempt: 0 });
+    seedCard('again', 'render', 'ready', { attempt: 1 });
+    for (const cardId of ['waits', 'moved', 'again']) span('render.host-lock-wait', { cardId, attributes: wait.hostLock });
+    expect(status().host_lock_waits).toEqual([{ card_id: 'waits', station: 'render', lock: 'gpu', since: iso(NOW - 60) }]);
+    span('render.host-lock', { cardId: 'waits', attributes: wait.taken });
+    expect(status().host_lock_waits).toEqual([]);
+    span('render.host-lock-wait', { cardId: 'waits', attributes: wait.hostLock });
+    // A resume took the lease after this wait began, so it is the former driver's.
+    db.getStateDb().prepare('UPDATE runs SET lease_acquired_at = ?').run(NOW);
+    expect(status().host_lock_waits).toEqual([]);
+    db.getStateDb().prepare('UPDATE runs SET lease_acquired_at = ?').run(NOW - 600);
+    expect(status().host_lock_waits).toHaveLength(1);
+    db.getStateDb().prepare('UPDATE runs SET holder_pid = ?, holder_start_time = 1').run(DEAD_PID);
+    expect(status().host_lock_waits).toEqual([]);
   });
 
   it('crashed driver: halted, not driven, no outcome', () => {
@@ -593,13 +618,13 @@ describe('buildRunExport', () => {
     });
     expect(value.card_log.map((r) => r.kind)).toEqual(['terminal', 'gate_verdict', 'entered_lane']);
     expect(value.card_log[1]).toMatchObject({ verdict: 'reject', findings: ['too long'], return_to: 'draft', reason: null });
-    expect(value.spans.map((s) => s.name)).toEqual(['review.harness', 'sub.subflow']);
-    expect(value.spans[0]).toMatchObject({
+    expect(value.spans.map((s) => s.name)).toEqual(['render.host-lock-wait', 'review.harness', 'sub.subflow']);
+    expect(value.spans[1]).toMatchObject({
       span: 'harness', input_tokens_total: 440, uncached_input_tokens: 100, cache_read_input_tokens: 300,
       cache_creation_input_tokens: 40, output_tokens: 20, cost_usd: 0.5, prompt_version: 'pv', agent: 'reviewer',
       agent_sha256: 'abc', binding_stamp: 'stamp', invocation_id: 'inv-1', child_run_id: null,
     });
-    expect(value.spans[1]).toMatchObject({
+    expect(value.spans[2]).toMatchObject({
       child_run_id: 'kid', input_tokens_total: null, cost_usd: null, attributes: { child_run_id: 'kid', note: 1 },
     });
   });

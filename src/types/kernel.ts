@@ -253,6 +253,12 @@ export interface StationConfig {
    * neither, as every child does.
    */
   switch_caps?: 'keep';
+  /**
+   * Issue #230: a host-wide named lock a `kind: deterministic` station holds
+   * while its command runs, from `worker.host_lock`. The card stays `ready`
+   * until it has the lock, `wait_seconds` at most when set. Validated at load.
+   */
+  host_lock?: { name: string; wait_seconds?: number };
   /** Path to the model station's prompt template, resolved relative to the flow.yaml dir. */
   prompt_file?: string;
   /**

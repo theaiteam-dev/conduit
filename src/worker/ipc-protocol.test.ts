@@ -608,6 +608,11 @@ describe('parseWorkerMessage — START_WORK run (issue #240)', () => {
   const base = { type: 'START_WORK', cardId: 'c1', station: 's1', attempt: 0, inputRefs: [] };
   const parse = (run: unknown) => parseWorkerMessage(JSON.stringify({ ...base, run }));
 
+  it('carries the host lock flag (issue #230)', () => {
+    const run = { command: 'sh', args: [], allowlist: ['sh'], hostLock: true };
+    expect(parse(run)).toMatchObject({ ok: true, message: { run } });
+  });
+
   it('keeps an absent timeout absent', () => {
     const parsed = parse({ command: 'sh', args: [], allowlist: ['sh'] });
     expect(parsed).toMatchObject({ ok: true, message: { run: { command: 'sh', args: [], allowlist: ['sh'] } } });
@@ -624,6 +629,8 @@ describe('parseWorkerMessage — START_WORK run (issue #240)', () => {
     ['run.args must be an array of strings', { ...RUN, args: ['private-arg', 5] }],
     ['run.allowlist must be an array of strings', { ...RUN, allowlist: 'sh' }],
     ['run.allowlist must be an array of strings', { ...RUN, allowlist: undefined }],
+    ['run.hostLock must be true when present', { ...RUN, hostLock: false }],
+    ['run.hostLock must be true when present', { ...RUN, hostLock: 3 }],
     ['run.timeoutMs must be a positive number', { ...RUN, timeoutMs: 0 }],
     ['run.timeoutMs must be a positive number', { ...RUN, timeoutMs: '5' }],
     ['run has unexpected field "cwd"', { ...RUN, cwd: '/' }],

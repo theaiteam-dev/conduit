@@ -15,6 +15,7 @@
 import { DEFAULT_RUN_ID, type ConduitDB, type StoredCardLogEntry, type StoredHarnessEvent, type StoredJournalSpan } from '../persistence/db';
 import { deriveKeyedIngressRunId } from '../ingress/run-id';
 import { readFlowBudgetView } from './budget-usage';
+import { hostLockWaits } from './host-lock-waits';
 import { isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness } from './run-lock';
 import { checkRunAppendable, leafRows, nextPassNumber, runBudgetTokens, type RunNotAppendableState } from './run-passes';
 import { addCost, costSpanOf, isModelCall, spanCost } from './run-cost';
@@ -70,6 +71,13 @@ export interface StoppedCardJson {
   cause: CardStopCause | null;
 }
 
+export interface HostLockWaitJson {
+  card_id: string;
+  station: string;
+  lock: string;
+  since: string;
+}
+
 export interface RunPassesJson {
   last: number;
   can_append: boolean;
@@ -98,6 +106,8 @@ export interface RunStatusJson {
   cause: RunStopCause | null;
   cards: { total: number; done: number; scrapped: number; held: number; unfinished: number };
   stopped_cards: StoppedCardJson[];
+  /** Cards that wait for a host lock now (issue #230). Empty unless a live process drives the run. */
+  host_lock_waits: HostLockWaitJson[];
   passes: RunPassesJson;
   ingress: RunIngressJson | null;
 }
@@ -244,6 +254,9 @@ export function buildRunStatus(
       cause: getRunStopCause(db, runId, liveness),
       cards: counts,
       stopped_cards: stopped,
+      host_lock_waits: (driven ? hostLockWaits(db, runId) : []).map(({ cardId, station, lock, since }) => ({
+        card_id: cardId, station, lock, since: isoSeconds(since),
+      })),
       passes: buildPasses(db, runId, driven, now),
       ingress: buildIngress(db, runId),
     };

@@ -1,6 +1,7 @@
 import type { ConduitDB, RunRecord } from '../persistence/db';
 import { claimIsLive, interruptedRun, RESUME_LIMIT } from './interruption';
 import type { Status } from '../types/kernel';
+import { hostLockWaits } from './host-lock-waits';
 import { parseStopCause, runStop, type RunStopCause } from './stop-cause';
 import { isLeaseHolderAlive, peekRunLeaseHolder, type LeaseLiveness } from './run-lock';
 
@@ -88,7 +89,8 @@ const WAITING_ON_OTHER_CARDS: ReadonlySet<Status> = new Set<Status>(['waiting', 
  * other unfinished card is either scheduled the same way or waiting on other
  * cards. A gate the card_log does not attribute to a cap — the fan-out
  * cache-warming stagger stamps the same column — is scheduling, not a park, and
- * a run holding only those reads as a plain halt. Anything else — a scrap, a hold, work in
+ * a run holding only those reads as a plain halt. A run with a card that waits for a
+ * host lock is not parked either. Anything else — a scrap, a hold, work in
  * flight, a gate already in the past with the card still not dispatched — is a
  * failure or a stall, and must keep reading as a plain halt so the operator
  * looks at it rather than merely waiting. Waiting cards with NO parked card
@@ -115,7 +117,10 @@ export function getRunParkedRelease(db: ConduitDB, runId: string, now: number): 
   // otherwise. A run gated only by a stagger therefore reads as a plain halt,
   // so the operator still gets the stuck-card summary for whatever stopped it.
   const releaseAt = soonestRateLimitGate(db, runId, now);
-  return releaseAt === null ? null : { releaseAt };
+  if (releaseAt === null) return null;
+  // A card that waits for a host lock is gated for a second at a time (issue
+  // #230). Its lock can free at any moment, so the run must keep trying, not park.
+  return hostLockWaits(db, runId).length > 0 ? null : { releaseAt };
 }
 
 /**
