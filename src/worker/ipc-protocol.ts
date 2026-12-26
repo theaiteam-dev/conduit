@@ -368,8 +368,9 @@ function validateMarkDone(obj: Record<string, unknown>): ParseResult {
     if (what !== 'containment' && what !== 'worker') {
       return { ok: false, error: 'MARK_DONE: hold.what must be containment or worker' };
     }
-    if (typeof reason !== 'string' || reason === '' || reason.length > MAX_STDERR_TAIL) {
-      return { ok: false, error: `MARK_DONE: hold.reason must be a string of 1 to ${MAX_STDERR_TAIL} characters` };
+    // eslint-disable-next-line no-control-regex
+    if (typeof reason !== 'string' || reason === '' || reason.length > MAX_STDERR_TAIL || /[\x00-\x1f\x7f-\x9f]/.test(reason)) {
+      return { ok: false, error: `MARK_DONE: hold.reason must be one line of 1 to ${MAX_STDERR_TAIL} characters, with no control characters` };
     }
     const [unexpected] = Object.keys(rest);
     if (unexpected !== undefined) return { ok: false, error: `MARK_DONE: hold has unexpected field "${unexpected}"` };

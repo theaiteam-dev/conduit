@@ -193,6 +193,7 @@ describe('parseWorkerMessage — well-formed round-trips (AC2)', () => {
       { outcome: 'success', hold },
       { outcome: 'hold', hold: { ...hold, what: 'card' } },
       { outcome: 'hold', hold: { ...hold, reason: '' } },
+      { outcome: 'hold', hold: { ...hold, reason: 'first\nsecond' } },
       { outcome: 'hold', hold: { ...hold, reason: 'x'.repeat(MAX_STDERR_TAIL + 1) } },
       { outcome: 'hold', hold: { ...hold, bytes: 'x' } },
       { outcome: 'scrap' }, // A worker cannot scrap a card.

@@ -338,7 +338,9 @@ user or CI consumer actually sees, not internal implementation details.
   during the run (issue #244). The next station's command does not run, and its
   card is held there with the reason and no attempt spent, in a pooled worker
   and in the kernel. An effectful station leaves no pending intent. It needs
-  cgroup v2 and a user other than root, and is skipped without them.
+  cgroup v2 and a user other than root, and is skipped without them. With
+  `CONDUIT_REQUIRE_CGROUP_CONTAINMENT=1`, as in CI, it fails instead when it
+  cannot create a cgroup.
 - `scaffold.test.ts` — pins the plumbing in this file (test-script scoping,
   the required `blackbox` CI job's name and unfiltered trigger).
 
