@@ -1,0 +1,81 @@
+# A listener with a read-only root filesystem, limits, a health check, and no way
+# out except through a proxy with a domain allowlist. See README.md.
+#
+#   cp .env.example .env      # then fill it in
+#   docker compose up -d --build --wait
+#
+# Needs Docker 28 or later.
+name: conduit-example
+
+services:
+  listener:
+    image: ${CONDUIT_IMAGE:?set it in .env to an image pinned by digest}
+    command: [listen, --manifest, /flows/engine.yaml, --port, "8080", --bind, 0.0.0.0]
+    # No `ports:`. The proxy publishes the webhook port.
+    networks: [inside]
+    environment:
+      EXAMPLE_WEBHOOK_SECRET: ${EXAMPLE_WEBHOOK_SECRET:?set it in .env}
+      CONDUIT_API_KEY: ${CONDUIT_API_KEY:?set it in .env}
+      CONDUIT_BASE_URL: ${CONDUIT_BASE_URL:?set it in .env}
+      # A program that ignores these has no route out.
+      HTTPS_PROXY: http://proxy:3128
+      HTTP_PROXY: http://proxy:3128
+      NO_PROXY: localhost,127.0.0.1
+    volumes:
+      - state:/data
+      - project:/project
+      - ./flow:/flows:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 4g
+    memswap_limit: 4g       # the same as mem_limit: no swap
+    pids_limit: 512
+    healthcheck:
+      # Any other answer than 404 to a GET means the listener is not serving.
+      test: [CMD, bun, -e, "const r = await fetch('http://127.0.0.1:8080/'); process.exit(r.status === 404 ? 0 : 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+    stop_grace_period: 630s # flow/engine.yaml, shutdown_grace_seconds + 30
+    restart: unless-stopped
+    depends_on:
+      proxy: { condition: service_healthy }
+
+  proxy:
+    build: ./proxy
+    command: [/etc/squid/compose.conf]
+    networks: [inside, outside]
+    ports:
+      # Loopback only: put a reverse proxy that terminates TLS in front.
+      - "127.0.0.1:${WEBHOOK_PORT:-8080}:8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 64
+    healthcheck:
+      test: [CMD, nc, -z, 127.0.0.1, "3128"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
+    restart: unless-stopped
+
+networks:
+  # No route out, and with `isolated` no address of the host either.
+  inside:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  outside:
+
+volumes:
+  state:
+  project:

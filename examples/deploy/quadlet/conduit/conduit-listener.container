@@ -1,0 +1,58 @@
+# The listener, as a unit of the locked service user `conduit-svc`. See README.md.
+[Unit]
+Description=Conduit listener
+
+[Container]
+ContainerName=conduit-listener
+# Your image, pinned by digest. This one does not exist.
+Image=registry.example.com/conduit-listener@sha256:0000000000000000000000000000000000000000000000000000000000000000
+# nftables/conduit-egress.nft refuses a pull. README.md says how to load an image.
+Pull=never
+Exec=listen --manifest /flows/engine.yaml --port 8080 --bind 0.0.0.0
+
+# Loopback only: put a reverse proxy that terminates TLS in front.
+PublishPort=127.0.0.1:8080:8080
+# The proxy's port on the host's loopback is also 127.0.0.1:3128 in here.
+Network=pasta:-T,3128
+Environment=HTTPS_PROXY=http://127.0.0.1:3128
+Environment=HTTP_PROXY=http://127.0.0.1:3128
+Environment=NO_PROXY=localhost,127.0.0.1
+EnvironmentFile=/etc/conduit/listener.env
+
+Volume=conduit-state.volume:/data
+Volume=conduit-project.volume:/project
+Volume=/srv/conduit/flow:/flows:ro
+# Podman mounts a tmpfs at /tmp with this.
+ReadOnly=true
+DropCapability=all
+NoNewPrivileges=true
+
+# `--stop-timeout` is shutdown_grace_seconds + 30.
+PodmanArgs=--memory=4g --memory-swap=4g --pids-limit=512 --stop-timeout=630
+
+# Any other answer than 404 to a GET means the listener is not serving.
+HealthCmd=["bun","-e","const r = await fetch('http://127.0.0.1:8080/'); process.exit(r.status === 404 ? 0 : 1)"]
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=60s
+
+# For cgroup containment and `run_as`, which flows with harness stations should have
+# (docs/harness-containment.md, "Starting a container with conduit-entry"),
+# uncomment these. The container's root is `conduit-svc`, and only until
+# conduit-entry has become `conduit`.
+#User=root
+#AddCapability=CHOWN DAC_OVERRIDE SETGID SETPCAP SETUID
+#PodmanArgs=--entrypoint=conduit-entry --systemd=always --stop-signal=SIGTERM
+#HealthCmd=["setpriv","--reuid=conduit","--regid=conduit","--init-groups","--inh-caps=-all","--bounding-set=-all","--","bun","-e","const r = await fetch('http://127.0.0.1:8080/'); process.exit(r.status === 404 ? 0 : 1)"]
+
+[Service]
+# Do not start with the secret missing or left empty.
+ExecStartPre=/usr/bin/grep -Eq ^EXAMPLE_WEBHOOK_SECRET=.+ /etc/conduit/listener.env
+Restart=always
+RestartSec=5
+# Longer than --stop-timeout.
+TimeoutStopSec=660
+
+[Install]
+WantedBy=default.target

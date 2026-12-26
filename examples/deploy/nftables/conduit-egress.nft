@@ -1,0 +1,39 @@
+#!/usr/sbin/nft -f
+# Outgoing connections of the two service users, for the Quadlet deployment. A
+# program in the listener's container that ignores the proxy setting is stopped
+# here. Everything else on the host is unaffected.
+#
+# Name each user together with its range from /etc/subuid. With rootless Podman's
+# pasta network the connections belong to the user; with other networks they can
+# belong to an id in the range. A user that does not exist fails the load.
+define conduit = { conduit-svc, 100000-165535 }
+define proxy = { conduit-proxy, 165536-231071 }
+
+# Replace an earlier version of this table in one step.
+table inet conduit_egress
+delete table inet conduit_egress
+
+table inet conduit_egress {
+  chain output {
+    type filter hook output priority filter; policy accept;
+    meta skuid $conduit goto conduit
+    meta skuid $proxy goto proxy
+  }
+
+  # The proxy, and answers to connections others opened, such as webhooks.
+  chain conduit {
+    ct direction reply ct state established,related accept
+    ip daddr 127.0.0.1 tcp dport 3128 accept
+    counter reject with icmpx admin-prohibited
+  }
+
+  # Name lookups and HTTPS, but nothing on private networks except the lookups.
+  chain proxy {
+    ct direction reply ct state established,related accept
+    meta l4proto { tcp, udp } th dport 53 accept
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } counter reject with icmpx admin-prohibited
+    ip6 daddr { ::1, fc00::/7, fe80::/10 } counter reject with icmpx admin-prohibited
+    tcp dport 443 accept
+    counter reject with icmpx admin-prohibited
+  }
+}

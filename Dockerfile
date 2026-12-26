@@ -79,7 +79,9 @@ COPY . .
 # Create the /data mount point for conduit.sqlite (DEFAULT_STATE_DB in main.ts)
 # and grant write access to the non-root user so the state-db probe and
 # database-open succeed when a volume is mounted at runtime.
-RUN mkdir -p /data && chown conduit:conduit /data
+# /project is the same for a flow that is mounted read-only and writes to a volume
+# (examples/deploy): Docker gives a new volume the ownership of this directory.
+RUN mkdir -p /data /project && chown conduit:conduit /data /project
 
 # Set CONDUIT_PROJECT_ROOT to an empty string so the project-root-present probe
 # treats the engine image as a no-op (no flow baked in). Per-flow images override

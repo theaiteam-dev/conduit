@@ -30,6 +30,11 @@ account, an immutable filesystem, and an allowlisted network.**
 
 ## The rules
 
+[`examples/deploy/`](../examples/deploy/README.md) puts rules 1 to 6 and 9 into files: Quadlet
+units for rootless Podman, a Compose file, an egress proxy with its nftables rules, and the
+commands that create the service users. Start from those. The rules below say why each
+setting is there.
+
 ### 1. Run as a dedicated, locked service user — never your own account
 
 Create a system account used for nothing else: `nologin` shell, locked password, its own
@@ -81,12 +86,10 @@ Whatever executes must not be writable by the thing executing it. Two compliant 
 - **Baked-in** (`conduit build` per-flow images), run with a **read-only root
   filesystem**. A baked-in flow is not read-only by default: the generated Dockerfile
   copies it with `COPY --chown=conduit:conduit`, so the runtime user owns `/flow` and can
-  rewrite it in the container's writable layer. Start the container with `--read-only`
-  (Quadlet: `ReadOnly=true`). Podman then mounts a tmpfs at `/tmp` by default (leave
-  Quadlet's `ReadOnlyTmpfs=` at its default of `true`); under Docker, add `--tmpfs /tmp`
-  yourself. Without a writable `/tmp`, `claude-headless` config isolation fails with
-  `EROFS` when it creates its per-invocation config directory, and any station command
-  that uses `mktemp` fails.
+  rewrite it in the container's writable layer. Keep a tmpfs at `/tmp`, which Podman adds to
+  a read-only container by default and Docker does not. Without a writable `/tmp`,
+  `claude-headless` config isolation fails with `EROFS` when it creates its per-invocation
+  config directory, and any station command that uses `mktemp` fails.
 
 Either way, a compromised run cannot rewrite its own `flow.yaml`, prompts, or scripts to
 persist across the per-event fresh process. The **writable paths are the state volume**
@@ -98,10 +101,13 @@ Three constraints in the current engine affect this rule:
   `<project_root>/.conduit/runs/<run-id>/`, inside the flow directory. A read-only flow
   directory, mounted or baked in, therefore needs a writable volume mounted over
   `.conduit/runs` for each served flow, plus one for any other path the flow writes.
-  Station `command`/`args` resolve relative to that workspace, so the runs root cannot
-  simply be moved elsewhere
+  Station `command`/`args` resolve relative to that workspace, so a flow whose
+  commands name files relative to the flow directory cannot simply move its runs elsewhere
   ([#56](https://github.com/theaiteam-dev/conduit/issues/56),
-  [#54](https://github.com/theaiteam-dev/conduit/issues/54)).
+  [#54](https://github.com/theaiteam-dev/conduit/issues/54)). A flow
+  that names its scripts by absolute path can: the example flow is mounted read-only at
+  `/flows` and sets `project_root: ../project`, a volume at `/project`, which the engine
+  image has for this.
 - Under Docker, the `.conduit/runs` volume must be writable by the `conduit` user. If the
   directory does not exist in the image, Docker creates the mount point owned by root and
   every run fails with `EACCES: permission denied, mkdir '/flow/.conduit/runs/<run-id>'`.
@@ -183,7 +189,9 @@ The mount namespace hides the filesystem; it does nothing to stop a popped conta
 reaching the rest of your network. Add a host firewall rule (nftables or equivalent) that
 default-denies egress from the container network and allowlists only what the flow
 actually calls: the chat platform, the model endpoint, and — for the effectful container
-only — its target API. Lateral movement from a compromised flow should be a firewall drop,
+only — its target API. An allowlist of domains needs a proxy, and a proxy needs the rule,
+because a program can ignore the proxy setting.
+[`examples/deploy/`](../examples/deploy/README.md#the-egress-proxy) has both. Lateral movement from a compromised flow should be a firewall drop,
 not a discovery.
 
 ### 10. Name the residual risk

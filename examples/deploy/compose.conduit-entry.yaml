@@ -1,0 +1,13 @@
+# Adds cgroup containment and `run_as`, which flows with harness stations should
+# have (docs/harness-containment.md, "Starting a container with conduit-entry"):
+#
+#   docker compose -f compose.yaml -f compose.conduit-entry.yaml up -d --build --wait
+services:
+  listener:
+    entrypoint: [conduit-entry]
+    # Root only until conduit-entry has become `conduit`. These are what it needs.
+    user: root
+    cap_add: [CHOWN, DAC_OVERRIDE, SETGID, SETPCAP, SETUID]
+    security_opt: ["writable-cgroups=true"]
+    healthcheck:
+      test: [CMD, setpriv, --reuid=conduit, --regid=conduit, --init-groups, --inh-caps=-all, --bounding-set=-all, --, bun, -e, "const r = await fetch('http://127.0.0.1:8080/'); process.exit(r.status === 404 ? 0 : 1)"]

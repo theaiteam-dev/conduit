@@ -1,0 +1,3 @@
+# One domain per line. A leading dot also allows every subdomain. Replace the
+# example with the domains your flow calls, for example its model endpoint.
+api.example.com
