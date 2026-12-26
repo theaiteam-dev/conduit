@@ -25,7 +25,7 @@
  * the class — see the handoff. This test injects a fake adapter that sets those
  * codes, exercising the executor's classification.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { join } from 'node:path';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -274,18 +274,29 @@ describe('WI-566 — a persistent harness failure scraps with a distinct named r
   );
 
   it.each([
-    ['a list', '{"summary":"s","detail":[1]}', 'expected object but got array. Declare a list as type: array'],
-    ['null', '{"summary":"s","detail":null}', 'expected object but got null'],
-  ])('refuses %s for a field declared object, naming the field (issue #228)', async (_label, json, problem) => {
+    ['a list', '{"summary":"s","detail":[1]}', 'a list'],
+    ['null', '{"summary":"s","detail":null}', 'null'],
+    ['a string', '{"summary":"s","detail":"d"}', undefined],
+  ])('given %s for a field declared object, warns for a list and null and fails for the rest (issue #228)', async (_label, json, warned) => {
     db = openDb();
     const registry = createHarnessRegistry([makeScriptedHarness({ kind: 'write', json }).adapter]);
     const flow = writeHarnessFlow(projectDir, registry, { maxAttempts: 1 });
     flow.stations['coder']!.output_schema!.fields.push({ name: 'detail', type: 'object', required: false });
     seedCoderCard(db);
+    const err = spyOn(io, 'err');
 
-    await run(flow, registry);
-
-    expect(terminalReasons(db)).toEqual([`harness-output-invalid: station 'coder': Field "detail" has wrong type: ${problem}`]);
+    try {
+      await run(flow, registry);
+      const warnings = err.mock.calls.map(([line]) => line).filter((line) => line.startsWith('warning: station'));
+      expect(warnings).toEqual(warned === undefined ? [] : [
+        expect.stringContaining(`station 'coder' output_schema field 'detail' is declared type: object, and the answer has ${warned}.`),
+      ]);
+    } finally {
+      err.mockRestore();
+    }
+    expect(terminalReasons(db)).toEqual(warned !== undefined ? []
+      : [`harness-output-invalid: station 'coder': Field "detail" has wrong type: expected object but got string`]);
+    expect(coderCheckpoint(db) !== null).toBe(warned !== undefined);
   });
 
   it('names the exhausting failure class in the scrap reason, distinct from a transform model-incompatible scrap', async () => {

@@ -6,6 +6,8 @@
  *     `conduit journal inspect` name the field and the count. Once on a
  *     transform station and once on a harness station.
  *   - With two attempts, the corrected second answer reaches done.
+ *   - A list or null in a field declared `type: object` reaches done, with one
+ *     warning on stderr per station and field (deprecated until the next major).
  *   - `conduit explain` and `conduit run` refuse a rule that does not fit its
  *     type, naming the station and field, before any model call.
  *
@@ -19,6 +21,13 @@ const PROBLEM = 'Field "names" has 2 items, needs at least 3';
 const NAMES = "{ name: names, type: array, required: true, items: string, min_items: 3, unique: true }";
 const TOO_FEW = JSON.stringify({ names: ["Ada", "Bo"] });
 const ENOUGH = JSON.stringify({ names: ["Ada", "Bo", "Cy"] });
+
+const OBJECTS = "{ name: names, type: object, required: true }, { name: note, type: object }";
+const LIST_AND_NULL = JSON.stringify({ names: ["Ada", "Bo"], note: null });
+/** The field and the value of each `type: object` warning for station 'name'. */
+const objectWarnings = (stderr: string) =>
+  [...stderr.matchAll(/^warning: station 'name' output_schema field '(\w+)' is declared type: object, and the answer has (a list|null)\./gm)]
+    .map(([, field, got]) => `${field} ${got}`);
 
 const HARNESS_WORKER = "kind: harness, harness: claude-headless, tools: [Read, Write]";
 const flowYaml = (worker: string, attempts: number, field = NAMES) => `
@@ -86,6 +95,16 @@ describe("output_schema lists (#228)", () => {
       expect(inspect.stdout).toContain("entered_lane: name → scrap");
     }, TIMEOUT_MS);
 
+    test(`a ${kind} station whose object fields hold a list and null passes, with a warning for each`, async () => {
+      const flow = start(flowYaml(worker, 1, OBJECTS), [LIST_AND_NULL]);
+      const run = await flow.run();
+      expect(run.exitCode, run.stderr).toBe(0);
+      expect(await Bun.file(`${flow.projectRoot}/names.json`).json()).toEqual(JSON.parse(LIST_AND_NULL));
+      expect(objectWarnings(run.stderr)).toEqual(["names a list", "note null"]);
+      expect(run.stderr).toContain("Declare a list as type: array");
+      expect(run.stdout).not.toContain("declared type: object");
+    }, TIMEOUT_MS);
+
     test(`a ${kind} station retries and accepts the corrected answer`, async () => {
       const flow = start(flowYaml(worker, 2), [TOO_FEW, ENOUGH]);
       const run = await flow.run();
@@ -95,6 +114,18 @@ describe("output_schema lists (#228)", () => {
       else expect(flow.stubLog()).toHaveLength(2);
     }, TIMEOUT_MS);
   }
+
+  test("a station that answers again after a rejection does not repeat the warnings", async () => {
+    const yaml = flowYaml("kind: transform", 1, OBJECTS).replace("    next: done\n",
+      `    next: done
+    check: { critic: { model: critic, prompt_file: maker.md, prompt_version: "1" }, on_reject: name, rework_cap: 2 }
+`);
+    const flow = start(yaml, [LIST_AND_NULL, '{"verdict":"reject","findings":["again"]}', LIST_AND_NULL, '{"verdict":"pass","findings":[]}']);
+    const run = await flow.run();
+    expect(run.exitCode, run.stderr).toBe(0);
+    expect(calls).toBe(4);
+    expect(objectWarnings(run.stderr)).toEqual(["names a list", "note null"]);
+  }, TIMEOUT_MS);
 
   test("explain and run refuse a bad output_schema before any model call", async () => {
     const flow = start(
