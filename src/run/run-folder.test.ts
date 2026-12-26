@@ -8,6 +8,8 @@ import { cleanRunFolder, listRunFolders, openRunFolder, type FolderReport, type 
 import type { AnchoredDeps } from '../worker/anchored-fs';
 
 const describeLinux = process.platform === 'linux' ? describe : describe.skip;
+// Mounting needs root. scripts/run-as-container-test.sh runs this file with it.
+const itMount = process.env.CONDUIT_REQUIRE_MOUNT === '1' ? it : it.skip;
 const itNotRoot = process.getuid?.() === 0 ? it.skip : it;
 
 describeLinux('run folder removal (issue #222)', () => {
@@ -186,6 +188,29 @@ describeLinux('run folder removal (issue #222)', () => {
     chmodSync(join(run, 'locked'), 0o700);
     expect(report).toMatchObject({ removedFiles: 1, gone: false, left: { count: 1, samples: ['locked (EACCES)'] } });
     expect(existsSync(join(run, 'locked/x'))).toBe(true);
+  });
+
+  describe('mounts', () => {
+    const mounted: string[] = [];
+    const bind = (target: string): void => {
+      mkdirSync(target, { recursive: true });
+      // The same file system on both sides, so a device number would not tell them apart.
+      const done = Bun.spawnSync(['mount', '--bind', outside, target]);
+      if (done.exitCode !== 0) throw new Error(done.stderr.toString());
+      mounted.push(target);
+    };
+    afterEach(() => { for (const target of mounted.splice(0)) Bun.spawnSync(['umount', target]); });
+
+    itMount.each([true, false])('does not enter one inside the folder (dry run: %s)', (dryRun) => {
+      put(join(run, 'out.txt'));
+      bind(join(run, 'cache'));
+      expect(clean([], dryRun)).toMatchObject({ removedFiles: 1, gone: false, left: { count: 1, samples: ['cache (it is a mount)'] } });
+      intact();
+    });
+    itMount('refuses a run folder that is one', () => {
+      bind(run);
+      expect(openRunFolder(root, 'r1')).toEqual({ status: 'refused', reason: 'it is a mount' });
+    });
   });
 
   it('removes a file whose name is not valid UTF-8', () => {

@@ -290,7 +290,8 @@ export function cleanRunFolder(
 
   try {
     if (walk(folder.fd, '', false)) {
-      if (dryRun ? !mayRemoveFrom(folder.parentFd) : !stillInPlace(folder)) throw new Error(dryRun ? 'EACCES' : 'the folder was replaced');
+      if (!stillInPlace(folder)) throw new Error('the folder was replaced');
+      if (dryRun && !mayRemoveFrom(folder.parentFd)) throw new Error('EACCES');
       if (!dryRun) removeIn(folder.parentFd, folder.name, rmdirSync);
       report.gone = true;
     }

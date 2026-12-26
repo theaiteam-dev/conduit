@@ -810,9 +810,10 @@ at least one of the three limits.
 
 **When.** `conduit listen` runs one pass a day for each served flow with the block, in a
 child process. It takes no run slot and starts no run. `conduit runs prune <flow.yaml>`
-runs a pass by hand, `--dry-run` reports what a pass would do and changes nothing (it does
-run `confirm`, without a cgroup of its own), and `--json` prints [`conduit.runs-prune/v1`](docs/run-json.md#conduitruns-prunev1).
-One process at a time prunes a flow.
+runs a pass by hand, `--dry-run` reports what a pass would do now and changes no
+file or record, and `--json` prints [`conduit.runs-prune/v1`](docs/run-json.md#conduitruns-prunev1).
+One process at a time prunes a flow. A dry run does run `confirm`, without a cgroup of its
+own, so a `confirm` command should only look and answer.
 
 **Which runs.** A run is *completed* when it is recorded `done` with outcome `complete`.
 It is *failed* when it halted, scrapped its cards, never launched, or lost its driver, and

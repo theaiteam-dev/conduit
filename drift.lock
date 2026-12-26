@@ -248,7 +248,7 @@ sig = "108aa1c5b5cb05d2"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/run-folder.ts#cleanRunFolder"
-sig = "cf1de27f6afbaa99"
+sig = "44b2060ba2e0f4e4"
 
 [[bindings]]
 doc = "SPEC.md"

@@ -71,6 +71,8 @@ docker run --rm --privileged --cgroupns=private --user root --entrypoint /bin/sh
       [ "$entry" = /app/node_modules ] || cp -a "$entry" /tests/
     done
     ln -s /app/node_modules /tests/node_modules
+    # Removing run folders must not enter a mount (issue #222), and only root can make one.
+    (cd /tests && HOME=/root CONDUIT_REQUIRE_MOUNT=1 bun test src/run/run-folder.test.ts -t mount)
     cat >/app/src/cli/main.ts <<"MAIN"
 const tests = Bun.spawn([process.execPath, "scripts/test-parallel.ts", ...process.argv.slice(2)], {
   cwd: "/tests", stdio: ["inherit", "inherit", "inherit"],
