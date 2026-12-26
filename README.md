@@ -122,6 +122,7 @@ For the topology and a measured parallelism demonstration, see the
 [example guide](./examples/tiktok-parallel-ideas/README.md) and
 [concurrency write-up](./docs/concurrency-demo.md). For model-backed and Docker
 deployment paths, continue with the [installation guide](./docs/installation.md).
+To read runs from a program, see [Read a run as JSON](./docs/run-json.md).
 
 ## What Conduit Handles
 

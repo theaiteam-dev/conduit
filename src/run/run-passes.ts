@@ -16,7 +16,7 @@
  * per card, so a new pass card never replays or collides with an earlier pass's
  * state.
  */
-import type { ConduitDB } from '../persistence/db';
+import type { ConduitDB, SpanBudgetRow } from '../persistence/db';
 import {
   resolveTokenWeights,
   weightedUsageTokens,
@@ -93,9 +93,10 @@ export function remainingRunTokens(
 }
 
 /** A journal span's classes, with the adapter that billed it. */
-type LeafRow = ReturnType<ConduitDB['getSpanBudgetRows']>[number];
+type LeafRow = SpanBudgetRow;
 
-function rawTokens(row: LeafRow): number {
+/** Every token of a span, unweighted. */
+export function rawTokens(row: SpanBudgetRow): number {
   return row.inputTokens + row.outputTokens + row.cacheReadInputTokens + row.cacheCreationInputTokens;
 }
 
@@ -104,13 +105,15 @@ function rawTokens(row: LeafRow): number {
  * run's spans, recursively, so each row names the adapter that billed it. A
  * subflow span whose child run has no spans in the journal stays as it is
  * (its `subflow:` adapter is unknown, so it weighs 1 per class). When the
- * child's spans hold less than the subflow span recorded, the difference is
+ * child's spans hold fewer tokens or less cost than the subflow span recorded, the difference is
  * kept as a row of uncached input with no adapter, so it counts at 1 as the
  * executor's roll-up fold counted it (ADR-0014: tokens the data does not
- * account for count at 1).
+ * account for count at 1). That row keeps the subflow span's run, station and
+ * name, and the part of its cost the child's spans do not hold, so `run usage`
+ * (run/run-json.ts) can report where it came from.
  */
-function leafRows(
-  db: ConduitDB, runId: string, seen: ReadonlySet<string>,
+export function leafRows(
+  db: ConduitDB, runId: string, seen: ReadonlySet<string> = new Set([runId]),
   observeChild?: (child: string, rows: LeafRow[]) => void,
 ): LeafRow[] {
   const out: LeafRow[] = [];
@@ -120,10 +123,17 @@ function leafRows(
       const childRows = leafRows(db, child, new Set([...seen, child]));
       if (childRows.length > 0) {
         const uncovered = rawTokens(row) - childRows.reduce((n, r) => n + rawTokens(r), 0);
-        if (uncovered > 0) {
+        // Below a nano-dollar is rounding left by the subtraction.
+        const costGap = (row.costUsd ?? 0) - childRows.reduce((n, r) => n + (r.costUsd ?? 0), 0);
+        const uncoveredCost = costGap > 1e-9 ? costGap : 0;
+        if (uncovered > 0 || uncoveredCost > 0) {
           childRows.push({
-            adapter: null, childRunId: null, inputTokens: uncovered, outputTokens: 0,
-            cacheReadInputTokens: 0, cacheCreationInputTokens: 0, cacheSplit: false,
+            ...row,
+            adapter: null, childRunId: null, inputTokens: Math.max(uncovered, 0), outputTokens: 0,
+            cacheReadInputTokens: 0, cacheCreationInputTokens: 0, cacheSplit: false, cacheCreationReported: false,
+            // True for a cost with no tokens too: the zeros are the recorded figures.
+            hasUsage: true, usageUnknown: false, durationMs: null,
+            costUsd: uncoveredCost,
           });
         }
         observeChild?.(child, childRows);

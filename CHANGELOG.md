@@ -33,6 +33,14 @@ historical context, not public releases or public repository history.
 
 ### Added
 
+- Versioned JSON for programs that read a run
+  ([#216](https://github.com/theaiteam-dev/conduit/issues/216)): `conduit run
+  status --json`, `conduit run usage [--json]`, `conduit run export`, and
+  `--json` on `conduit run` and `conduit resume`. stdout holds one object, and
+  errors are objects with a `code`. The read commands open the databases
+  read-only and accept `--flow <flow id> --run-key <part>` in place of `--run`.
+  [`docs/run-json.md`](./docs/run-json.md) documents every field and the
+  versioning rule.
 - `output_schema` can describe lists: `type: array` with `items`, `min_items`,
   `max_items`, `unique` and `item_min_length`. String fields accept
   `min_length`. Transform stations, harness stations and `StructuredOutput` on
@@ -92,6 +100,9 @@ historical context, not public releases or public repository history.
   reached workers partway through the run. Workers now run the command from the
   flow loaded at run start and never open the file. `conduit resume` still
   loads the current file.
+- Output longer than a pipe's buffer (64 KiB on Linux) is no longer cut short
+  when the reader is slower than the command
+  ([#216](https://github.com/theaiteam-dev/conduit/issues/216)).
 
 ## [2.2.0] - 2026-12-25
 

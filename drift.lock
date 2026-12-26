@@ -33,12 +33,12 @@ sig = "f266c90d1416d66d"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/cli/main.ts#admitAppendPass"
-sig = "7ba2d03458815767"
+sig = "f809423f1f3dabd4"
 
 [[bindings]]
 doc = "SPEC.md"
 target = "src/cli/main.ts#cmdRun"
-sig = "e06759d2ed0298ce"
+sig = "b0afa8e74a68f0e3"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -288,7 +288,7 @@ sig = "10a931cd4d3ba8e7"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "d6981780f8291586"
+sig = "4b6fd19b0213387b"
 
 [[bindings]]
 doc = "docs/installation.md"
@@ -299,6 +299,46 @@ sig = "b9df1d46ce1ee043"
 doc = "docs/installation.md"
 target = "src/run/run-lock.ts#cgroupCleared"
 sig = "9905746d2215a32a"
+
+[[bindings]]
+doc = "docs/run-json.md"
+target = "src/cli/run-json-commands.ts#cmdRunRead"
+sig = "8155d3189b8cf888"
+
+[[bindings]]
+doc = "docs/run-json.md"
+target = "src/cli/run-json-commands.ts#driveWithJson"
+sig = "122212ab81800ff6"
+
+[[bindings]]
+doc = "docs/run-json.md"
+target = "src/cli/run-json-commands.ts#parseRunSelector"
+sig = "bbaf6602030cf163"
+
+[[bindings]]
+doc = "docs/run-json.md"
+target = "src/run/run-json.ts#JsonErrorCode"
+sig = "1bba40ee85758f7b"
+
+[[bindings]]
+doc = "docs/run-json.md"
+target = "src/run/run-json.ts#buildErrorJson"
+sig = "81d06b05636a48df"
+
+[[bindings]]
+doc = "docs/run-json.md"
+target = "src/run/run-json.ts#buildRunExport"
+sig = "69cbd3f502a1d858"
+
+[[bindings]]
+doc = "docs/run-json.md"
+target = "src/run/run-json.ts#buildRunStatus"
+sig = "fd5561fd2bccb1f2"
+
+[[bindings]]
+doc = "docs/run-json.md"
+target = "src/run/run-json.ts#buildRunUsage"
+sig = "d8f01832bca89229"
 
 [[bindings]]
 doc = "docs/single-host-concurrency.md"
