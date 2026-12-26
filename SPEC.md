@@ -1375,14 +1375,22 @@ A station marked `effectful: true` may have committed real-world side effects
 or detect. For these:
 
 - Before the side effect, write an **intent record** to the `outbox` table:
-  `(card, station, attempt, idempotency_key, intent, status=pending)`.
+  `(run, card, station, attempt, idempotency_key, intent, status=pending)`. The record
+  belongs to one run: another run in the same database with the same card, station and
+  attempt has its own, and neither reads the other's.
 - Perform the side effect using the `idempotency_key` (passed to the provider where
   supported).
 - On success, mark the outbox row `committed` and checkpoint.
 - On resume, **check the outbox before retrying**: a `pending` row means "the side
   effect may have happened" → reconcile against the provider (or escalate to `hold`),
   never blind-retry. This is what stops a crashed `assemble` from publishing duplicate
-  live ads.
+  live ads. The hold applies to a card that is still at that station and attempt. A card
+  that has finished or moved on is left where it is.
+- Versions before schema 21 stored a station's record without its run (issue #9). The
+  upgrade gives such a record to a run only when that run alone can have made it, and sets
+  every other one aside. An unfinished card that may still act on a record that was set
+  aside is noted in `outbox_unresolved`: when it reaches the station it is held with
+  `effect_unresolved`, and nothing is sent.
 
 > Distinguish **expensive-but-discardable** (regenerate an image — safe to re-run, just
 > costs money) from **irreversible** (publish, commit, send) — only the latter needs the
@@ -2058,7 +2066,8 @@ write-lock contention at batch scale (rev-1 M1).
 |---|---|
 | `cards` | `id, parent_id, lane, status, attempt, wave, owned_paths`, and the current stop cause (§3) |
 | `station_outputs` | checkpointed typed output per `(card, station, attempt)` + **binding stamp** (§5) |
-| `outbox` | effectful-side-effect intent log + idempotency keys (§5) |
+| `outbox` | effectful-side-effect intent log + idempotency keys, per run (§5). An empty run id marks a record from before schema 21 whose run is not known |
+| `outbox_unresolved` | the keys that a run may not act on, because the upgrade to schema 21 could not tell whose record it was (§5) |
 | `active_workers` | claimed slots, pooled worker identity (`pid`, `pid_start_time`) and **heartbeat lease** (`lease_until`) (§9, rev-1 H8) |
 | `runs` | per-run lease including clock and cgroup identity (`holder_clock`, `holder_cgroup`), workspace, flow version, status, outcome, halt cause, stop cause (§3), last sign of life of a driver (`last_active_at`) and automatic recovery state (`resume_attempts`, `resume_claim`, `resume_stopped`) |
 | `run_settings` | the setting values each pass started with, and their sources (§4) |

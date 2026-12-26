@@ -389,7 +389,7 @@ describe('runExecutor rank+HITL — HITL post is outbox-guarded and idempotent (
     seedCardAtRank(db, 'ready');
 
     // Pre-seed the outbox with the STABLE key as pending (delivered_at IS NULL).
-    writePendingIntent(db.getStateDb(), {
+    writePendingIntent(db.getStateDb(), { run: 'default',
       flow: 'rank-hitl',
       card: CARD_ID,
       station: RANK_STATION,
@@ -397,7 +397,7 @@ describe('runExecutor rank+HITL — HITL post is outbox-guarded and idempotent (
       idempotencyKey: STABLE_HITL_KEY,
       intent: { kind: 'rank_hitl', cardId: CARD_ID, stationId: RANK_STATION },
     });
-    expect(getIntentStatus(db.getStateDb(), STABLE_HITL_KEY)).toBe('pending'); // precondition
+    expect(getIntentStatus(db.getStateDb(), STABLE_HITL_KEY, 'default')).toBe('pending'); // precondition
 
     await run(buildRankFlow(projectDir, { hitlEnabled: true, noSelectionPolicy: 'scrap' }));
 

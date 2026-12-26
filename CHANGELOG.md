@@ -30,6 +30,11 @@ historical context, not public releases or public repository history.
 - An unknown `output_schema` type, such as `strng`, is now a load error
   (`INVALID_OUTPUT_SCHEMA`). Before, the flow loaded and the station refused
   every answer.
+- The state database moves to schema version 21, and the upgrade changes old
+  outbox records. Stop every process that uses the database first, and read the
+  [upgrade notes](./docs/installation.md#upgrading-to-schema-version-21): an
+  unfinished run can be held for a person where the old record does not say
+  whose effect it was, and a query lists the effects that were skipped.
 
 ### Security
 
@@ -268,6 +273,16 @@ historical context, not public releases or public repository history.
 
 ### Fixed
 
+- Two runs in one state database no longer share the outbox record of an
+  effectful station ([#9](https://github.com/theaiteam-dev/conduit/issues/9)).
+  When both had a card with the same id at the same station and attempt, as the
+  children of a fan-out often do, the second run skipped the command and
+  reported success, or was held at a transform or harness station. Starting a
+  deleted run again skipped its effects too. A question to a channel is recorded
+  under its run as well, and a changed input no longer drops the checkpoints of
+  the run `default`.
+- `conduit resume` no longer moves a card that has finished or moved on to
+  `hold` because of an outbox record that its earlier step left pending.
 - The check that a `worker.fallback` file is not the station's own output now
   uses the same project root as the run when `project_root` is an absolute path.
 - A `security.bash.allow` that is not a list is now the load error

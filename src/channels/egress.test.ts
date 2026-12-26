@@ -88,7 +88,7 @@ function recordingTransport() {
 describe('egressSend — outbox idempotency (AC5)', () => {
   it('writes a pending outbox row, posts, then marks the intent committed', async () => {
     const { posts, transport } = recordingTransport();
-    const result = await egressSend(db!, transport, {
+    const result = await egressSend(db!, transport, { runId: 'default',
       channel: '#content',
       text: 'delivery: final.zip',
       idempotencyKey: 'send-1',
@@ -96,16 +96,16 @@ describe('egressSend — outbox idempotency (AC5)', () => {
 
     expect(result.posted).toBe(true);
     expect(posts).toHaveLength(1);
-    expect(getIntentStatus(db!.getStateDb(), 'send-1')).toBe('committed');
+    expect(getIntentStatus(db!.getStateDb(), 'send-1', 'default')).toBe('committed');
   });
 
   it('does NOT re-post a send whose idempotency key is already committed (resume safety)', async () => {
     const { posts, transport } = recordingTransport();
-    await egressSend(db!, transport, { channel: '#content', text: 'delivery', idempotencyKey: 'send-1' });
+    await egressSend(db!, transport, { runId: 'default', channel: '#content', text: 'delivery', idempotencyKey: 'send-1' });
     expect(posts).toHaveLength(1);
 
     // Simulated resume: same key again must be a no-op delivery.
-    const second = await egressSend(db!, transport, { channel: '#content', text: 'delivery', idempotencyKey: 'send-1' });
+    const second = await egressSend(db!, transport, { runId: 'default', channel: '#content', text: 'delivery', idempotencyKey: 'send-1' });
     expect(second.posted).toBe(false);
     expect(posts).toHaveLength(1); // NOT posted twice
   });
@@ -120,7 +120,7 @@ describe('egressSend — crash-after-post-before-commit recovery (#2)', () => {
   function seedPendingIntent(key: string) {
     // Simulate the pre-crash state: the intent was written PENDING and the post
     // fired, but the process died before commit. delivered_at stays NULL.
-    writePendingIntent(db!.getStateDb(), {
+    writePendingIntent(db!.getStateDb(), { run: 'default',
       flow: 'egress',
       card: '#content',
       station: 'slack',
@@ -136,7 +136,7 @@ describe('egressSend — crash-after-post-before-commit recovery (#2)', () => {
 
     // Must NOT throw on the duplicate idempotency_key (the old code did a plain
     // INSERT against the UNIQUE column and wedged the card).
-    const result = await egressSend(db!, transport, {
+    const result = await egressSend(db!, transport, { runId: 'default',
       channel: '#content',
       text: 'delivery',
       idempotencyKey: 'send-crash',
@@ -147,7 +147,7 @@ describe('egressSend — crash-after-post-before-commit recovery (#2)', () => {
     expect(result.escalatedToHold).toBe(true);
     expect(posts).toHaveLength(0); // never blind re-posted
     // Still pending — NOT auto-committed, NOT blind-fired.
-    expect(getIntentStatus(db!.getStateDb(), 'send-crash')).toBe('pending');
+    expect(getIntentStatus(db!.getStateDb(), 'send-crash', 'default')).toBe('pending');
   });
 
   it('skips (no re-post) when a reconciler confirms the prior post already landed', async () => {
@@ -157,7 +157,7 @@ describe('egressSend — crash-after-post-before-commit recovery (#2)', () => {
     const result = await egressSend(
       db!,
       transport,
-      { channel: '#content', text: 'delivery', idempotencyKey: 'send-landed' },
+      { runId: 'default', channel: '#content', text: 'delivery', idempotencyKey: 'send-landed' },
       () => 'landed',
     );
 
@@ -172,13 +172,13 @@ describe('egressSend — crash-after-post-before-commit recovery (#2)', () => {
     const result = await egressSend(
       db!,
       transport,
-      { channel: '#content', text: 'delivery', idempotencyKey: 'send-missed' },
+      { runId: 'default', channel: '#content', text: 'delivery', idempotencyKey: 'send-missed' },
       () => 'not_landed',
     );
 
     expect(result.posted).toBe(true);
     expect(posts).toHaveLength(1); // posted once; the existing pending row was committed, not re-inserted
-    expect(getIntentStatus(db!.getStateDb(), 'send-missed')).toBe('committed');
+    expect(getIntentStatus(db!.getStateDb(), 'send-missed', 'default')).toBe('committed');
   });
 });
 
@@ -189,7 +189,7 @@ describe('egressSend — crash-after-post-before-commit recovery (#2)', () => {
 describe('status egress (AC2)', () => {
   it('mirrors a journal event to the configured Slack thread', async () => {
     const { posts, transport } = recordingTransport();
-    await egressSend(db!, transport, {
+    await egressSend(db!, transport, { runId: 'default',
       channel: '#content-status',
       text: 'STATUS card c1 lane=publish status=done_pending_ack',
       idempotencyKey: 'status-c1-1',
@@ -207,7 +207,7 @@ describe('status egress (AC2)', () => {
 describe('alert egress (AC6)', () => {
   it('delivers an andon/scrap notification to the configured channel', async () => {
     const { posts, transport } = recordingTransport();
-    await egressSend(db!, transport, {
+    await egressSend(db!, transport, { runId: 'default',
       channel: '#content-alerts',
       text: 'ALERT andon tripped: token budget overshoot 200000',
       idempotencyKey: 'alert-1',
@@ -227,7 +227,7 @@ describe('HITL hold + reply (AC3)', () => {
     db!.insertCard(makeCard({ id: 'c1', status: 'held', lane: 'select' }));
     const { posts, transport } = recordingTransport();
 
-    const { correlationId } = await postHitlHold(db!, transport, {
+    const { correlationId } = await postHitlHold(db!, transport, { runId: 'default',
       cardId: 'c1',
       channel: '#content-hitl',
       prompt: 'Pick the best variant: A, B, or C',
@@ -255,7 +255,7 @@ describe('HITL hold + reply (AC3)', () => {
   it('durably records the human selection on the card journal when the reply resumes the card', () => {
     db!.insertCard(makeCard({ id: 'c1', status: 'held', lane: 'select', attempt: 0 }));
     const { transport } = recordingTransport();
-    return postHitlHold(db!, transport, { cardId: 'c1', channel: '#h', prompt: 'pick' }).then(
+    return postHitlHold(db!, transport, { runId: 'default', cardId: 'c1', channel: '#h', prompt: 'pick' }).then(
       ({ correlationId }) => {
         applyHitlReply(db!, correlationId, 'variant-B');
 
@@ -291,7 +291,7 @@ describe('HITL reply — run-scoping (#1)', () => {
     db!.insertRun({ run_id: RUN_A, flow: 'f', input_fingerprint: 'fp', status: 'running' });
     db!.insertCard(makeCard({ run_id: RUN_A, id: 'c1', status: 'held', lane: 'select' }));
     const { transport } = recordingTransport();
-    const { correlationId } = await postHitlHold(db!, transport, {
+    const { correlationId } = await postHitlHold(db!, transport, { runId: 'default',
       cardId: 'c1',
       channel: '#h',
       prompt: 'pick',
@@ -310,7 +310,7 @@ describe('HITL reply — run-scoping (#1)', () => {
     db!.insertCard(makeCard({ run_id: RUN_A, id: 'c1', status: 'held', lane: 'select' }));
     db!.insertCard(makeCard({ run_id: DEFAULT_RUN_ID, id: 'c1', status: 'held', lane: 'select' }));
     const { transport } = recordingTransport();
-    const { correlationId } = await postHitlHold(db!, transport, {
+    const { correlationId } = await postHitlHold(db!, transport, { runId: 'default',
       cardId: 'c1',
       channel: '#h',
       prompt: 'pick',
@@ -329,7 +329,7 @@ describe('HITL reply — run-scoping (#1)', () => {
     db!.insertRun({ run_id: RUN_A, flow: 'f', input_fingerprint: 'fp', status: 'running' });
     db!.insertCard(makeCard({ run_id: RUN_A, id: 'c1', status: 'held', lane: 'select' }));
     const { transport } = recordingTransport();
-    const { correlationId } = await postHitlHold(db!, transport, {
+    const { correlationId } = await postHitlHold(db!, transport, { runId: 'default',
       cardId: 'c1',
       channel: '#h',
       prompt: 'pick',
@@ -348,7 +348,7 @@ describe('HITL reply — run-scoping (#1)', () => {
     db!.insertRun({ run_id: RUN_A, flow: 'f', input_fingerprint: 'fp', status: 'running' });
     db!.insertCard(makeCard({ run_id: DEFAULT_RUN_ID, id: 'c1', status: 'held', lane: 'select' }));
     const { transport } = recordingTransport();
-    const { correlationId } = await postHitlHold(db!, transport, {
+    const { correlationId } = await postHitlHold(db!, transport, { runId: 'default',
       cardId: 'c1',
       channel: '#h',
       prompt: 'pick',
@@ -370,7 +370,7 @@ describe('hold timeout (AC4 / FR-14)', () => {
   it('applies on_timeout=scrap without auto-picking any rank winner', async () => {
     db!.insertCard(makeCard({ id: 'c1', status: 'held', lane: 'select' }));
     const { transport } = recordingTransport();
-    const { correlationId } = await postHitlHold(db!, transport, { cardId: 'c1', channel: '#h', prompt: 'pick' });
+    const { correlationId } = await postHitlHold(db!, transport, { runId: 'default', cardId: 'c1', channel: '#h', prompt: 'pick' });
 
     const out = applyHoldTimeout(db!, correlationId, 'scrap');
 
@@ -384,7 +384,7 @@ describe('hold timeout (AC4 / FR-14)', () => {
   it('applies on_timeout=escalate (to hold) without auto-picking a winner', async () => {
     db!.insertCard(makeCard({ id: 'c1', status: 'held', lane: 'select' }));
     const { transport } = recordingTransport();
-    const { correlationId } = await postHitlHold(db!, transport, { cardId: 'c1', channel: '#h', prompt: 'pick' });
+    const { correlationId } = await postHitlHold(db!, transport, { runId: 'default', cardId: 'c1', channel: '#h', prompt: 'pick' });
 
     const out = applyHoldTimeout(db!, correlationId, 'escalate');
     expect(out.applied).toBe('escalate');
@@ -394,7 +394,7 @@ describe('hold timeout (AC4 / FR-14)', () => {
   it('applies on_timeout=proceed_with_findings and re-enqueues the card without auto-picking a winner', async () => {
     db!.insertCard(makeCard({ id: 'c1', status: 'held', lane: 'select' }));
     const { transport } = recordingTransport();
-    const { correlationId } = await postHitlHold(db!, transport, { cardId: 'c1', channel: '#h', prompt: 'pick' });
+    const { correlationId } = await postHitlHold(db!, transport, { runId: 'default', cardId: 'c1', channel: '#h', prompt: 'pick' });
 
     const out = applyHoldTimeout(db!, correlationId, 'proceed_with_findings');
 
@@ -439,7 +439,7 @@ describe('hold timeout (AC4 / FR-14)', () => {
     db!.insertCard(makeCard({ run_id: RUN_A, id: 'c1', status: 'held', lane: 'select' }));
     db!.insertCard(makeCard({ run_id: DEFAULT_RUN_ID, id: 'c1', status: 'held', lane: 'select' }));
     const { transport } = recordingTransport();
-    const { correlationId } = await postHitlHold(db!, transport, { cardId: 'c1', channel: '#h', prompt: 'pick' });
+    const { correlationId } = await postHitlHold(db!, transport, { runId: 'default', cardId: 'c1', channel: '#h', prompt: 'pick' });
 
     const out = applyHoldTimeout(db!, correlationId, 'scrap', RUN_A);
 

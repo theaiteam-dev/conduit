@@ -374,7 +374,7 @@ describe('effectful deterministic station behind a check: gate — skip-on-resum
     // Simulate a prior run that already fired + committed this exact intent
     // (mirrors effectful-outbox.test.ts Test 2's pre-seeding pattern).
     const key = idemKey('entry', 'work');
-    writePendingIntent(db.getStateDb(), {
+    writePendingIntent(db.getStateDb(), { run: 'default',
       flow: '1',
       card: 'entry',
       station: 'work',
@@ -382,7 +382,7 @@ describe('effectful deterministic station behind a check: gate — skip-on-resum
       idempotencyKey: key,
       intent: { kind: 'deterministic', station: 'work' },
     });
-    commitIntent(db.getStateDb(), key);
+    commitIntent(db.getStateDb(), key, 'default');
 
     const { adapter, criticCalls } = countingCriticAdapter({ rejectsBeforePass: 0 });
 
@@ -411,7 +411,7 @@ describe('effectful deterministic station behind a check: gate — skip-on-resum
     seedCard(db, 'entry', 'work');
 
     const key = idemKey('entry', 'work');
-    writePendingIntent(db.getStateDb(), {
+    writePendingIntent(db.getStateDb(), { run: 'default',
       flow: '1',
       card: 'entry',
       station: 'work',
@@ -419,7 +419,7 @@ describe('effectful deterministic station behind a check: gate — skip-on-resum
       idempotencyKey: key,
       intent: { kind: 'deterministic', station: 'work' },
     });
-    commitIntent(db.getStateDb(), key);
+    commitIntent(db.getStateDb(), key, 'default');
 
     // Reject once, then pass. `on_reject: work` is a self-loop back-edge.
     // Surprising finding: `advanceCard`'s rework branch (executor.ts,

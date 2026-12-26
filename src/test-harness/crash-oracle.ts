@@ -122,7 +122,7 @@ const FLOW_ID = 'reference-pipeline';
 const QUORUM_K = 2;
 
 // Checkpoint key for the plan gate station (used in after_pure_checkpoint)
-const PLAN_CKPT_KEY = {
+const PLAN_CKPT_KEY = { run: 'default',
   flow: FLOW_ID,
   card: 'parent',
   station: 'plan',
@@ -353,10 +353,10 @@ async function runPublish(
   ledger: EffectLedger,
 ): Promise<boolean> {
   const key = `publish:${childId}:0`;
-  if (getIntentStatus(db.getStateDb(), key) === 'committed') return false; // already done — no re-fire
+  if (getIntentStatus(db.getStateDb(), key, 'default') === 'committed') return false; // already done — no re-fire
 
-  if (getIntentStatus(db.getStateDb(), key) === 'none') {
-    writePendingIntent(db.getStateDb(), {
+  if (getIntentStatus(db.getStateDb(), key, 'default') === 'none') {
+    writePendingIntent(db.getStateDb(), { run: 'default',
       flow: FLOW_ID,
       card: childId,
       station: 'publish',
@@ -381,7 +381,7 @@ async function runPublish(
     db,
   });
 
-  commitIntent(db.getStateDb(), key);
+  commitIntent(db.getStateDb(), key, 'default');
   ledger.recordFire(key); // OBSERVED effect firing
   return true;
 }
@@ -416,8 +416,8 @@ async function deliver(
   transport: ReturnType<typeof makeTransport>,
   ledger: EffectLedger,
 ): Promise<void> {
-  const before = getIntentStatus(db.getStateDb(), 'delivery:parent:0');
-  const result = await egressSend(db, transport, {
+  const before = getIntentStatus(db.getStateDb(), 'delivery:parent:0', 'default');
+  const result = await egressSend(db, transport, { runId: 'default',
     channel: EGRESS_CHANNEL,
     text: 'DELIVERY: assembled artifact',
     idempotencyKey: 'delivery:parent:0',
@@ -726,7 +726,7 @@ async function crashAfterPendingOutbox(): Promise<OracleTrial> {
     // pending row directly (no commit, no recorded fire) and ALSO record that the
     // pre-crash post landed (so a real re-fire on resume would be a duplicate).
     const deliveryKey = 'delivery:parent:0';
-    writePendingIntent(stateDb, {
+    writePendingIntent(stateDb, { run: 'default',
       flow: FLOW_ID,
       card: 'parent',
       station: 'slack',
@@ -757,7 +757,7 @@ async function crashAfterPendingOutbox(): Promise<OracleTrial> {
       const result = await egressSend(
         db,
         transport,
-        {
+        { runId: 'default',
           channel: EGRESS_CHANNEL,
           text: 'DELIVERY: assembled artifact',
           idempotencyKey: deliveryKey,

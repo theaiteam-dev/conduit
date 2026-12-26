@@ -199,7 +199,7 @@ describe('conduit resume — reconcile (AC3)', () => {
     beginWork(db, 'c1', 'render', 1_000, 30); // lease_until = 1030
 
     // A completed, checkpointed station (matching stamp → should be reused, not re-billed).
-    const ckptKey: CheckpointKey = { flow: 'reference-branch-coverage', card: 'c0', station: 'draft', attempt: 0 };
+    const ckptKey: CheckpointKey = { run: 'default', flow: 'reference-branch-coverage', card: 'c0', station: 'draft', attempt: 0 };
     const stamp = computeBindingStamp({ modelId: 'gpt-4o-mini', promptTemplateVersion: 'v1', inputArtifactHashes: ['h'], flowVersion: 1 });
     writeCheckpoint(db.getStateDb(), ckptKey, {
       output: { payload: { ok: 1 }, findings_hash: 'fh', return_to: null, usage: { tokens: 5, cost: 0.001 } },
@@ -233,7 +233,7 @@ describe('conduit resume — reconcile (AC3)', () => {
     run_id: DEFAULT_RUN_ID, id: 'c1', parent_id: null, lane: 'render', status: 'working', attempt: 0, wave: 0, owned_paths: [], rework_count: 0 });
 
     // A pending effectful outbox intent — must NOT be fired/committed on resume.
-    writePendingIntent(db.getStateDb(), {
+    writePendingIntent(db.getStateDb(), { run: 'default',
       flow: 'reference-branch-coverage', card: 'c1', station: 'render', attempt: 0,
       idempotencyKey: 'reference:c1:render:0', intent: { kind: 'publish' },
     });
@@ -242,7 +242,7 @@ describe('conduit resume — reconcile (AC3)', () => {
 
     expect(code).toBe(0);
     // Pending outbox effect was NOT blind-retried (still pending, never committed).
-    expect(getIntentStatus(db.getStateDb(), 'reference:c1:render:0')).toBe('pending');
+    expect(getIntentStatus(db.getStateDb(), 'reference:c1:render:0', 'default')).toBe('pending');
     // The affected card was escalated to the hold lane (operator must reconcile).
     expect(db.getCard(DEFAULT_RUN_ID, 'c1')?.lane).toBe('hold');
     expect(db.getCard(DEFAULT_RUN_ID, 'c1')?.status).toBe('held');

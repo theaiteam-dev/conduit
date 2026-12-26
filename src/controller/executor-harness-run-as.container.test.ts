@@ -148,7 +148,7 @@ describeRunAs(`issue #181: run_as output collection through the executor${unavai
     await run(writeFlow(registry, user), registry);
     expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('done');
     // What was collected is what the child wrote, not just some valid output.
-    expect(readCheckpoint(db.getStateDb(), { flow: '1', card: 'entry', station: 'coder', attempt: 0 })?.output.payload).toEqual({ summary: 'from the child' });
+    expect(readCheckpoint(db.getStateDb(), { run: 'default', flow: '1', card: 'entry', station: 'coder', attempt: 0 })?.output.payload).toEqual({ summary: 'from the child' });
   });
 
   it("does not follow an output the child left as a link to a kernel-readable file: the output is missing, the card scraps", async () => {
@@ -250,7 +250,7 @@ echo "\${SERVICE_PID#pid-}"`],
       expect(pid).toMatch(/^\d+$/);
       expect(existsSync(`/proc/${pid}`)).toBe(false);
     }
-    const checkpoint = readCheckpoint(db.getStateDb(), { flow: '1', card: 'entry', station: 'coder', attempt: 0 });
+    const checkpoint = readCheckpoint(db.getStateDb(), { run: 'default', flow: '1', card: 'entry', station: 'coder', attempt: 0 });
     if (source === 'clean secondary') {
       expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('done');
       expect(checkpoint?.output.payload).toEqual({ summary: 'ok' });

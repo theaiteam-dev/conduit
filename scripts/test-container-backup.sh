@@ -177,9 +177,25 @@ docker stop -t 30 "$container" >/dev/null
 docker rm "$container" >/dev/null
 container=
 docker run --rm -i --user root -v "$data:/data" -v "$vault:/backup:ro" --entrypoint sh "$login" <"$scratch/restore.sh"
-docker run --rm -i -v "$data:/data" --entrypoint sh "$login" <"$scratch/effects.sh" >"$scratch/effects"
-grep -q ' after ' "$scratch/effects" || { cat "$scratch/effects" >&2; fail 'the effects query misses the run after the backup'; }
-if grep -q ' before ' "$scratch/effects"; then fail 'the effects query lists an effect that the backup knows'; fi
+# effects <what>: the query finds the run after the backup, and not the one before it.
+effects() {
+  docker run --rm -i -v "$data:/data" --entrypoint sh "$login" <"$scratch/effects.sh" >"$scratch/effects"
+  grep -q ' after ' "$scratch/effects" || { cat "$scratch/effects" >&2; fail "$1: the effects query misses the run after the backup"; }
+  if grep -q ' before ' "$scratch/effects"; then cat "$scratch/effects" >&2; fail "$1: the effects query lists an effect that the backup knows"; fi
+}
+sql() {
+  docker run --rm -v "$data:/data" --entrypoint bun "$login" -e '
+    const { Database } = require("bun:sqlite");
+    new Database(process.argv[1]).exec(process.argv[2]);' "$1" "$2"
+}
+effects 'after the restore'
+# Before schema 21 a station's rows were all stored under the default run (issue #9): in the
+# backup alone when the engine was upgraded after it, and otherwise in both databases.
+sql /data/conduit.sqlite 'UPDATE outbox SET run_id = "default"'
+effects 'a backup from before schema 21'
+sql /data/before-restore/conduit.sqlite 'UPDATE outbox SET run_id = "default"'
+effects 'databases from before schema 21'
+sql /data/conduit.sqlite 'UPDATE outbox SET run_id = "before"'
 
 start_listener
 expect 0 'run before: terminal (outcome=complete)' conduit run status --run before

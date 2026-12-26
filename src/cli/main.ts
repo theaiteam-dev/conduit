@@ -2688,7 +2688,8 @@ interface PendingOutboxRow {
  * each one to the operator and route the affected card to the `hold` lane so a
  * human can reconcile the external system. `reconcileOnResume` (with no
  * reconciler) is consulted to confirm the fail-closed `escalate_hold` verdict —
- * we never auto-commit or auto-fire here. Returns the number escalated.
+ * we never auto-commit or auto-fire here. A card that has finished or moved on
+ * is left alone. Returns the number escalated.
  */
 function escalatePendingOutboxIntents(db: ConduitDB, io: CliIO, runId: string): number {
   const stateDb = db.getStateDb();
@@ -2710,28 +2711,35 @@ function escalatePendingOutboxIntents(db: ConduitDB, io: CliIO, runId: string): 
   let count = 0;
   for (const row of rows) {
     // Fail-closed reconciliation — no reconciler → escalate_hold (never fire).
-    const decision = reconcileOnResume(stateDb, row.idempotency_key);
+    const decision = reconcileOnResume(stateDb, row.idempotency_key, runId);
     if (decision.action === 'skip') continue; // already landed/committed — nothing to do.
 
-    let cardId: string | null = null;
+    let action: { card?: unknown; station?: unknown; attempt?: unknown } = {};
     try {
-      const payload = JSON.parse(row.payload_json) as { card?: string };
-      cardId = typeof payload.card === 'string' ? payload.card : null;
+      action = JSON.parse(row.payload_json) as typeof action;
     } catch {
-      cardId = null;
+      // Reported below without a card.
+    }
+    const cardId = typeof action.card === 'string' ? action.card : null;
+    const intent = `resume: pending outbox intent '${row.idempotency_key}'` + (cardId ? ` (card ${cardId})` : '');
+
+    // An intent outlives its attempt when, for example, the wave budget scraps a
+    // card that was held over it. Such a card does no more work on it, so it
+    // stays where it is (issue #9).
+    const card = cardId === null ? null : db.getCard(runId, cardId);
+    const held = card !== null && card.lane === 'hold' && card.status === 'held';
+    if (card !== null && !held && (card.status === 'complete' || card.status === 'scrapped'
+      || card.lane !== action.station || card.attempt !== action.attempt)) {
+      io.err(`${intent} is of an earlier step: the card stays in '${card.lane}'`);
+      continue;
     }
 
-    io.err(
-      `resume: pending outbox intent '${row.idempotency_key}'` +
-        (cardId ? ` (card ${cardId})` : '') +
-        ` → ${decision.action}`,
-    );
+    io.err(`${intent} → ${decision.action}`);
 
     // Move the affected card to the `hold` lane so it is visible and stalls
     // safely rather than progressing on an unreconciled effect.
     // A card that is already held there keeps the cause it was held with.
-    const card = cardId === null ? null : db.getCard(runId, cardId);
-    if (card !== null && !(card.lane === 'hold' && card.status === 'held')) {
+    if (card !== null && !held) {
       const reason = `pending outbox intent '${row.idempotency_key}' was left by an earlier process: the effect may or may not have happened`;
       const cause = cardStop('effect_unresolved', { idempotency_key: row.idempotency_key }, reason);
       const entry = { runId, cardId: card.id, station: card.lane, attempt: card.attempt };

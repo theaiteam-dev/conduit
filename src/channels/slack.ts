@@ -89,6 +89,8 @@ export interface SlackTransport {
 
 /** A message to send via the egress channel. */
 export interface EgressMessage {
+  /** The run this message belongs to. Its outbox row is stored under it. */
+  runId: string;
   channel: string;
   text: string;
   /** Stable idempotency key — prevents double-send on resume. */
@@ -173,7 +175,7 @@ export async function egressSend(
 ): Promise<EgressResult> {
   const stateDb = db.getStateDb();
 
-  const status = getIntentStatus(stateDb, msg.idempotencyKey);
+  const status = getIntentStatus(stateDb, msg.idempotencyKey, msg.runId);
 
   // AC5 resume safety: skip if already delivered.
   if (status === 'committed') {
@@ -184,7 +186,7 @@ export async function egressSend(
   // intent already exists, so a plain INSERT would throw on the UNIQUE column.
   // Reconcile instead of blind re-posting (SPEC §5 C3 — never blind-retry).
   if (status === 'pending') {
-    const decision = reconcileOnResume(stateDb, msg.idempotencyKey, reconciler);
+    const decision = reconcileOnResume(stateDb, msg.idempotencyKey, msg.runId, reconciler);
 
     if (decision.action === 'skip') {
       // The effect already landed (confirmed or committed) — never re-post.
@@ -205,12 +207,13 @@ export async function egressSend(
       correlationId: msg.correlationId,
       threadTs: msg.threadTs,
     });
-    commitIntent(stateDb, msg.idempotencyKey);
+    commitIntent(stateDb, msg.idempotencyKey, msg.runId);
     return { posted: true, ts: refired.ts };
   }
 
   // status === 'none': first attempt — write the pending intent, then post.
   writePendingIntent(stateDb, {
+    run: msg.runId,
     flow: 'egress',
     card: msg.channel,
     station: 'slack',
@@ -226,7 +229,7 @@ export async function egressSend(
     threadTs: msg.threadTs,
   });
 
-  commitIntent(stateDb, msg.idempotencyKey);
+  commitIntent(stateDb, msg.idempotencyKey, msg.runId);
 
   return { posted: true, ts: postedMsg.ts };
 }
@@ -281,9 +284,9 @@ export async function egressSendFile(
      * key — same card/station/attempt/bytes, which recurs because card ids
      * repeat across runs (why run namespacing exists) — do NOT collide: run 2
      * would otherwise find run 1's committed intent and silently skip delivery
-     * (FR-5). Absent falls back to DEFAULT_RUN_ID for pre-namespacing callers.
+     * (FR-5).
      */
-    runId?: string;
+    runId: string;
     channel: string;
     filePath: string;
     /** Caller-composed prefix (run/card/station/attempt/file) — combined with a content fingerprint to form the idempotency key. */
@@ -322,7 +325,7 @@ export async function egressSendFile(
 
   // Scope every outbox operation to this run — the table is UNIQUE (run_id,
   // idempotency_key), so a run-scoped read/write cannot see or collide with a
-  // same-key row from another run (FR-5). Absent → DEFAULT_RUN_ID (back-compat).
+  // same-key row from another run (FR-5).
   const runId = req.runId;
 
   const stateDb = db.getStateDb();
@@ -416,12 +419,13 @@ export async function egressSendFile(
 export async function postHitlHold(
   db: ConduitDB,
   transport: SlackTransport,
-  req: { cardId: string; channel: string; prompt: string },
+  req: { runId: string; cardId: string; channel: string; prompt: string },
 ): Promise<{ correlationId: string }> {
   const nonce = crypto.randomUUID();
   const correlationId = `hitl::${req.cardId}::${nonce}`;
 
   await egressSend(db, transport, {
+    runId: req.runId,
     channel: req.channel,
     text: req.prompt,
     idempotencyKey: correlationId,

@@ -66,6 +66,8 @@ function seedStateRows(runId: string, tag: string): void {
      VALUES ($r, 'key-${tag}', '{}')`
   ).run({ $r: runId });
 
+  raw.prepare("INSERT INTO outbox_unresolved (run_id, idempotency_key) VALUES ($r, 'old-key')").run({ $r: runId });
+
   raw.prepare(
     `INSERT INTO active_workers (run_id, card_id, station, worker_id, lease_until)
      VALUES ($r, 'card-${tag}', 'brief', 'w-${tag}', 9999)`
@@ -145,6 +147,7 @@ function countStateRows(runId: string): Record<string, number> {
     cards: count('cards'),
     station_outputs: count('station_outputs'),
     outbox: count('outbox'),
+    outbox_unresolved: count('outbox_unresolved'),
     active_workers: count('active_workers'),
   };
 }
@@ -187,10 +190,12 @@ describe('WI-481 AC-1: deleteRun removes all rows for the given run_id', () => {
     expect(countStateRows('run-del').station_outputs).toBe(0);
   });
 
-  it('removes all outbox rows for the run', () => {
+  it('removes all outbox rows and v21 notes of the run, and of no other', () => {
     seedStateRows('run-del', 'A');
+    seedStateRows('run-keep', 'A');
     db.deleteRun('run-del');
-    expect(countStateRows('run-del').outbox).toBe(0);
+    expect(countStateRows('run-del')).toMatchObject({ outbox: 0, outbox_unresolved: 0 });
+    expect(countStateRows('run-keep')).toMatchObject({ outbox: 1, outbox_unresolved: 1 });
   });
 
   it('removes all active_workers rows for the run', () => {
