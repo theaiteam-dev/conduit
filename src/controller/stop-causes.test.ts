@@ -469,7 +469,7 @@ describe('every card stop code is reached through runExecutor and read back', ()
 // ---------------------------------------------------------------------------
 
 /** A pool whose worker answers each START_WORK with the next failure, then success. */
-function fakePool(failures: Array<{ exitCode: number; timedOut?: boolean }>): Partial<RunEngineArgs> {
+function fakePool(failures: Array<'refused' | { exitCode: number; timedOut?: boolean }>): Partial<RunEngineArgs> {
   let handler: (msg: WorkerMessage) => void = () => {};
   let n = 0;
   return {
@@ -482,12 +482,21 @@ function fakePool(failures: Array<{ exitCode: number; timedOut?: boolean }>): Pa
         const failure = failures[n++];
         queueMicrotask(() => handler({
           type: 'MARK_DONE', cardId: msg.cardId, station: msg.station, attempt: msg.attempt,
-          ...(failure === undefined ? { outcome: 'success' } : { outcome: 'failed', failure: { stderrTail: '', ...failure } }),
+          ...(failure === undefined ? { outcome: 'success' } : failure === 'refused' ? { outcome: 'scrap' } : { outcome: 'failed', failure: { stderrTail: '', ...failure } }),
         } as WorkerMessage));
       },
     }),
   };
 }
+
+it('a pooled worker that refuses to run outside the engine’s cgroup is setup_failed (issue #244)', async () => {
+  seed('work');
+  await drive({ stations: deterministic('true') }, fakePool(['refused']));
+  expect(recorded()).toEqual({
+    code: 'setup_failed', detail: { what: 'worker' }, message: expect.stringContaining("could not use the engine's cgroup"),
+  });
+  expect(db.getCard(RUN, CARD)?.lane).toBe('scrap');
+});
 
 describe('deterministic failures tell a timeout from an exit (issue #208)', () => {
   // A pooled worker reports what runDeterministic told it. The same command

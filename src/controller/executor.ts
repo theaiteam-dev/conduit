@@ -864,11 +864,11 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
               }
             }
           } else {
-            // Direct 'scrap' signal from the worker: it started but could not run the
-            // station (it could not load the flow, or the station is not one it runs).
-            const reason = `worker outcome: ${msg.outcome}`;
-            scrapCardDirect(stateDb, db, msg.cardId, msg.station, card, reason,
-              cardStop('setup_failed', { what: 'worker' }, reason), runId);
+            // Direct 'scrap' signal from the worker, which sends it only when it
+            // cannot use the kernel's cgroup and so ran nothing (issue #244).
+            scrapCardDirect(stateDb, db, msg.cardId, msg.station, card, `worker outcome: ${msg.outcome}`,
+              cardStop('setup_failed', { what: 'worker' },
+                `the worker of station '${msg.station}' could not use the engine's cgroup, so it did not run the command`), runId);
           }
           workerHandles.delete(slotKey(msg.cardId, msg.station));
           lastLaneChangeAt = handlerNow;
