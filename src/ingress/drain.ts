@@ -5,6 +5,7 @@
  */
 import type { ConduitDB } from '../persistence/db';
 import { deriveSubflowRunId } from '../run/run-id';
+import { hostLockWaits } from '../run/host-lock-waits';
 import { getRunParkedRelease } from '../run/run-state';
 import type { RunSlots } from './run-slots';
 
@@ -14,11 +15,11 @@ export interface LiveRun {
   flow: string;
   /** Stations with a card at work now. Empty while the run starts or ends, or between stations. */
   stations: string[];
-  /** Everything left in the run waits on a provider rate limit, so ending it loses no work. */
+  /** Everything left in the run waits on a provider rate limit or a host lock, so ending it loses no work. */
   waiting: boolean;
 }
 
-type OpenCard = { status: string; lane: string; attempt: number; release_at: number | null };
+type OpenCard = { id: string; status: string; lane: string; attempt: number; release_at: number | null };
 
 /** The run a subflow station's card is waiting for: the latest attempt that was started. */
 function subflowChild(db: ConduitDB, runId: string, card: OpenCard): string | null {
@@ -45,21 +46,25 @@ function hasCardAboutToRun(db: ConduitDB, runId: string): boolean {
 }
 
 /**
- * Is every unfinished card behind a rate limit's `release_at`, or dependent on
- * one that is? A card at a subflow station is `working` while its child run
- * waits, so it is judged by that child, and the executor starts no other card
- * until the child ends. A run with no card at work and no rate limit is starting,
- * finishing or between ticks, so it is not waiting. A held card is not counted as waiting:
- * recovery does not resume an interrupted run that has one.
+ * Is every unfinished card behind a rate limit's `release_at` or waiting for a
+ * host lock (issue #230), or dependent on one that is? A card at a subflow
+ * station is `working` while its child run waits, so it is judged by that child,
+ * and the executor starts no other card until the child ends. A run with no card
+ * at work, no rate limit and no lock wait is starting, finishing or between
+ * ticks, so it is not waiting. A held card is not counted as waiting: recovery
+ * does not resume an interrupted run that has one.
  */
 export function isOnlyWaiting(db: ConduitDB, runId: string, now: number): boolean {
   if (getRunParkedRelease(db, runId, now) !== null) return !hasCardAboutToRun(db, runId);
   const open = db.getStateDb()
-    .query("SELECT status, lane, attempt, release_at FROM cards WHERE run_id = ? AND lane != 'done'")
+    .query("SELECT id, status, lane, attempt, release_at FROM cards WHERE run_id = ? AND lane != 'done'")
     .all(runId) as OpenCard[];
   const working = open.filter((card) => card.status === 'working');
-  return working.length > 0 && open.every((card) => {
+  const locked = new Set(hostLockWaits(db, runId).map((wait) => wait.cardId));
+  if (working.length === 0 && (locked.size === 0 || hasCardAboutToRun(db, runId))) return false;
+  return open.every((card) => {
     if (card.status === 'waiting' || card.status === 'awaiting_children') return true;
+    if (locked.has(card.id)) return true;
     if (card.status === 'ready') return card.release_at !== null && card.release_at > now;
     if (card.status !== 'working') return false;
     const child = subflowChild(db, runId, card);
@@ -110,9 +115,9 @@ const POLL_MS = 250;
 const REPORT_MS = 60_000;
 
 /**
- * Wait until no live run has work to lose. `drained`: only rate-limited runs,
- * or none, are left. `timeout`: the grace is over. `interrupted`: a second
- * signal arrived.
+ * Wait until no live run has work to lose. `drained`: only runs that wait on a
+ * rate limit or a host lock, or none, are left. `timeout`: the grace is over.
+ * `interrupted`: a second signal arrived.
  */
 export async function drainRuns(options: DrainOptions): Promise<'drained' | 'timeout' | 'interrupted'> {
   const { graceSeconds, liveRuns, log, interrupted, now = () => performance.now(), sleep = Bun.sleep } = options;
@@ -124,7 +129,7 @@ export async function drainRuns(options: DrainOptions): Promise<'drained' | 'tim
     const working = live.filter((run) => !run.waiting);
     if (working.length === 0) {
       for (const run of live) {
-        log(`conduit listen: not waiting for ${describe(run)}: it only waits on a rate limit and resumes after the restart`);
+        log(`conduit listen: not waiting for ${describe(run)}: it only waits on a rate limit or a host lock and resumes after the restart`);
       }
       return 'drained';
     }

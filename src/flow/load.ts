@@ -164,6 +164,8 @@ interface RawWorker {
    * validated in collectErrors (the value, the kind, the platform).
    */
   switch_caps?: unknown;
+  /** Issue #230. Untrusted: validated by validateHostLock in collectErrors. */
+  host_lock?: { name?: unknown; wait_seconds?: unknown };
   /** Child flow.yaml path for a `kind: subflow` station (the original multi-flow engine work). */
   flow?: string;
   /**
@@ -388,6 +390,7 @@ export const FLOW_KEYS = {
         },
       },
       uses: true, harness: true, agent: true, run_as: true, service: true, switch_caps: true,
+      host_lock: { name: true, wait_seconds: true },
       flow: true, session: { key: true }, tools: true, unrestricted_tools: true,
     },
     check: {
@@ -565,6 +568,8 @@ function buildStationConfig(
   if (typeof w?.run_as === 'string') config.run_as = w.run_as;
   // Issue #191: collectErrors has already rejected any value but `keep`, on any station but a deterministic one.
   if (w?.switch_caps === SWITCH_CAPS_KEEP) config.switch_caps = SWITCH_CAPS_KEEP;
+  // Issue #230: validateHostLock has already rejected every malformed shape.
+  if (w?.host_lock !== undefined) config.host_lock = w.host_lock as StationConfig['host_lock'];
   // The original multi-flow engine work: lift the subflow child-flow reference, resolved to an absolute
   // path against the parent flow's directory (mirrors prompt_file resolution).
   if (w?.flow !== undefined) config.flow = isAbsolute(w.flow) ? w.flow : resolve(flowDir, w.flow);
@@ -2161,6 +2166,11 @@ function collectErrors(
     }
   }
 
+  // ── Issue #230: worker.host_lock ──
+  for (const station of stations) {
+    if (station.worker?.host_lock !== undefined) errors.push(...validateHostLock(station));
+  }
+
   // ── Issue #28: named-agent validation (worker.agent, check.critic.agent) ──
   // An agent only means something to a harness adapter that passes it on
   // (`--agent`), so it is rejected anywhere it would be dropped. With a
@@ -2669,6 +2679,37 @@ function copySkipWhen(raw: SkipWhenConfig): SkipWhenConfig {
   return raw.source === 'seed'
     ? { source: 'seed', field: raw.field, equals: raw.equals }
     : { source: 'output', station: raw.station, field: raw.field, equals: raw.equals };
+}
+
+/**
+ * `worker.host_lock` (issue #230): a lock name, which becomes a file name under
+ * CONDUIT_HOST_LOCK_DIR, and an optional limit on the wait. Only a deterministic
+ * station that runs its command can hold one.
+ */
+function validateHostLock(station: RawStation): FlowValidationError[] {
+  const bad = (why: string): FlowValidationError[] => [
+    { code: 'INVALID_HOST_LOCK', message: `Station '${station.id}' has invalid worker.host_lock: ${why}` },
+  ];
+  const lock = station.worker?.host_lock;
+  const kind = resolveStationKind(station);
+  if (kind !== 'deterministic' || station.check?.kind === 'rank') {
+    return [{
+      code: 'HOST_LOCK_REQUIRES_DETERMINISTIC',
+      message:
+        `Station '${station.id}' sets worker.host_lock but is a ` +
+        `${station.check?.kind === 'rank' ? 'rank' : String(kind ?? station.worker?.kind)} station. ` +
+        `Only a deterministic station that runs its command can hold a host lock`,
+    }];
+  }
+  if (lock === null || typeof lock !== 'object' || Array.isArray(lock)) return bad('expected { name, wait_seconds }');
+  const { name, wait_seconds: wait } = lock;
+  if (typeof name !== 'string' || !/^[a-z0-9-]{1,64}$/.test(name)) {
+    return bad(`name '${String(name)}' must be 1 to 64 lowercase letters, digits and '-'`);
+  }
+  if (wait !== undefined && !(Number.isSafeInteger(wait) && (wait as number) > 0)) {
+    return bad(`wait_seconds '${String(wait)}' must be a whole number above 0`);
+  }
+  return [];
 }
 
 /**

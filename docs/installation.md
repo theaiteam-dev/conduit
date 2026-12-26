@@ -418,6 +418,7 @@ These probes run whether or not a flow argument is given:
 | `model-endpoint-reachable` | HTTP HEAD/GET to `${CONDUIT_BASE_URL}/models` succeeds; FAIL names the configured endpoint |
 | `run-as` | Listed only when a station sets `worker.run_as`: the same checks as the base `run-as` probe, for each login the flow names |
 | `switch-caps` | Listed only when a deterministic station sets `worker.switch_caps: keep`. The kernel runs on Linux and holds `CAP_SETUID` and `CAP_SETGID` in its permitted and inheritable sets, and a child started with them raised holds both in its ambient set. FAIL names the stations and what is missing; those stations would hold their cards. Without cgroup containment the probe stays ok and adds a notice that a descendant a station started as another user outlives its timeout. See [A deterministic station that switches users itself](harness-containment.md#a-deterministic-station-that-switches-users-itself-switch_caps) |
+| `host-lock` | Listed only when a station sets `worker.host_lock`. The platform is Linux and `CONDUIT_HOST_LOCK_DIR` names a writable folder; the line shows it. FAIL names the reason and the stations, and `conduit run` and `conduit resume` refuse to start the flow. See [One heavy command at a time on a host](single-host-concurrency.md#one-heavy-command-at-a-time-on-a-host) |
 | `harness '<adapter>' (station '<id>')` | One line per harness the flow uses: a `kind: harness` maker, and a `check.critic.harness` gate critic on a station of any kind, marked `(station '<id>' critic)`. The adapter's binary is present and executable; FAIL names the probed path. See [Verifying with `conduit doctor`](harness-adapter-registration.md#verifying-with-conduit-doctor) |
 
 ### Example: passing run (no flow arg)
@@ -794,6 +795,7 @@ show but the journal does not record); `src/watch/schema-gaps.ts` lists them all
 | `CONDUIT_VISION_UNSUPPORTED_ERROR_CODES` | No | Comma-separated local gateway error codes/types that should be treated as unsupported image input for multimodal calls; see [`local-openai-vlms.md`](./local-openai-vlms.md) |
 | `CONDUIT_SLACK_SIGNING_SECRET` | Only for Slack ingress | Slack signing secret for webhook verification |
 | `CONDUIT_STATE_DB` | No | Override the default state DB path (`/data/conduit.sqlite`) |
+| `CONDUIT_HOST_LOCK_DIR` | Only for a flow with `worker.host_lock` | Absolute path of a writable folder that holds the lock files. Containers share a lock by mounting the same host folder; see [One heavy command at a time on a host](single-host-concurrency.md#one-heavy-command-at-a-time-on-a-host) |
 | `HTTPS_PROXY` / `HTTP_PROXY` | No | Route outbound traffic through an egress proxy. Honoured by model/API calls **and** by the Slack Socket Mode connection. |
 | `NO_PROXY` | No | Comma-separated hosts to reach directly. Matches an exact host, a domain suffix (`.slack.com`), or `*` for everything; an entry may pin a port (`slack.com:443`). |
 

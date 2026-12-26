@@ -216,9 +216,13 @@ After the first SIGTERM or SIGINT the listener:
    launches the events and resumes the answered runs.
 3. **Waits for its live runs**, up to the limit. At the start and once a minute it logs
    each run's id, flow and running stations.
-4. **Does not wait for a run that only waits on a rate limit.** When every unfinished card
-   is behind a provider's limit, or depends on one that is, the run has no work to lose.
-   The listener ends it, and the next start resumes it once the limit has passed.
+4. **Does not wait for a run that only waits on a rate limit or a host lock.** When every
+   unfinished card is behind a provider's limit, waits for a
+   [host lock](./single-host-concurrency.md#one-heavy-command-at-a-time-on-a-host), or
+   depends on a card that does, the run has no work to lose. The listener ends it, and the
+   next start resumes it. The wait for a host lock, and its `wait_seconds`, start again. Each
+   such restart counts as an interrupted resume, and three without progress stop the
+   automatic recovery, as in [Crash recovery](#crash-recovery).
 5. **Exits 0** when there is nothing left to wait for. When time runs out it lists the
    runs still going, ends them and exits 0. It gives them up to 5 seconds to stop their
    commands, and logs any run that has not exited by then. The next start resumes them, subject to the checks in

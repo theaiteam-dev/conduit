@@ -33,6 +33,16 @@ historical context, not public releases or public repository history.
 
 ### Added
 
+- `worker.host_lock` on a deterministic station
+  ([#230](https://github.com/theaiteam-dev/conduit/issues/230)): a named lock
+  that one command on the host holds at a time, across flows, state databases
+  and containers, and together with `/usr/bin/flock`. A waiting card uses no
+  worker slot, no attempt and none of its command's timeout. `wait_seconds`
+  limits the wait and then holds the card with the new cause
+  `host_lock_timeout`. `conduit run status` lists the waiting cards
+  (`host_lock_waits` in the JSON). The flow needs `CONDUIT_HOST_LOCK_DIR` and
+  refuses to start without it. See [One heavy command at a time on a
+  host](./docs/single-host-concurrency.md#one-heavy-command-at-a-time-on-a-host).
 - `shutdown_grace_seconds` in the engine manifest
   ([#223](https://github.com/theaiteam-dev/conduit/issues/223)): on SIGTERM or
   SIGINT, `conduit listen` starts nothing new, keeps accepting events for the
@@ -124,6 +134,9 @@ historical context, not public releases or public repository history.
 
 ### Fixed
 
+- A deterministic command that ran longer than `no_progress_minutes` at
+  `--concurrency 1` no longer makes the run stop as `stalled` when the next
+  station is due (#230).
 - A deterministic station whose command cannot run in the engine's cgroup now
   holds its card with the reason and spends no attempt
   ([#244](https://github.com/theaiteam-dev/conduit/issues/244)). This happens

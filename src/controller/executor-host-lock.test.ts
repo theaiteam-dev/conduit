@@ -1,0 +1,173 @@
+/**
+ * Issue #230: how `runExecutor` waits for a station's host lock. The clock is
+ * virtual and moves only when the loop sleeps, so a wait of an hour takes no
+ * time. Two real `conduit run` processes are in blackbox/host-lock.test.ts.
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { closeSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { RunEngineArgs, SpawnWorkerArgs } from '../cli/main';
+import { loadFlow } from '../flow/load';
+import { openConduitDB, type ConduitDB } from '../persistence/db';
+import { hostLockWaits } from '../run/host-lock-waits';
+import { tryHostLock } from '../worker/host-lock';
+import { runExecutor } from './executor';
+
+const RUN = 'r';
+let dir: string;
+let db: ConduitDB;
+let other: number | null;
+let at: number;
+const savedDir = process.env.CONDUIT_HOST_LOCK_DIR;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'conduit-executor-host-lock-'));
+  db = openConduitDB({ stateDbPath: ':memory:', journalDbPath: ':memory:' });
+  process.env.CONDUIT_HOST_LOCK_DIR = dir;
+  writeFileSync(join(dir, 'ran.sh'), 'touch ran\n');
+  other = null;
+  at = 1000;
+});
+afterEach(() => {
+  releaseOther();
+  db.close();
+  if (savedDir === undefined) delete process.env.CONDUIT_HOST_LOCK_DIR;
+  else process.env.CONDUIT_HOST_LOCK_DIR = savedDir;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const holdElsewhere = () => { other = tryHostLock('gpu'); };
+const releaseOther = () => { if (other !== null) closeSync(other); other = null; };
+const free = () => {
+  const fd = tryHostLock('gpu');
+  if (fd !== null) closeSync(fd);
+  return fd !== null;
+};
+const card = (id: string) => db.getCard(RUN, id)!;
+const seed = (id: string, lane: string) =>
+  db.insertCard({ run_id: RUN, id, parent_id: null, lane, status: 'ready', attempt: 0, wave: 0, owned_paths: [], rework_count: 0 });
+const locked = (args: string[]) =>
+  `  - { id: render, wip: 5, worker: { kind: deterministic, command: sh, args: ${JSON.stringify(args)}, host_lock: { name: gpu } }, next: done }\n`;
+const OTHER = '  - { id: other, worker: { kind: deterministic, command: touch, args: [other-ran] }, next: done }\n';
+
+async function drive(stations: string, options: { liveness?: number; onSleep?: () => void } & Partial<RunEngineArgs> = {}) {
+  const { liveness = 1, onSleep, ...over } = options;
+  writeFileSync(join(dir, 'flow.yaml'), `
+flow: f
+project_root: .
+flow_version: 1
+budgets:
+  run: { wall_clock_minutes: 600, max_tokens: 1000 }
+  per_card: { max_execution_attempts: 1 }
+  liveness: { no_progress_minutes: ${liveness} }
+terminal_lanes: [done, scrap, hold]
+security: { bash: { allow: [sh, "true", touch] } }
+stations:
+${stations}`);
+  const loaded = loadFlow(join(dir, 'flow.yaml'));
+  if (!loaded.ok) throw new Error(JSON.stringify(loaded.errors));
+  return runExecutor({
+    db, flow: loaded.flow, projectRoot: dir, runId: RUN, io: { out: () => {}, err: () => {} },
+    adapter: { call: async () => { throw new Error('no model call expected'); } },
+    now: () => at, sleep: async (ms) => { at += ms / 1000; onSleep?.(); },
+    ...over,
+  });
+}
+const spans = (name: string) => db.getJournalSpansForRun(RUN).filter((s) => s.name === name).map((s) => s.attributes);
+
+describe('waiting for a host lock', () => {
+  it('is not a stall, keeps the card ready with no attempt spent, and lets other cards run', async () => {
+    seed('a', 'render');
+    seed('b', 'other');
+    holdElsewhere();
+    let seen: unknown;
+    const stop = await drive(locked(['ran.sh']) + OTHER, {
+      onSleep: () => {
+        // Ten times no_progress_minutes.
+        if (at < 1600) return;
+        seen ??= {
+          card: { status: card('a').status, lane: card('a').lane, attempt: card('a').attempt },
+          waits: hostLockWaits(db, RUN),
+          otherDone: card('b').lane,
+          ran: existsSync(join(dir, 'ran')),
+        };
+        releaseOther();
+      },
+    });
+    expect(stop).toBeNull();
+    expect(seen).toEqual({
+      card: { status: 'ready', lane: 'render', attempt: 0 },
+      waits: [{ cardId: 'a', station: 'render', lock: 'gpu', since: 1000 }],
+      otherDone: 'done', ran: false,
+    });
+    expect(card('a').lane).toBe('done');
+    // One row for the whole wait, not one per try, and the length on the other.
+    expect(spans('render.host-lock-wait')).toEqual([{ host_lock: 'gpu', since: 1000 }]);
+    expect(spans('render.host-lock')).toEqual([{ host_lock: 'gpu', waited_seconds: 600 }]);
+    expect(hostLockWaits(db, RUN)).toEqual([]);
+    expect(free()).toBe(true);
+  });
+
+  it('counts toward the wall clock of the run', async () => {
+    seed('a', 'render');
+    holdElsewhere();
+    const stop = await drive(locked(['ran.sh']));
+    expect(stop?.code).toBe('budget_exceeded');
+    expect(card('a')).toMatchObject({ lane: 'render', status: 'ready', attempt: 0 });
+  });
+
+  it('runs cards that share a lock one at a time', async () => {
+    writeFileSync(join(dir, 'ran.sh'), 'mkdir busy && sleep 0.05 && rmdir busy\n');
+    for (const id of ['a', 'b', 'c']) seed(id, 'render');
+    expect(await drive(locked(['ran.sh']))).toBeNull();
+    for (const id of ['a', 'b', 'c']) expect(card(id).lane).toBe('done');
+  });
+});
+
+describe('the lock ends with the command', () => {
+  it('releases it when the command fails', async () => {
+    seed('a', 'render');
+    await drive(locked(['missing.sh']));
+    expect(card('a').lane).toBe('scrap');
+    expect(free()).toBe(true);
+  });
+
+  it('hands it to a pooled worker and closes its own copy, also when the spawn fails', async () => {
+    seed('a', 'render');
+    const spawned: SpawnWorkerArgs[] = [];
+    let heldAtSpawn: boolean | undefined;
+    const failing = async () => {
+      await drive(locked(['ran.sh']), {
+        concurrency: 2,
+        spawn: (args) => { spawned.push(args); heldAtSpawn = !free(); throw new Error('no worker'); },
+      });
+    };
+    await failing().catch(() => {});
+    expect(spawned[0]).toMatchObject({ cardId: 'a', station: 'render', hostLockFd: expect.any(Number) });
+    expect(heldAtSpawn).toBe(true);
+    expect(free()).toBe(true);
+  });
+});
+
+it('holds the card, with no attempt spent, when the lock file cannot be used', async () => {
+  seed('a', 'render');
+  symlinkSync(join(dir, 'elsewhere'), join(dir, 'gpu.lock'));
+  await drive(locked(['ran.sh']));
+  expect(card('a')).toMatchObject({ status: 'held', attempt: 0 });
+  const { cause } = db.getStateDb().query("SELECT stop_cause_json AS cause FROM cards WHERE id = 'a'").get() as { cause: string };
+  expect(JSON.parse(cause)).toMatchObject({ code: 'setup_failed', detail: { what: 'host_lock' }, message: expect.stringContaining('is a symlink') });
+  expect(existsSync(join(dir, 'elsewhere'))).toBe(false);
+});
+
+it('a command longer than no_progress_minutes does not stall the next station', async () => {
+  seed('a', 'long');
+  writeFileSync(join(dir, 'slow.sh'), 'touch slow\n');
+  const stop = await drive(
+    '  - { id: long, worker: { kind: deterministic, command: sh, args: [slow.sh] }, next: other }\n' + OTHER,
+    // The clock jumps ten minutes once the command has written its file.
+    { now: () => (existsSync(join(dir, 'slow')) ? 1600 : 1000) },
+  );
+  expect(stop).toBeNull();
+  expect(card('a').lane).toBe('done');
+});

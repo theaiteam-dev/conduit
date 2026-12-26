@@ -7,7 +7,7 @@
  * login and is covered in executor-harness-run-as.container.test.ts.
  */
 import { afterEach, beforeEach, describe, expect, it, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { RunEngineArgs } from '../cli/main';
@@ -20,6 +20,7 @@ import type { Card } from '../types/kernel';
 import type { ModelAdapter, ModelCall } from '../worker/adapter';
 import { createHarnessRegistry, type HarnessAdapter, type HarnessInvocation } from '../worker/harness-adapter';
 import { HARNESS_GATE_HOLD_CODE } from '../worker/harness-gate';
+import { tryHostLock } from '../worker/host-lock';
 import type { WorkerMessage } from '../worker/ipc-protocol';
 import { runExecutor } from './executor';
 
@@ -286,6 +287,18 @@ const CASES: { [C in Exclude<CardStopCode, 'service_binding_exposed'>]: () => Pr
     const adapter = model(() => ({ ranking: ['a', 'b'], findings: [] }));
     await drive({ stations: rankStation('critic: { model: critic, prompt_file: p.md, prompt_version: "1" }') }, { adapter });
     return {};
+  },
+  host_lock_timeout: async () => {
+    seed('work');
+    process.env.CONDUIT_HOST_LOCK_DIR = dir;
+    const other = tryHostLock('gpu')!;
+    try {
+      await drive({ stations: deterministic('true', [], ', host_lock: { name: gpu, wait_seconds: 3 }') });
+    } finally {
+      closeSync(other);
+    }
+    expect(db.getCard(RUN, CARD)).toMatchObject({ lane: 'work', status: 'held', attempt: 0 });
+    return { lock: 'gpu', waited_seconds: 3 };
   },
   awaiting_human: async () => {
     const stop = await driveToHumanHold();

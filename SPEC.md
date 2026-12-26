@@ -273,6 +273,7 @@ against the matrix.
 | Provider **rate limit** mid-`working` (harness) | → back to `ready` at the SAME lane, `cards.release_at` stamped with the provider's reported reset. Consumes **neither** the rework cap nor the execution-attempt cap: the work never ran and nothing was billed. This holds on a rework invocation exactly as on the first — a cap that lands after a QC reject parks the card, it does not scrap it. The release gate (§8) keeps the card undispatchable until then, and the liveness watchdog does not read a gated card as a stall — but the **consumption andon still applies**, so a cap the run cannot afford to wait out halts it rather than idling. That halt is **parked and resumable**, not a failure: nothing is scrapped, the card stays `ready` behind its gate, the run is recorded `status='halted', outcome='parked'`, and the operator is told the soonest `release_at` and the `conduit resume` command. A gate counts as a cap only when the card_log attributes it to one — the fan-out stagger (§8) stamps the same `release_at` column, and a run holding only stagger gates was halted for some other reason, so it must read as a plain halt. Under the ingress listener (§4A) that resume is automatic: the exit watchers keep the event `spawned` and the sweep issues `conduit resume` once the gate passes. An **effectful** station is the exception to all of this: its invoke is the billed or irreversible act, so a cap says only how the invocation ended, not whether its side effects landed first. A pending outbox intent (§5) therefore escalates to `hold` rather than parking, since a park spends no attempt and would re-dispatch at the same idempotency key, which reconcile can only ever answer `escalate_hold`. Because a park consumes none of the four guards, the parks themselves are bounded: a card that hits the cap `MAX_CONSECUTIVE_RATE_LIMIT_PARKS` times in a row without the station running escalates to `hold` rather than parking again, so a failure misreported as a cap — or a cap that never clears — ends in front of a human instead of looping. |
 | Card becomes `ready` at a station whose `skip_when` predicate matches (§4) | `SKIP`: → the station's declared `next`, `status=waiting` (or `lane=done, status=complete` when the station is the last one, as `INTEGRITY_PASS` does). Legal only from `ready`. The station never runs: no claim, no worker, no checkpoint (§5). Consumes **neither** the execution-attempt cap nor the rework cap. A `card_log` row records the predicate and the value it read. A predicate that cannot be evaluated (missing seed file or output checkpoint, missing field, type mismatch) holds the card (`status=held`, lane unchanged) instead of choosing skip or run. |
 | A deterministic command cannot be started: a pooled worker reports `hold`, or the station cannot get a cgroup inside the kernel's own, in the kernel or in a worker | card held (`status=held`, lane unchanged) with the reason. The command never ran, so this consumes **neither** the execution-attempt cap nor the rework cap, and an effectful station's pending intent is discarded. That is safe only because the kernel itself saw the command never start: it runs effectful stations in-process, and either could not create the cgroup or got the wrapper's join failure, marked with a per-call token the command never sees. An intent with any doubt about it stays pending (§5). The other cards continue. The command never runs outside the kernel's cgroup instead. |
+| A `ready` card's station declares `worker.host_lock` and another holder has the lock (§4) | Stays `ready` at the same lane. No claim, no worker slot and no attempt is spent, and the other cards continue. The kernel tries again about once a second. The liveness watchdog does not read the wait as a stall; the run's wall-clock budget counts it. When `wait_seconds` runs out, or the lock file cannot be used, the card is held (`status=held`, lane unchanged) with the lock named. |
 | `MARK_DONE` fails the Summary Hook (integrity) | → back to `working`, counts against the **execution-attempt** cap (§7), not the rework cap. |
 | QC reject, under cap | → `on_reject` lane, `attempt++`, `status=waiting`. |
 | QC reject, cap reached, `cap_policy=scrap` | → `scrap`. |
@@ -573,6 +574,43 @@ before an attempt and the prompt is unchanged, as before this option existed.
 Every knob here came from the three flows diverging or from a rev-1 finding. The seam
 is the whole product: *the flow is config; the kernel is the engine.*
 
+### One command at a time on a host (`worker.host_lock`)
+
+A deterministic station may name a lock that one command on the host holds at a time,
+across runs, flows, state databases and containers
+([#230](https://github.com/theaiteam-dev/conduit/issues/230)):
+
+```yaml
+  - id: render
+    worker:
+      kind: deterministic
+      command: bun
+      args: [run, render.ts]
+      timeout_seconds: 3600                                    # the command only
+      host_lock: { name: heavy-render, wait_seconds: 14400 }   # wait_seconds is optional
+```
+
+- The lock is an exclusive `flock(2)` on `<CONDUIT_HOST_LOCK_DIR>/<name>.lock`, so
+  `/usr/bin/flock` on that file takes part in it. The kernel creates the file when it is
+  missing, never deletes it, and never opens it through a symlink. There is one holder. There is
+  no count, priority or order among waiters.
+- The kernel takes it **before the claim** (§3). A waiting card stays `ready` and holds no
+  worker slot. `timeout_seconds` starts with the command. Without `wait_seconds` a card waits
+  as long as the run may. A resumed run starts the wait again.
+- **The command inherits the locked file on descriptor 3**, through its worker when it runs in
+  one, and nobody unlocks it explicitly. The lock therefore lasts as long as the command, also
+  after a SIGKILL of the kernel. A process the command leaves behind with that descriptor open
+  keeps the lock.
+- The loader accepts it on a deterministic station that runs its command, and nowhere else
+  (`HOST_LOCK_REQUIRES_DETERMINISTIC`). `name` is 1 to 64 lowercase letters, digits and `-`,
+  and `wait_seconds` a whole number above 0 (`INVALID_HOST_LOCK`).
+- **The command never runs without the lock.** `conduit run` and `conduit resume` refuse to
+  start when a station of the flow needs a lock and `CONDUIT_HOST_LOCK_DIR` is unset or not a
+  writable folder. A subflow's own flow is not part of that check: its card is held instead.
+- The journal records the start of a wait as a `<station>.host-lock-wait` span and the lock
+  being taken as a `<station>.host-lock` span with `waited_seconds`. `conduit run status` names
+  the waiting cards while a process drives the run.
+
 ### Skipping a station (`skip_when`)
 
 Fan-out children are homogeneous: each one walks the same station chain. A station can
@@ -861,8 +899,9 @@ process, so a start path that takes no slot fails at any time. Keep accepting ev
 pending. The next start launches or resumes all of them.
 
 Wait only for runs this listener started. Do not wait for one whose unfinished cards are
-all behind a rate limit's `release_at` or depend on one that is; judge a subflow station
-by its child run. Log each awaited run's id, flow and stations at the start and once a
+all behind a rate limit's `release_at`, wait for a host lock (§4), or depend on one that
+does: its command has not started, so ending the run loses no work. Judge a subflow
+station by its child run. Log each awaited run's id, flow and stations at the start and once a
 minute. Stop waiting when none is left, when time runs out or on a second signal. List the
 runs still going when time runs out. In every case then send SIGTERM to the runs that are
 left, which ends their subflow children and station commands too, and exit 0. The exit
@@ -1464,7 +1503,8 @@ when they differ.
 2. **Liveness watchdog** (rev-1 C5) — "no card has changed lane in `no_progress_minutes`
    AND no worker is active" → **immediate** deadlock alert *with the blocking reason*.
    Catches a *stalled* flow (dep scrapped, `hold` with no human, no idle worker) that
-   consumes nothing and would otherwise hang until wall-clock.
+   consumes nothing and would otherwise hang until wall-clock. Scheduled waiting is not a stall:
+   a card behind a future `release_at`, or one waiting for a host lock (§4).
 
 **Andon drain semantics (rev-1 M4):** on trip, **new claims are blocked but in-flight
 workers complete-and-checkpoint** (so the budget is a soft ceiling — the alert reports
@@ -1568,7 +1608,8 @@ starts, and nothing the run dispatches reads it again
 ([#240](https://github.com/theaiteam-dev/conduit/issues/240)). A pooled worker never opens
 the file. `START_WORK` carries the station's command, arguments, timeout and the run's
 command allowlist, all from the flow the kernel validated, and the worker applies the
-allowlist again before it spawns. Editing, breaking or removing `flow.yaml` during a run
+allowlist again before it spawns. For a station with a host lock (§4) it says that the worker
+inherited the locked file. Editing, breaking or removing `flow.yaml` during a run
 therefore changes nothing that run executes. This covers `flow.yaml` only: scripts, prompt
 files and a subflow's own `flow.yaml` are read when a station that uses them starts.
 

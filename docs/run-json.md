@@ -98,6 +98,7 @@ as stored and are outside this promise.
       }
     }
   ],
+  "host_lock_waits": [],
   "passes": {
     "last": 1, "can_append": false, "blocked_by": "unfinished",
     "detail": "the run stopped with 1 unfinished card(s); resume it with conduit resume"
@@ -129,6 +130,11 @@ as stored and are outside this promise.
 | `stopped_cards[].attempt` | number | The execution attempt it was on, counted from 0. |
 | `stopped_cards[].reason` | string or null | The recorded reason. This is text for people and its wording can change. |
 | `stopped_cards[].cause` | object or null | Why this card stopped, as a [stop cause](#stop-causes). Null when it was not recorded. |
+| `host_lock_waits` | array | Every card that waits for a [host lock](./single-host-concurrency.md#one-heavy-command-at-a-time-on-a-host) now. Empty unless a live process drives the run. |
+| `host_lock_waits[].card_id` | string | The card. |
+| `host_lock_waits[].station` | string | The station it is ready to run at. |
+| `host_lock_waits[].lock` | string | The lock's name. |
+| `host_lock_waits[].since` | string | When it started to wait. |
 | `passes` | object | Whether the run can take another [pass](./installation.md#step-5--run-the-flow-with-conduit-run). |
 | `passes.last` | number | The number of the run's latest pass. 1 for a run that never took another, 0 for one with no pass. |
 | `passes.can_append` | boolean | Whether the run is in a state that `conduit run --append-pass` accepts. The token budget is not part of this: compare `budget.used` with `budget.max` in the usage object. |
@@ -204,10 +210,11 @@ When a card ran out of execution attempts, the code is the last attempt's and
 | `awaiting_human` | Held for a person's choice. | `correlation_id` |
 | `hold_timed_out` | Nobody answered before `hold_timeout_seconds`. | `applied` (`scrap` or `escalate`) |
 | `tool_gate_hold` | The tool gate stopped a harness call because it needs a person. | `role` (`maker` or `critic`) |
+| `host_lock_timeout` | `worker.host_lock.wait_seconds` ran out while another command held the lock. The command did not run. | `lock`, `waited_seconds` |
 | `rate_limit_not_clearing` | The provider refused too many times in a row. | `parks` |
 | `effect_unresolved` | A side effect was started and may or may not have happened. Check before running it again. | `idempotency_key` |
 | `delivery_failed` | A file could not be sent. | `file` |
-| `setup_failed` | The engine could not prepare the station, so nothing ran. | `what`: `prompt`, `inputs`, `outputs`, `adapter`, `agent`, `login`, `capabilities`, `containment` (a deterministic command could not run in the engine's cgroup), `session`, `rank`, `delivery`, `gate`, `subflow`, `worker` (a worker process could not start the command) or `skip_when` |
+| `setup_failed` | The engine could not prepare the station, so nothing ran. | `what`: `prompt`, `inputs`, `outputs`, `adapter`, `agent`, `login`, `capabilities`, `containment` (a deterministic command could not run in the engine's cgroup), `host_lock` (the lock file or its folder could not be used), `session`, `rank`, `delivery`, `gate`, `subflow`, `worker` (a worker process could not start the command) or `skip_when` |
 | `fan_out_rejected` | The proposed child cards failed validation. | `validation_code` |
 | `fan_in_failed` | The children did not meet the merge rule. | `rule` (`child_scrapped`, `child_held` or `quorum_unmet`) |
 | `subflow_failed` | The child run did not finish. | `child_run_id`, `child_cause` (the child run's own cause, or null) |

@@ -93,6 +93,8 @@ import { parseHarnessConfig } from '../worker/harness-config';
 import { describeContainment, resolveContainment, type Containment } from '../worker/cgroup-containment';
 import { describeWriteConfinement, resolveWriteConfinement, type WriteConfinement } from '../worker/landlock-confinement';
 import { loadFlow, probeHarnessBinaries } from '../flow/load';
+import { formatHostLockWait, hostLockWaits } from '../run/host-lock-waits';
+import { resolveHostLockDir } from '../worker/host-lock';
 import { flowHarnesses } from '../flow/station-harnesses';
 import { reclaimOrphanedWorkers } from '../dispatch/claim';
 import { ensureCheckpointSchema, reconcileOnResume } from '../checkpoint/checkpoint';
@@ -151,6 +153,8 @@ export interface SpawnedWorker {
 export interface SpawnWorkerArgs {
   cardId: string;
   station: string;
+  /** Issue #230: the station's locked host lock file, which the worker inherits on HOST_LOCK_CHILD_FD. */
+  hostLockFd?: number;
 }
 
 export type SpawnWorker = (args: SpawnWorkerArgs) => SpawnedWorker;
@@ -188,12 +192,16 @@ export function buildWorkerPool(args: WorkerPoolArgs, io: CliIO): WorkerPool {
     onMessage: (h) => {
       handler = h;
     },
-    spawn: ({ cardId, station }) => {
+    spawn: ({ cardId, station, hostLockFd }) => {
       const child = Bun.spawn(
         [process.execPath, import.meta.path, '__worker', projectRoot, ...(args.cgroupParent ? [args.cgroupParent] : [])],
         {
-          stdout: args.stdoutToStderr === true ? 2 : 'inherit',
-          stderr: 'inherit',
+          stdio: [
+            'ignore',
+            args.stdoutToStderr === true ? 2 : 'inherit',
+            'inherit',
+            ...(hostLockFd !== undefined ? [hostLockFd] : []),
+          ],
           ipc(raw: unknown) {
             if (typeof raw !== 'string' || handler === null) return;
             const parsed = parseWorkerMessage(raw);
@@ -612,6 +620,36 @@ export function flowRunAsUsers(flow: FlowConfig): string[] {
 /** The deterministic stations of a flow that keep the switch capabilities (issue #191). */
 export function flowSwitchCapsStations(flow: FlowConfig): string[] {
   return Object.entries(flow.stations).flatMap(([id, station]) => (station.switch_caps !== undefined ? [id] : []));
+}
+
+/** The deterministic stations of a flow that hold a host lock (issue #230). */
+export function flowHostLockStations(flow: FlowConfig): string[] {
+  return Object.entries(flow.stations).flatMap(([id, station]) => (station.host_lock !== undefined ? [id] : []));
+}
+
+/**
+ * host-lock probe (issue #230): for a flow with `worker.host_lock`, whether the
+ * folder the lock files live in can be used. `conduit run` and `conduit resume`
+ * refuse to start on the same check. Added to doctor's list only for such a flow.
+ */
+export function buildHostLockProbe(stations: readonly string[], resolveDir = resolveHostLockDir): PrereqProbe {
+  const named = `needed by station(s) ${stations.map((id) => `'${id}'`).join(', ')}`;
+  return {
+    name: 'host-lock',
+    check() {
+      const result = resolveDir();
+      return result.ok ? { ok: true, detail: `lock files in '${result.dir}', ${named}` } : { ok: false, detail: `${result.reason}, ${named}` };
+    },
+  };
+}
+
+/** Refuse a run whose flow uses a host lock it could never take (issue #230). True when refused. */
+function refuseWithoutHostLockDir(deps: CliDeps, flow: FlowConfig): boolean {
+  const stations = flowHostLockStations(flow);
+  const dir = stations.length > 0 ? resolveHostLockDir() : null;
+  if (dir === null || dir.ok) return false;
+  refuse(deps, 'preflight_failed', `error: station '${stations[0]}' declares worker.host_lock and ${dir.reason}`);
+  return true;
 }
 
 export const SWITCH_CAPS_NO_CGROUP_NOTICE =
@@ -1414,6 +1452,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   }
 
   const flow = result.flow;
+  if (refuseWithoutHostLockDir(deps, flow)) return 1;
 
   // ── Fail-closed: probe declared harness binaries at startup, never at first
   // dispatch (FR-10). Shares the one probeHarnessBinaries source of truth with
@@ -2096,6 +2135,8 @@ async function cmdResume(argv: string[], deps: CliDeps): Promise<number> {
     }
     return 1;
   }
+
+  if (refuseWithoutHostLockDir(deps, result.flow)) return 1;
 
   // ── Fail-closed: probe declared harness binaries at startup, never at first
   // dispatch (FR-10). Same shared source of truth as cmdRun / doctor.
@@ -3145,6 +3186,8 @@ async function cmdBuild(argv: string[], deps: CliDeps): Promise<number> {
 function printRunStatus(runId: string, deps: CliDeps): number {
   const state = getRunState(deps.db, runId, deps.now());
   deps.io.out(formatRunState(runId, state));
+  // Issue #230: a running run says which cards wait for a host lock.
+  if (state.status === 'running') for (const wait of hostLockWaits(deps.db, runId)) deps.io.out(formatHostLockWait(wait));
   // Issue #30: a run with harness spans also reports how much of its wall
   // clock each harness station held the serial dispatch path. A run with
   // none prints only the line above.
@@ -3706,6 +3749,8 @@ export function buildProductionDeps(): CliDeps {
         : []),
       // Issue #191: only when a station keeps the switch capabilities.
       ...(flowSwitchCapsStations(flow).length > 0 ? [buildSwitchCapsProbe(flowSwitchCapsStations(flow))] : []),
+      // Issue #230: only when a station holds a host lock.
+      ...(flowHostLockStations(flow).length > 0 ? [buildHostLockProbe(flowHostLockStations(flow))] : []),
     ],
     // Real worker pool: one Bun subprocess per dispatched card (see buildWorkerPool).
     makeWorkerPool: (args) => buildWorkerPool(args, io),

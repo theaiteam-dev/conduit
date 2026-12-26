@@ -26,6 +26,8 @@ export interface StartWorkCommand {
   allowlist: string[];
   /** Wall-clock limit. Absent: no limit. */
   timeoutMs?: number;
+  /** The worker was started with the station's host lock on HOST_LOCK_CHILD_FD (issue #230). */
+  hostLock?: true;
 }
 
 export interface StartWorkMessage {
@@ -184,7 +186,7 @@ export function parseWorkerMessage(raw: string): ParseResult {
 function validateStartWorkCommand(raw: unknown): { ok: true; run: StartWorkCommand } | { ok: false; error: string } {
   const bad = (what: string) => ({ ok: false as const, error: `START_WORK: ${what}` });
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return bad('run must be an object');
-  const { command, args, allowlist, timeoutMs, ...rest } = raw as Record<string, unknown>;
+  const { command, args, allowlist, timeoutMs, hostLock, ...rest } = raw as Record<string, unknown>;
   const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every((v) => typeof v === 'string');
 
   if (typeof command !== 'string' || !command) return bad('run.command must be a non-empty string');
@@ -193,9 +195,10 @@ function validateStartWorkCommand(raw: unknown): { ok: true; run: StartWorkComma
   if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
     return bad('run.timeoutMs must be a positive number');
   }
+  if (hostLock !== undefined && hostLock !== true) return bad('run.hostLock must be true when present');
   const extra = Object.keys(rest)[0];
   if (extra !== undefined) return bad(`run has unexpected field "${extra}"`);
-  return { ok: true, run: { command, args, allowlist, ...(timeoutMs !== undefined && { timeoutMs }) } };
+  return { ok: true, run: { command, args, allowlist, ...(timeoutMs !== undefined && { timeoutMs }), ...(hostLock === true && { hostLock }) } };
 }
 
 function validateStartWork(obj: Record<string, unknown>): ParseResult {

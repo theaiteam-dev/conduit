@@ -249,6 +249,26 @@ describe('which runs are worth waiting for', () => {
     expect(isOnlyWaiting(db, 'joined', NOW_S)).toBe(false);
   });
 
+  it('a card waiting for a host lock counts as waiting, also while it retries, until it gets the lock', () => {
+    const span = (runId: string, name: string, attributes: object) =>
+      db.appendJournalSpan({ runId, cardId: 'c', station: 'work', attempt: 0, name: `work.${name}`, attributes: { host_lock: 'gpu', ...attributes } });
+    run('r');
+    card('r', 'c', 'work', 'ready');
+    expect(isOnlyWaiting(db, 'r', NOW_S)).toBe(false);
+    span('r', 'host-lock-wait', { since: NOW_S });
+    expect(isOnlyWaiting(db, 'r', NOW_S)).toBe(true);
+    card('r', 'limited', 'work', 'ready', NOW_S + 60);
+    expect(isOnlyWaiting(db, 'r', NOW_S)).toBe(true);
+    card('r', 'moved', 'next', 'waiting');
+    expect(isOnlyWaiting(db, 'r', NOW_S)).toBe(false);
+    db.getStateDb().query("DELETE FROM cards WHERE id = 'moved'").run();
+    card('r', 'other', 'next', 'ready');
+    expect(isOnlyWaiting(db, 'r', NOW_S)).toBe(false);
+    db.getStateDb().query("DELETE FROM cards WHERE id = 'other'").run();
+    span('r', 'host-lock', { waited_seconds: 5 });
+    expect(isOnlyWaiting(db, 'r', NOW_S)).toBe(false);
+  });
+
   it('a held card keeps the run worth waiting for, because an interrupted run with one is not resumed', () => {
     run('r');
     card('r', 'limited', 'work', 'ready', NOW_S + 60);

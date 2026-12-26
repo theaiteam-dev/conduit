@@ -71,6 +71,8 @@ export interface CardStopDetails {
   wave_budget: { parent_id: string; budget: 'tokens' | 'dispatches'; limit: number; used: number };
   /** A pooled worker could not start. */
   worker_spawn_failed: NoDetail;
+  /** `worker.host_lock.wait_seconds` ran out while another holder had the lock. */
+  host_lock_timeout: { lock: string; waited_seconds: number };
   /** Illegal transition or contradictory state. */
   kernel_error: NoDetail;
 }
@@ -85,6 +87,7 @@ export type SetupStep =
   | 'login'
   | 'capabilities'
   | 'containment'
+  | 'host_lock'
   | 'session'
   | 'rank'
   | 'delivery'
