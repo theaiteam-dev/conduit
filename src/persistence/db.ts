@@ -595,7 +595,9 @@ export type CardLogEntryInput =
    * Issue #32: a station's skip_when matched. `reason` names the predicate and
    * the value read, e.g. `skip_when seed.no_test_needed == true matched (read true)`.
    */
-  | (CardLogBase & { kind: 'skip'; reason: string });
+  | (CardLogBase & { kind: 'skip'; reason: string })
+  /** Issue #234: the station's fallback file became its output. `cause` is the last failed attempt's. */
+  | (CardLogBase & { kind: 'fallback'; reason: string; cause: CardStopCause });
 
 /**
  * A stored card_log row as returned by getCardLog. Shape mirrors
@@ -619,7 +621,9 @@ export type StoredCardLogEntry =
    * Issue #32: a station's skip_when matched. `reason` names the predicate and
    * the value read, e.g. `skip_when seed.no_test_needed == true matched (read true)`.
    */
-  | (CardLogBase & { kind: 'skip'; reason: string });
+  | (CardLogBase & { kind: 'skip'; reason: string })
+  /** Issue #234: the station's fallback file became its output. `cause` is the last failed attempt's. */
+  | (CardLogBase & { kind: 'fallback'; reason: string; cause: CardStopCause });
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -2533,9 +2537,9 @@ class ConduitDBImpl implements ConduitDB {
         ),
       );
       returnTo = (safe.returnTo as string | null) ?? null;
-    } else if (kind === 'terminal' || kind === 'skip') {
+    } else if (kind === 'terminal' || kind === 'skip' || kind === 'fallback') {
       reason = safe.reason as string;
-      if (kind === 'terminal') causeJson = JSON.stringify(safe.cause);
+      if (kind !== 'skip') causeJson = JSON.stringify(safe.cause);
     }
 
     // INSERT OR IGNORE implements idempotency: a duplicate (run_id,card,station,attempt,kind)
@@ -2647,6 +2651,15 @@ class ConduitDBImpl implements ConduitDB {
         };
       }
 
+      if (row.kind === 'fallback' && row.cause_json !== null) {
+        return {
+          ...base,
+          kind: 'fallback',
+          reason: row.reason ?? '',
+          cause: parseColumn(row.card_id, 'cause_json', row.cause_json) as CardStopCause,
+        };
+      }
+
       throw new Error(
         `corrupt card_log row for card '${row.card_id}': unknown kind '${row.kind}'`,
       );
@@ -2727,6 +2740,15 @@ class ConduitDBImpl implements ConduitDB {
           ...base,
           kind: 'skip',
           reason: row.reason ?? '',
+        };
+      }
+
+      if (row.kind === 'fallback' && row.cause_json !== null) {
+        return {
+          ...base,
+          kind: 'fallback',
+          reason: row.reason ?? '',
+          cause: parseColumn(row.card_id, 'cause_json', row.cause_json) as CardStopCause,
         };
       }
 

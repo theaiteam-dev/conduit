@@ -259,6 +259,14 @@ export interface StationConfig {
    * until it has the lock, `wait_seconds` at most when set. Validated at load.
    */
   host_lock?: { name: string; wait_seconds?: number };
+  /**
+   * Issue #234: the default output of an optional `kind: harness` station, from
+   * `worker.fallback`. After `after_attempts` failed attempts at one visit of
+   * the station, the kernel writes the file as the station's declared output
+   * and the card goes on to `next`. `file` is relative to `flow_dir`, as
+   * declared. Validated at load, and read and checked again at each dispatch.
+   */
+  fallback?: { file: string; flow_dir: string; after_attempts: number };
   /** Path to the model station's prompt template, resolved relative to the flow.yaml dir. */
   prompt_file?: string;
   /**
@@ -659,6 +667,9 @@ export interface StationOutput<TPayload> {
 // All fields are optional so the WI-289 literal { version, stations } stays valid.
 // ---------------------------------------------------------------------------
 
+/** `budgets.per_card.max_execution_attempts` when the flow sets none. */
+export const DEFAULT_MAX_EXECUTION_ATTEMPTS = 4;
+
 /** Budget caps for a run, wave, card, and the liveness watchdog. */
 export interface FlowBudgets {
   run?: {
@@ -672,6 +683,7 @@ export interface FlowBudgets {
     max_dispatches?: number;
   };
   per_card?: {
+    /** Absent: DEFAULT_MAX_EXECUTION_ATTEMPTS. */
     max_execution_attempts?: number;
   };
   liveness?: {

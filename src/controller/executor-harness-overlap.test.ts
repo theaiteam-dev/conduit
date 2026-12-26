@@ -17,6 +17,7 @@ import { openConduitDB, type ConduitDB, DEFAULT_RUN_ID } from '../persistence/db
 import { ensureCheckpointSchema } from '../checkpoint/checkpoint';
 import { loadFlow } from '../flow/load';
 import type { FlowConfig } from '../types/kernel';
+import type { RunStopCause } from '../run/stop-cause';
 import { runExecutor } from './executor';
 import { isOverlapHarnessStation } from './harness-overlap';
 import type { RunEngineArgs } from '../cli/main';
@@ -195,6 +196,8 @@ interface FlowOpts {
   maxTokens?: number;
   maxCostUsd?: number;
   perWave?: string;
+  /** `worker.fallback` on walk (issue #234). */
+  fallback?: string;
   extra?: string;
 }
 
@@ -221,7 +224,7 @@ ${overlap === null ? '' : `    overlap: ${String(overlap)}\n`}    worker:
       prompt_file: prompts/walk.md
       prompt_version: "1"
       tools: [Read, Write]
-      output_schema:
+${opts.fallback === undefined ? '' : `      fallback: ${opts.fallback}\n`}      output_schema:
         fields:
           - { name: verdict, type: string, required: true }
     inputs: [seed.json]
@@ -290,9 +293,9 @@ async function run(
   concurrency: number,
   errLines: string[] = [],
   writeConfinement: WriteConfinement = CONFINED,
-): Promise<void> {
+): Promise<RunStopCause | null> {
   const clock = virtualClock();
-  await runExecutor({
+  return await runExecutor({
     db, flow, now: clock.now, sleep: clock.sleep, adapter: throwingModel,
     io: { out: () => {}, err: (l: string) => errLines.push(l) },
     harnessRegistry: registry, concurrency,
@@ -790,6 +793,39 @@ describe('overlap integrity rule', () => {
 // ---------------------------------------------------------------------------
 // Budgets: spend reaches the accumulators, per card.
 // ---------------------------------------------------------------------------
+
+describe('overlap: worker.fallback (issue #234)', () => {
+  it('each member falls back on its own failures', async () => {
+    writeFileSync(join(dir, 'none.json'), '{"verdict":"none"}');
+    const walker = makeWalker(() => dir, {
+      startBarrier: 3,
+      // c1 always crashes, c2 crashes once, c3 works.
+      step: (check, n) => (check === 'c1' || (check === 'c2' && n === 1) ? { throw: 'harness-nonzero-exit', tokens: 100 } : 'valid'),
+    });
+    const registry = createHarnessRegistry([walker.adapter]);
+    const flow = loadOk({ fallback: '{ file: none.json, after_attempts: 2 }' }, registry);
+    for (const c of ['c1', 'c2', 'c3']) seedChild(c);
+    await run(flow, registry, 3);
+
+    const verdict = (c: string) => JSON.parse(readFileSync(join(dir, 'evidence', c, 'result.json'), 'utf-8')).verdict;
+    expect(['c1', 'c2', 'c3'].map((c) => [lane(c), verdict(c)])).toEqual([['done', 'none'], ['done', 'pass-c2'], ['done', 'pass-c3']]);
+    expect(db.getCardLog('c1').filter((e) => e.kind === 'fallback')).toHaveLength(1);
+    for (const c of ['c2', 'c3']) expect(db.getCardLog(c).filter((e) => e.kind === 'fallback')).toEqual([]);
+    expect(walker.records.filter((r) => r.check === 'c1')).toHaveLength(2);
+    expect(spans('c1').every((s) => s.attributes?.concurrent === true)).toBe(true);
+  });
+
+  it('a member that falls back does not run past the run budget its siblings reached', async () => {
+    writeFileSync(join(dir, 'none.json'), '{"verdict":"none"}');
+    const walker = makeWalker(() => dir, { startBarrier: 2, step: () => ({ throw: 'harness-nonzero-exit', tokens: 100 }) });
+    const registry = createHarnessRegistry([walker.adapter]);
+    const flow = loadOk({ maxTokens: 150, fallback: '{ file: none.json, after_attempts: 1 }' }, registry);
+    for (const c of ['c1', 'c2']) seedChild(c);
+    expect(await run(flow, registry, 2)).toMatchObject({ code: 'budget_exceeded', detail: { budget: 'tokens', used: 200 } });
+    // Which member saw the total first is timing; the last one to fail never completes.
+    expect(['c1', 'c2'].filter((c) => lane(c) === 'done').length).toBeLessThan(2);
+  });
+});
 
 describe('overlap: token attribution', () => {
   it("credits each overlapped call's tokens to its own card: the wave budget scraps only the costly subtree", async () => {

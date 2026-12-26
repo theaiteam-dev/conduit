@@ -32,14 +32,25 @@ export function checkStructuredOutputHost(root: string, expected: Identity, desc
 export function publishStructuredOutput(
   root: string, originalRoot: Identity, destination: string, value: unknown, checkGate: () => void, runAs?: RunAsSpec,
 ): void {
-  const bytes = Buffer.from(JSON.stringify(value) + '\n');
-  if (!runAs) return publish(root, originalRoot, destination, bytes, checkGate);
+  publishOutputFile(root, originalRoot, destination, Buffer.from(JSON.stringify(value) + '\n'), checkGate, runAs);
+}
+
+/**
+ * Replace `destination` with `bytes`, whole, as the engine or as the station's
+ * login. `mode` is the file's mode; without it the file is private to its
+ * owner, and under run_as also readable by the shared group.
+ */
+export function publishOutputFile(
+  root: string, originalRoot: Identity, destination: string, bytes: Buffer, checkGate: () => void, runAs?: RunAsSpec, mode?: number,
+): void {
+  if (!runAs) return publish(root, originalRoot, destination, bytes, checkGate, undefined, mode);
 
   // The login may be the only writer of a parent it created. Give the helper
   // only the approved destination and bytes, never the engine's credentials.
   checkGate();
   const result = callRunAsHelper(runAs, [
     process.execPath, import.meta.path, root, String(originalRoot.dev), String(originalRoot.ino), destination,
+    ...(mode !== undefined ? [mode.toString(8)] : []),
   ], bytes, { env: { BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' } });
   if (result.status !== 0) throw new Error(`run_as publication failed: ${result.stderr.slice(0, 500)}`);
   checkGate();
@@ -53,7 +64,7 @@ export function publishStructuredOutput(
  * path checks detect a stale destination, but all mutations use the pinned fd.
  */
 function publish(
-  root: string, originalRoot: Identity, destination: string, bytes: Buffer, checkGate: () => void, sharedGroup?: number,
+  root: string, originalRoot: Identity, destination: string, bytes: Buffer, checkGate: () => void, sharedGroup?: number, mode?: number,
 ): void {
   const parent = dirname(destination);
   const canonicalRoot = realpathSync(root);
@@ -88,7 +99,8 @@ function publish(
         // The engine belongs to the login's primary group. Keep the temporary
         // file private, then grant just that group read access on the same fd.
         if (sharedGroup !== undefined && fstatSync(fd).gid !== sharedGroup) fchownSync(fd, -1, sharedGroup);
-        if (sharedGroup !== undefined) fchmodSync(fd, 0o640);
+        const finalMode = mode ?? (sharedGroup !== undefined ? 0o640 : undefined);
+        if (finalMode !== undefined) fchmodSync(fd, finalMode);
         renameSync(temp, join(under(dir), basename(destination)));
         published = true;
       } finally { closeSync(fd); }
@@ -107,8 +119,8 @@ function publish(
 // The helper runs as the station login, with no switch capabilities. Reuse
 // the descriptor walk and check the root identity captured before the SDK ran.
 if (import.meta.main) {
-  const [root, dev, ino, destination] = process.argv.slice(2);
+  const [root, dev, ino, destination, mode] = process.argv.slice(2);
   if (!root || !dev || !ino || !destination || !process.getgid) throw new Error('invalid publication arguments');
   process.umask(0o007);
-  publish(root, { dev: BigInt(dev), ino: BigInt(ino) }, destination, readFileSync(0), () => {}, process.getgid());
+  publish(root, { dev: BigInt(dev), ino: BigInt(ino) }, destination, readFileSync(0), () => {}, process.getgid(), mode === undefined ? undefined : parseInt(mode, 8));
 }

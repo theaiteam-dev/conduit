@@ -50,6 +50,11 @@ function hostLockNote({ name, wait_seconds }: NonNullable<StationConfig['host_lo
   return `host_lock=${name}${wait_seconds === undefined ? '' : ` (waits up to ${wait_seconds}s)`}`;
 }
 
+/** Shown on a harness station with `worker.fallback` (issue #234). */
+function fallbackNote({ file, after_attempts }: NonNullable<StationConfig['fallback']>): string {
+  return `fallback=${file} (after ${after_attempts} failed attempt${after_attempts === 1 ? '' : 's'})`;
+}
+
 /** A station with neither a model nor a command renders no worker-kind glyph (AC5). */
 function isNoWorker(station: StationConfig): boolean {
   return station.model === undefined && station.command === undefined && station.harness === undefined;
@@ -217,6 +222,7 @@ function renderNode(
   // Issue #191: a reader must see which station holds the power to become any user.
   if (station.switch_caps !== undefined) cells.push(SWITCH_CAPS_NOTE);
   if (station.host_lock !== undefined) cells.push(hostLockNote(station.host_lock));
+  if (station.fallback !== undefined) cells.push(fallbackNote(station.fallback));
   return pre + cells.join('  ');
 }
 
@@ -851,6 +857,7 @@ function noteSummary(station: StationConfig): string {
   if (station.effectful) notes.push('effectful');
   if (station.switch_caps !== undefined) notes.push(SWITCH_CAPS_NOTE);
   if (station.host_lock !== undefined) notes.push(hostLockNote(station.host_lock));
+  if (station.fallback !== undefined) notes.push(fallbackNote(station.fallback));
   if (station.overlap === true) notes.push('overlap');
   if (station.child_terminal !== undefined) notes.push(`child terminal ${station.child_terminal}`);
   return notes.join(', ') || '-';

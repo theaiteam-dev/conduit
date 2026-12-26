@@ -43,6 +43,18 @@ historical context, not public releases or public repository history.
   the same by hand, with `--dry-run` and `--json`. Without the block nothing is
   deleted. The state database moves to schema version 20.
 - `conduit run status --json` has `files_removal_started_at` and `files_removed_at`.
+- `worker.fallback` on a harness station
+  ([#234](https://github.com/theaiteam-dev/conduit/issues/234)): `{ file,
+  after_attempts }` names a JSON file that becomes the station's output once
+  that many attempts at one visit have crashed, timed out or given no valid
+  output, so an optional agent no longer scraps the card. Rate limits still
+  wait, a spent budget still stops the run, and a write outside the owned paths,
+  a tool gate hold or a station that cannot start as configured is never
+  covered. `conduit run status` lists each use, and its JSON object has
+  `fallbacks`. Some harness failures now have a more exact `adapter_code`: a CLI
+  that could not be started is `harness-launch-failed` and one that ended
+  without a usable result is `harness-bad-result`. See [SPEC
+  §4](./SPEC.md#a-default-output-for-an-optional-agent-workerfallback).
 - Scheduled ingress ([#219](https://github.com/theaiteam-dev/conduit/issues/219)):
   a flow with `channels.ingress.type: schedule` is started by `conduit listen`
   at set times (`cron` and `timezone`). With `poll:` the listener runs a script
