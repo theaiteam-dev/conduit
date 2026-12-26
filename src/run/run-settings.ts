@@ -13,12 +13,28 @@ import type { ConduitDB } from '../persistence/db';
 import type { ResolvedSetting } from '../types/kernel';
 import { nextPassNumber } from './run-passes';
 
-/** The saved values of the run's newest pass, or null when none were saved (the run predates settings). */
+/**
+ * The saved values of the run's newest pass, or null when none were saved (the
+ * run predates settings). A row that cannot be read is an error, not a missing
+ * one: treating it as missing would resume or report the run with other values.
+ */
 export function readRunSettings(stateDb: Database, runId: string): ResolvedSetting[] | null {
   const row = stateDb
     .query('SELECT settings_json FROM run_settings WHERE run_id = ? ORDER BY pass DESC LIMIT 1')
     .get(runId) as { settings_json: string } | null;
-  return row === null ? null : (JSON.parse(row.settings_json) as ResolvedSetting[]);
+  if (row === null) return null;
+  const values = parseJson(row.settings_json);
+  if (!Array.isArray(values)) throw new Error(`corrupt run_settings row for run '${runId}': settings_json is not a JSON list`);
+  return values as ResolvedSetting[];
+}
+
+/** The parsed text, or undefined when it is not JSON. */
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Save a pass's values. A flow without settings saves an empty list, so an older pass's values are not read for it. */
@@ -52,7 +68,9 @@ export function takeManifestSettings(env: Record<string, string | undefined> = p
   const raw = env[MANIFEST_SETTINGS_ENV];
   delete env[MANIFEST_SETTINGS_ENV];
   if (raw === undefined || raw === '') return {};
-  const values: unknown = JSON.parse(raw);
-  if (values === null || typeof values !== 'object' || Array.isArray(values)) throw new Error(`Invalid ${MANIFEST_SETTINGS_ENV}`);
+  const values = parseJson(raw);
+  if (values === null || typeof values !== 'object' || Array.isArray(values)) {
+    throw new Error(`Invalid ${MANIFEST_SETTINGS_ENV}: it must be a JSON mapping`);
+  }
   return values as Record<string, unknown>;
 }

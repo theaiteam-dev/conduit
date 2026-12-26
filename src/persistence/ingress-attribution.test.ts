@@ -98,6 +98,16 @@ describe('acceptIngressEvent attribution (v9)', () => {
     expect(rec.substrate_json).toBe('{"image_url":"https://files.slack/abc.jpg"}');
   });
 
+  it('getFlowIdForRun returns the flow of the newest event that names one', () => {
+    const db = open();
+    db.acceptIngressEvent('newer', 2000, { ...ATTR, flowId: 'renamed' });
+    db.acceptIngressEvent('older', 1000, ATTR);
+    expect(db.getFlowIdForRun(ATTR.runId)).toBe('renamed');
+    db.acceptIngressEvent('same-time', 2000, { ...ATTR, flowId: 'last' });
+    expect(db.getFlowIdForRun(ATTR.runId)).toBe('last');
+    expect(db.getFlowIdForRun('unknown')).toBeNull();
+  });
+
   it('accepts without attribution (legacy callers) leaving null attribution', () => {
     const db = open();
     expect(db.acceptIngressEvent('ev-legacy', 1000).accepted).toBe(true);

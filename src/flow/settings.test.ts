@@ -125,6 +125,7 @@ describe('text is converted strictly', () => {
 describe('a value outside its declaration', () => {
   it.each<[string, string, SettingsInput, string]>([
     ['min', '{ type: integer, min: 60 }', { set: set({ v: '59' }) }, "setting 'v': --set gives 59 is below min 60"],
+    ['hidden', '{ type: integer, env: MAX_TOKENS }', { env: { MAX_TOKENS: 'abc' } }, "setting 'v': environment variable MAX_TOKENS gives [hidden] is not an integer"],
     ['max', '{ type: number, max: 1.5, env: V }', { env: { V: '1.6' } }, "setting 'v': environment variable V gives 1.6 is above max 1.5"],
     ['enum', '{ type: string, enum: [a, b] }', { manifest: { v: 'c' } }, `setting 'v': the engine manifest gives "c" is not one of: a, b`],
     ['type', '{ type: integer }', { manifest: { v: '5' } }, `setting 'v': the engine manifest gives "5" is not an integer`],
@@ -171,6 +172,7 @@ describe('INVALID_SETTING', () => {
     ['{ v: { type: string, enum: [] } }', 'non-empty list of strings'],
     ['{ v: { type: string, enum: [yes, 1] } }', 'non-empty list of strings'],
     ['{ v: { type: string, env: "A-B" } }', 'is not an environment variable name'],
+    ['{ v: { type: string, env: SERVICE_API_KEY } }', 'has env SERVICE_API_KEY, which looks like the name of a credential'],
     ['{ v: { type: integer, default: 1.5 } }', 'has an invalid default: 1.5 is not an integer'],
     ['{ v: { type: string, default: c, enum: [a] } }', 'has an invalid default: "c" is not one of: a'],
     ['{ v: { type: boolean, default: null } }', 'has an invalid default: null is not a boolean'],

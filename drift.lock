@@ -103,7 +103,7 @@ sig = "d67f3601f3072343"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/flow/settings.ts#resolveSettings"
-sig = "10b6f10495489e8c"
+sig = "c67322d93c4f0f60"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -218,7 +218,7 @@ sig = "bff2a76f7baeba42"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/run-settings.ts#readRunSettings"
-sig = "de1dbfd488ba8ed9"
+sig = "27b650bb1d819ef4"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -353,7 +353,7 @@ sig = "10a931cd4d3ba8e7"
 [[bindings]]
 doc = "docs/ingress-listener.md"
 target = "src/run/run-settings.ts#takeManifestSettings"
-sig = "57a01e0c17bd509c"
+sig = "d700190944be8d82"
 
 [[bindings]]
 doc = "docs/installation.md"

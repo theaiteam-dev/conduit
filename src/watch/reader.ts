@@ -28,6 +28,7 @@ import type {
   WatchEvent,
 } from './events';
 
+import { readRunSettings } from '../run/run-settings';
 import type { ResolvedSetting } from '../types/kernel';
 
 export interface WatchReaderPaths {
@@ -400,9 +401,10 @@ function createStateSnapshotReader(stateDb: Database, runId: string): () => Stat
         outcome: str(runRow.outcome),
         createdAt: num(runRow.created_at) ?? 0,
       };
-      const settings = statement('run_settings', () => 'SELECT settings_json FROM run_settings WHERE run_id = $run ORDER BY pass DESC LIMIT 1')
-        ?.get({ $run: runId }) as Row | null | undefined;
-      if (settings) run.settings = JSON.parse(String(settings.settings_json)) as ResolvedSetting[];
+      // A state DB from before schema v17 has no such table. Preparing a statement checks that once.
+      const saved = statement('run_settings', () => 'SELECT 1 FROM run_settings');
+      const settings = saved === null ? null : readRunSettings(stateDb, runId);
+      if (settings !== null) run.settings = settings;
     }
 
     const cardQuery = statement(

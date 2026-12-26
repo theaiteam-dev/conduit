@@ -27,6 +27,10 @@ it('a v16 database gains the table and keeps its runs', () => {
       saveRunSettings(state, 'r', 9, [{ name: 'a', value: 1.5, source: 'env' }]);
       saveRunSettings(state, 'r', 10, [{ name: 'a', value: 'x\n"y"', source: 'set' }]);
       expect(readRunSettings(state, 'r')).toEqual([{ name: 'a', value: 'x\n"y"', source: 'set' }]);
+      for (const broken of ['[{"na', '{}']) {
+        state.query('UPDATE run_settings SET settings_json = ? WHERE pass = 10').run(broken);
+        expect(() => readRunSettings(state, 'r')).toThrow("corrupt run_settings row for run 'r'");
+      }
     } finally {
       upgraded.close();
     }
@@ -40,5 +44,7 @@ it("takeManifestSettings reads and removes the listener's variable", () => {
   expect(takeManifestSettings(env)).toEqual({ depth: 'deep' });
   expect('CONDUIT_MANIFEST_SETTINGS' in env).toBe(false);
   expect(takeManifestSettings(env)).toEqual({});
-  expect(() => takeManifestSettings({ CONDUIT_MANIFEST_SETTINGS: '[1]' })).toThrow('Invalid CONDUIT_MANIFEST_SETTINGS');
+  for (const broken of ['[1]', '{"depth"']) {
+    expect(() => takeManifestSettings({ CONDUIT_MANIFEST_SETTINGS: broken })).toThrow('Invalid CONDUIT_MANIFEST_SETTINGS');
+  }
 });

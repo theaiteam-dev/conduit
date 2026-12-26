@@ -639,7 +639,9 @@ stations:
 
 **Settings are not for secrets.** Their values are stored in the state DB, printed by
 `conduit run status` and passed to every deterministic command. Read a secret from the
-environment instead.
+environment instead. The loader refuses a `string` setting whose `env` name looks like a
+credential's (it contains, for example, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH` or
+`API_KEY`), and an error about any other such variable does not show its value.
 
 **Declaring.** `type` is `string`, `integer`, `number` or `boolean`. `min` and `max` go
 with the two number types and `enum` with `string`. A setting without a `default` is

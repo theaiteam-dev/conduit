@@ -13,6 +13,7 @@
  * Setting values are stored in the state DB and printed by `run status`, so
  * they are not for secrets.
  */
+import { isSensitiveKey } from '../persistence/db';
 import type {
   ResolvedSetting, SettingDeclaration, SettingSource, SettingType, SettingValue,
 } from '../types/kernel';
@@ -130,6 +131,10 @@ function readDeclaration(name: string, raw: unknown, errors: SettingError[]): Se
   }
   if (raw.env !== undefined && (typeof raw.env !== 'string' || !ENV_NAME_RE.test(raw.env))) {
     bad(`has env ${show(raw.env)}, which is not an environment variable name`);
+  } else if (type === 'string' && raw.env !== undefined && isSensitiveKey(raw.env)) {
+    // A number or a boolean is not a credential, and MAX_TOKENS is a good name for one.
+    bad(`has env ${raw.env}, which looks like the name of a credential. Setting values are stored and printed. ` +
+      'Read a secret from the environment in the station, or use another variable name');
   }
   if (errors.length > before) return null;
   const decl: SettingDeclaration = {
@@ -223,10 +228,11 @@ export function resolveSettings(rawSettings: unknown, input: SettingsInput = {})
       }
       continue;
     }
-    const problem = settingValueProblem(decl, picked.value);
+    let problem = settingValueProblem(decl, picked.value);
     if (problem === null) {
       resolved.push({ name: decl.name, ...picked });
     } else {
+      if (picked.source === 'env' && isSensitiveKey(decl.env!)) problem = `[hidden]${problem.slice(show(picked.value).length)}`;
       errors.push({
         code: 'INVALID_SETTING_VALUE',
         message: `setting '${decl.name}': ${SOURCE_TEXT[picked.source](decl)} gives ${problem}`,
