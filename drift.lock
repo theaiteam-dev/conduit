@@ -98,7 +98,7 @@ sig = "d67f3601f3072343"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/ingress/drain.ts#isOnlyWaiting"
-sig = "4657078546c11817"
+sig = "fc1a48470ddfc604"
 
 [[bindings]]
 doc = "SPEC.md"

@@ -222,11 +222,27 @@ describe('which runs are worth waiting for', () => {
     expect(isOnlyWaiting(db, 'r', NOW_S)).toBe(false); // Still starting: no cards.
     card('r', 'done', 'done', 'complete');
     card('r', 'limited', 'work', 'ready', NOW_S + 60);
-    card('r', 'dependent', 'work', 'waiting');
+    card('r', 'parent', 'split', 'awaiting_children');
+    db.getStateDb().query("UPDATE cards SET parent_id = 'parent' WHERE id = 'limited'").run();
     expect(isOnlyWaiting(db, 'r', NOW_S)).toBe(true);
     expect(isOnlyWaiting(db, 'r', NOW_S + 60)).toBe(false); // The limit has passed.
     card('r', 'busy', 'work', 'working');
     expect(isOnlyWaiting(db, 'r', NOW_S)).toBe(false);
+  });
+
+  it('a card about to run keeps the run worth waiting for, next to a rate limit', () => {
+    run('advanced');
+    card('advanced', 'limited', 'work', 'ready', NOW_S + 60);
+    expect(isOnlyWaiting(db, 'advanced', NOW_S)).toBe(true);
+    card('advanced', 'moved', 'next', 'waiting');
+    expect(isOnlyWaiting(db, 'advanced', NOW_S)).toBe(false);
+
+    run('joined');
+    card('joined', 'limited', 'work', 'ready', NOW_S + 60);
+    card('joined', 'parent', 'split', 'awaiting_children');
+    card('joined', 'child', 'done', 'complete');
+    db.getStateDb().query("UPDATE cards SET parent_id = 'parent' WHERE id = 'child'").run();
+    expect(isOnlyWaiting(db, 'joined', NOW_S)).toBe(false);
   });
 
   it('a held card keeps the run worth waiting for, because an interrupted run with one is not resumed', () => {
@@ -243,6 +259,7 @@ describe('which runs are worth waiting for', () => {
     const [first, second] = [0, 1].map((attempt) => deriveSubflowRunId('r', 'nested', attempt)) as [string, string];
     run(first);
     card(first, 'c', 'work', 'ready', NOW_S + 60);
+    card('r', 'later', 'work', 'waiting'); // The executor starts nothing until the child ends.
     expect(isOnlyWaiting(db, 'r', NOW_S)).toBe(true);
     run(second);
     card(second, 'c', 'work', 'working');

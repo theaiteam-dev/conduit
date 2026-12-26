@@ -31,13 +31,29 @@ function subflowChild(db: ConduitDB, runId: string, card: OpenCard): string | nu
 }
 
 /**
+ * Did a card just become runnable? The executor marks a card that advanced
+ * `waiting` until its next tick makes it `ready`, and leaves a fan-out parent
+ * `awaiting_children` for a moment after its last child finishes. A poll can land
+ * in between, while the only other card is behind a rate limit.
+ */
+function hasCardAboutToRun(db: ConduitDB, runId: string): boolean {
+  return db.getStateDb().query(`
+    SELECT 1 FROM cards c WHERE c.run_id = ? AND c.lane != 'done' AND (
+      c.status = 'waiting' OR (c.status = 'awaiting_children' AND NOT EXISTS (
+        SELECT 1 FROM cards k WHERE k.run_id = c.run_id AND k.parent_id = c.id AND k.lane != 'done')))
+    LIMIT 1`).get(runId) !== null;
+}
+
+/**
  * Is every unfinished card behind a rate limit's `release_at`, or dependent on
  * one that is? A card at a subflow station is `working` while its child run
- * waits, so it is judged by that child. A held card is not counted as waiting:
+ * waits, so it is judged by that child, and the executor starts no other card
+ * until the child ends. A run with no card at work and no rate limit is starting,
+ * finishing or between ticks, so it is not waiting. A held card is not counted as waiting:
  * recovery does not resume an interrupted run that has one.
  */
 export function isOnlyWaiting(db: ConduitDB, runId: string, now: number): boolean {
-  if (getRunParkedRelease(db, runId, now) !== null) return true;
+  if (getRunParkedRelease(db, runId, now) !== null) return !hasCardAboutToRun(db, runId);
   const open = db.getStateDb()
     .query("SELECT status, lane, attempt, release_at FROM cards WHERE run_id = ? AND lane != 'done'")
     .all(runId) as OpenCard[];

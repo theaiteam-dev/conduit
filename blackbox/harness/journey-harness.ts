@@ -1243,6 +1243,9 @@ shutdown_grace_seconds: ${opts.shutdownGraceSeconds}
     listenerStderr: () => listenerStderrBuf,
 
     signalListener(signal, target = "process") {
+      if (target === "group" && !graceful) {
+        throw new Error('signalListener(signal, "group") needs shutdownGraceSeconds above 0: without it the listener has no process group of its own');
+      }
       const { pid } = listenerProc;
       const pids = target === "tree" ? [pid, ...descendantPids(pid)] : [target === "group" ? -pid : pid];
       for (const p of pids) {
@@ -1438,6 +1441,10 @@ shutdown_grace_seconds: ${opts.shutdownGraceSeconds}
       try {
         // With a grace, SIGTERM would wait for the runs a failed test left.
         if (graceful && listenerProc.exitCode === null) harness.signalListener("SIGKILL", "tree");
+      } catch {
+        /* the listener exited first */
+      }
+      try {
         listenerProc.kill();
         await Promise.race([listenerProc.exited, sleep(5000)]);
       } catch {
