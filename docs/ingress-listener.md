@@ -833,9 +833,14 @@ one line per run. When the listener stops, the pass stops too: the folder being 
 finished if there is time, and the next start runs the pass again. When another process
 is already pruning the flow, the next sweep tries again.
 
-The flow's [alert channel](#alerts) gets at most one alert per pass: nothing could be
-removed while more than ten runs are past their limit, the folders still use more than
-`max_size_gb`, or the pass failed. Run `conduit runs prune <flow.yaml> --dry-run` to see why
+The flow's [alert channel](#alerts) gets at most one alert per daily cleanup, when any of
+these is true:
+
+- It removed nothing, and more than ten runs that are past their limit had to be kept.
+- The folders still use more than `max_size_gb` afterwards.
+- It failed.
+
+Run `conduit runs prune <flow.yaml> --dry-run` to see why
 each run is kept.
 
 A keyed run whose files were removed still takes its next event as a new pass, with only

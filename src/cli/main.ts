@@ -1012,7 +1012,7 @@ function formatRunLeaseSkip(runId: string, holderPid: number): string {
  * and either the outcome (terminal) or the held-card count (held). `grant` is
  * what a manual resume adds, shown once the listener has stopped trying.
  */
-export function formatRunState(runId: string, state: RunStateResult, grant?: string, canResume = true): string {
+export function formatRunState(runId: string, state: RunStateResult, grant: string | undefined, canResume: boolean): string {
   switch (state.status) {
     case 'not_found':
       return `run ${runId}: not_found`;
@@ -1025,7 +1025,7 @@ export function formatRunState(runId: string, state: RunStateResult, grant?: str
     case 'halted':
       if (state.recovery === 'pending') return `run ${runId}: interrupted. The listener will resume this run.`;
       if (state.recovery === 'stopped') {
-        return `run ${runId}: the listener stopped trying.${grant ? ` ${grant}` : ''} ${formatHaltedRun(runId, state)}`;
+        return `run ${runId}: the listener stopped trying.${grant && canResume ? ` ${grant}` : ''} ${formatHaltedRun(runId, state, canResume)}`;
       }
       return `run ${runId}: ${formatHaltedRun(runId, state, canResume)}`;
     case 'launch_failed':

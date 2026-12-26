@@ -239,7 +239,8 @@ export function cleanRunFolder(
         if (!visit(dirFd, name, path, keepAll, removable)) empty = false;
       } catch (err) {
         empty = false;
-        if (!keepAll && !kept(path)) leave(path, errorText(err));
+        if (keepAll || kept(path)) report.keptFiles++;
+        else leave(path, errorText(err));
       }
     }
     return empty;

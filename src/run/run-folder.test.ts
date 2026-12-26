@@ -63,11 +63,12 @@ describeLinux('run folder removal (issue #222)', () => {
     put(join(run, 'deep/er/x.json'));
     put(join(run, 'deep/er/x.bin'));
     put(join(run, '.cache/y.json'));
+    put(join(run, '.cache/.z.json'));
     put(join(run, 'gone/z.bin'));
     put(join(run, 'out/any/thing.bin'));
     symlinkSync(join(outside, 'precious.txt'), join(run, 'link.json'));
     const report = clean(['**/*.json', './out/']);
-    expect(report).toMatchObject({ removedFiles: 2, keptFiles: 5, gone: false, left: { count: 0 } });
+    expect(report).toMatchObject({ removedFiles: 2, keptFiles: 6, gone: false, left: { count: 0 } });
     expect(readdirSync(run).sort()).toEqual(['.cache', 'deep', 'link.json', 'out', 'top.json']);
     expect(readdirSync(join(run, 'deep/er'))).toEqual(['x.json']);
     expect(existsSync(join(run, 'out/any/thing.bin'))).toBe(true);
@@ -211,6 +212,13 @@ describeLinux('run folder removal (issue #222)', () => {
       bind(run);
       expect(openRunFolder(root, 'r1')).toEqual({ status: 'refused', reason: 'it is a mount' });
     });
+  });
+
+  (process.getuid?.() === 0 ? it.skip : it)('counts a kept folder it cannot read as kept', () => {
+    put(join(run, 'out/a'));
+    chmodSync(join(run, 'out'), 0);
+    expect(clean(['out'])).toMatchObject({ removedFiles: 0, keptFiles: 1, gone: false, left: { count: 0 } });
+    chmodSync(join(run, 'out'), 0o700);
   });
 
   it('removes a file whose name is not valid UTF-8', () => {

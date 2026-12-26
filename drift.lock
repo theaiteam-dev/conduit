@@ -258,7 +258,7 @@ sig = "108aa1c5b5cb05d2"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/run/run-folder.ts#cleanRunFolder"
-sig = "97f6fb61b6f4d9c9"
+sig = "3471457b98e9fc40"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -498,7 +498,7 @@ sig = "d700190944be8d82"
 [[bindings]]
 doc = "docs/installation.md"
 target = "src/cli/main.ts"
-sig = "373b981a3ddbbcf1"
+sig = "aa97b92652c80af9"
 
 [[bindings]]
 doc = "docs/installation.md"

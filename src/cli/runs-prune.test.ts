@@ -224,6 +224,18 @@ ${retention}
     expect((await cli('run', 'status', '--run', 'r1')).out).not.toContain('resume with');
   });
 
+  it('status does not offer to resume a cleaned run that the listener stopped resuming', async () => {
+    await oldRun('r1', 'ready');
+    db.getStateDb().query("UPDATE runs SET status = 'running', resume_stopped = 1, holder_pid = 1073741824, holder_start_time = 1, holder_clock = ? WHERE run_id = 'r1'")
+      .run(JSON.stringify(['00000000-0000-4000-8000-000000000000', null, null]));
+    db.getStateDb().query(`INSERT INTO ingress_events (event_id, received_at, spawn_state, spawn_attempts, flow_id, flow_path, run_id, substrate_json)
+      VALUES ('e1', 1, 'spawned', 1, 'f', ?, 'r1', '{}')`).run(flowPath);
+    const status = async () => (await cli('run', 'status', '--run', 'r1')).out;
+    expect(await status()).toMatch(/the listener stopped trying\..*resume with/);
+    await cli('runs', 'prune', flowPath);
+    expect(await status()).not.toContain('resume with');
+  });
+
   it('a resume of every run of the flow skips it and drives the others', async () => {
     await oldRun('r1', 'ready');
     finish = 'ready';

@@ -84,6 +84,8 @@ export function openDirAt(parentFd: number, name: EntryName, deps: AnchoredDeps 
 /**
  * Remove `name` inside `parentFd` and, for a directory, everything in it,
  * through descriptors. A link is removed, never followed. Missing is done.
+ * It enters mounts. Its callers remove only session files and folders that
+ * this code made; run folders go through `cleanRunFolder`, which does not.
  */
 export function removeAt(parentFd: number, name: EntryName, deps: AnchoredDeps = {}): void {
   // `at` allows it, to list a directory.

@@ -22,7 +22,8 @@ const served = (...names: string[]) => names.map((flowName) => ({ flowName, flow
 const create = (prune: PruneSeam, flows = served('a')) => createDailyRetention({
   db, prune, now: () => clock, alerts: { alert: async (a) => { alerts.push(a); }, channels: { a: '#a' }, globalAlertChannel: '#ops' },
 }, flows);
-const settle = () => Bun.sleep(5);
+/** Everything here is chained promises, which all run before the next timer. */
+const settle = () => new Promise((done) => setTimeout(done, 0));
 
 describe('the daily pass', () => {
   it('runs once a day per flow, one flow after the other, across restarts', async () => {
@@ -31,7 +32,7 @@ describe('the daily pass', () => {
     const prune: PruneSeam = async ({ flowPath }) => {
       expect(++active).toBe(1);
       ran.push(flowPath);
-      await Bun.sleep(1);
+      await Promise.resolve();
       active--;
       return { alert: null };
     };

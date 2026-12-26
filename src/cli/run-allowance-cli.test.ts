@@ -350,7 +350,7 @@ it('run status says what a manual resume grants once the listener has stopped', 
     adapter: { call: async () => { throw new Error('unused'); } }, runEngine: runExecutor, prereqs: [],
   });
   expect(out[0]).toContain('the listener stopped trying. A manual resume grants a new token, cost and wall-clock allowance. halted (');
-  expect(formatRunState(RUN, getRunState(db, RUN))).toContain('stopped trying. halted');
+  expect(formatRunState(RUN, getRunState(db, RUN), undefined, true)).toContain('stopped trying. halted');
 });
 
 it('says that a manual resume of a run with several passes keeps its shared token budget', async () => {

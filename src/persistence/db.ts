@@ -3772,7 +3772,8 @@ export function withReadOnlyConduitDB<T>(paths: DatabasePaths, read: (db: Condui
  * The same read-only opening for a command that awaits something between its
  * reads, such as `conduit runs prune --dry-run` running `confirm`. It takes no
  * snapshot, which would stop the engine's WAL from being checkpointed for that
- * long. The caller closes the databases.
+ * long. So two reads can see different states, as in a pass that is not a dry
+ * run. The caller closes the databases.
  */
 export function openReadOnlyConduitDB(paths: DatabasePaths): ConduitDB {
   return readOnly(paths, (db) => ({ db }), false).db;

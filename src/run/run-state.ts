@@ -190,7 +190,7 @@ export function formatParkedRun(runId: string, flow: string, releaseAt: number):
 }
 
 /** The `run status` line for a halt that left cards unfinished (issue #83). `canResume` is false once its files were removed. */
-export function formatHaltedRun(runId: string, state: Extract<RunStateResult, { status: 'halted' }>, canResume = true): string {
+export function formatHaltedRun(runId: string, state: Extract<RunStateResult, { status: 'halted' }>, canResume: boolean): string {
   const { cause, unfinished, flow } = state;
   return `halted${cause === null ? '' : ` (${formatRunStop(cause)})`} with ${unfinished} unfinished card${unfinished === 1 ? '' : 's'}` +
     (canResume ? `; resume with: ${resumeCommand(runId, flow)}` : '');
