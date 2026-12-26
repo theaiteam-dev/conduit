@@ -8,15 +8,21 @@
  * model output against the config-declared shape at runtime.
  *
  * The executor (WI-356) calls `buildOutputSchema` and passes the result as
- * `TransformContext.schema`.
+ * `TransformContext.schema`, and validates a harness station's output file with
+ * it. The agent-sdk StructuredOutput path (worker/structured-output.ts) calls
+ * `validateAgainstFields` too, so one declaration means one thing (issue #228).
+ * `outputSchemaProblems` is the loader's check of the declaration itself.
  *
  * Invariants enforced by `validate`:
  *   - Non-object inputs (null, array, primitives, undefined) → ok:false.
  *   - Missing REQUIRED field → ok:false naming the specific absent field.
- *   - Present field with wrong runtime type → ok:false naming the field.
+ *   - Present field with wrong runtime type → ok:false naming the field. A
+ *     list or null is not an object, and NaN and infinities are not numbers.
+ *   - Present field that breaks a declared rule (min_items, max_items, unique,
+ *     items, min_length, item_min_length) → ok:false naming field and rule.
  *   - Absent OPTIONAL field → ok:true (field is simply not in the output).
  *   - Present OPTIONAL field with wrong runtime type → ok:false naming it.
- *   - Presence check uses `in` (not truthiness), so falsy-but-valid values
+ *   - Presence check is on own keys (not truthiness), so falsy-but-valid values
  *     (false, 0, '') are correctly recognised as present.
  */
 
@@ -46,6 +52,65 @@ export function buildOutputSchema(
 }
 
 // ---------------------------------------------------------------------------
+// Declaration check (flow load)
+// ---------------------------------------------------------------------------
+
+const ITEM_TYPES = ['string', 'number', 'boolean', 'object'];
+const FIELD_TYPES = [...ITEM_TYPES, 'array'];
+
+/** The optional rules of a field, copied from flow.yaml as declared. */
+export const OUTPUT_FIELD_RULES = ['items', 'min_items', 'max_items', 'unique', 'min_length', 'item_min_length'] as const;
+
+const show = (value: unknown): string => (typeof value === 'number' ? String(value) : JSON.stringify(value));
+
+/** Every mistake in an `output_schema.fields` declaration, each naming its field. */
+export function outputSchemaProblems(fields: unknown): string[] {
+  if (!Array.isArray(fields)) return ['fields must be a list of mappings'];
+  return fields.flatMap((raw: unknown, i) => {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return [`fields[${i}] must be a mapping`];
+    const field = raw as Record<string, unknown>;
+    const named = typeof field.name === 'string' && field.name !== '';
+    const label = named ? `field '${field.name}'` : `fields[${i}]`;
+    return [...(named ? [] : ['needs a name']), ...fieldRuleProblems(field)].map((problem) => `${label} ${problem}`);
+  });
+}
+
+function fieldRuleProblems(field: Record<string, unknown>): string[] {
+  const { type, items, unique, min_items: min, max_items: max } = field;
+  if (!FIELD_TYPES.includes(type as string)) {
+    return [type === undefined ? `needs a type: ${FIELD_TYPES.join(', ')}` : `has unknown type ${show(type)}. Use ${FIELD_TYPES.join(', ')}`];
+  }
+  const problems: string[] = [];
+  const has = (rule: string): boolean => field[rule] !== undefined;
+
+  for (const rule of ['items', 'min_items', 'max_items', 'unique']) {
+    if (has(rule) && type !== 'array') problems.push(`sets ${rule}, which needs type: array`);
+  }
+  if (has('min_length') && type !== 'string') {
+    problems.push(`sets min_length, which needs type: string${type === 'array' ? '. Use item_min_length for the items' : ''}`);
+  }
+  if (has('item_min_length') && !(type === 'array' && items === 'string')) {
+    problems.push('sets item_min_length, which needs type: array and items: string');
+  }
+  if (has('items') && !ITEM_TYPES.includes(items as string)) {
+    problems.push(`has unknown items type ${show(items)}. Use ${ITEM_TYPES.join(', ')}`);
+  }
+  if (has('unique') && typeof unique !== 'boolean') problems.push('unique must be true or false');
+  if (unique === true && type === 'array' && items !== 'string' && items !== 'number') {
+    problems.push('sets unique, which needs items: string or items: number');
+  }
+  for (const rule of ['min_items', 'max_items', 'min_length', 'item_min_length']) {
+    if (has(rule) && !isCount(field[rule])) problems.push(`${rule} must be a whole number of 0 or more, got ${show(field[rule])}`);
+  }
+  if (isCount(min) && isCount(max) && min > max) problems.push(`min_items ${min} is above max_items ${max}`);
+  return problems;
+}
+
+function isCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+// ---------------------------------------------------------------------------
 // Validation logic (pure, no I/O, no process.env)
 // ---------------------------------------------------------------------------
 
@@ -53,59 +118,77 @@ type ValidationResult =
   | { ok: true; value: Record<string, unknown> }
   | { ok: false; error: string };
 
-/**
- * Validate `value` against the declared field list.
- *
- * Separated from the factory so it is independently unit-testable and keeps
- * the returned closure small.
- */
-function validateAgainstFields(value: unknown, fields: StationOutputField[]): ValidationResult {
-  // ── AC4: non-object guard ─────────────────────────────────────────────────
-  // `typeof null === 'object'` and `typeof [] === 'object'` — both must be
-  // explicitly excluded before treating the value as a plain object.
-  if (value === null) {
-    return { ok: false, error: 'Expected a plain object but received null' };
-  }
-  if (Array.isArray(value)) {
-    return { ok: false, error: 'Expected a plain object but received an array' };
-  }
-  if (typeof value !== 'object') {
-    return {
-      ok: false,
-      error: `Expected a plain object but received ${typeof value}`,
-    };
-  }
+/** What a JSON value is, in the words flow.yaml uses for types. */
+function typeName(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  if (typeof value === 'number' && !Number.isFinite(value)) return 'a number that is not finite';
+  return typeof value;
+}
 
+/** Characters (code points) in the string, not counting leading and trailing whitespace. */
+function visibleLength(value: string): number {
+  return [...value.trim()].length;
+}
+
+const count = (n: number, noun: string): string => `${n} ${noun}${n === 1 ? '' : 's'}`;
+
+/** What is wrong with a value of a declared type, or undefined. */
+function valueProblem(value: unknown, type: string | undefined, minLength: number | undefined): string | undefined {
+  if (type !== undefined && typeName(value) !== type) {
+    const hint = type === 'object' && Array.isArray(value) ? '. Declare a list as type: array' : '';
+    return `has wrong type: expected ${type} but got ${typeName(value)}${hint}`;
+  }
+  if (minLength !== undefined && visibleLength(value as string) < minLength) {
+    return `has ${count(visibleLength(value as string), 'character')} not counting surrounding whitespace, needs at least ${minLength}`;
+  }
+  return undefined;
+}
+
+function fieldProblem(value: unknown, field: StationOutputField): string | undefined {
+  const name = `Field "${field.name}"`;
+  const problem = valueProblem(value, field.type, field.min_length);
+  if (problem !== undefined) return `${name} ${problem}`;
+  if (field.type !== 'array') return undefined;
+
+  const list = value as unknown[];
+  if (field.min_items !== undefined && list.length < field.min_items) {
+    return `${name} has ${count(list.length, 'item')}, needs at least ${field.min_items}`;
+  }
+  if (field.max_items !== undefined && list.length > field.max_items) {
+    return `${name} has ${count(list.length, 'item')}, allows at most ${field.max_items}`;
+  }
+  const firstIndex = new Map<unknown, number>();
+  for (const [i, item] of list.entries()) {
+    const itemProblem = valueProblem(item, field.items, field.item_min_length);
+    if (itemProblem !== undefined) return `${name} item [${i}] ${itemProblem}`;
+    if (field.unique !== true) continue;
+    const first = firstIndex.get(item);
+    if (first !== undefined) return `${name} item [${i}] repeats item [${first}], and items must be unique`;
+    firstIndex.set(item, i);
+  }
+  return undefined;
+}
+
+/**
+ * Validate `value` against the declared field list. The one validator for
+ * transform stations, harness output files and agent-sdk StructuredOutput.
+ * Reports the first problem.
+ */
+export function validateAgainstFields(value: unknown, fields: StationOutputField[]): ValidationResult {
+  if (typeName(value) !== 'object') {
+    const got = Array.isArray(value) ? 'an array' : typeName(value);
+    return { ok: false, error: `Expected a plain object but received ${got}` };
+  }
   const obj = value as Record<string, unknown>;
 
-  // ── AC1 / AC2 / AC3 / AC5: field validation ───────────────────────────────
   for (const field of fields) {
-    const isPresent = field.name in obj;
-
-    if (!isPresent) {
-      if (field.required) {
-        // AC2: required field absent → name it explicitly.
-        return {
-          ok: false,
-          error: `Required field "${field.name}" is missing from the output`,
-        };
-      }
-      // AC5: optional field absent → valid, skip type check.
+    if (!Object.hasOwn(obj, field.name)) {
+      if (field.required) return { ok: false, error: `Required field "${field.name}" is missing from the output` };
       continue;
     }
-
-    // Field is present — check its runtime type (handles required AND optional).
-    // AC3 / AC5: wrong type → name the offending field.
-    const fieldValue = obj[field.name];
-    if (typeof fieldValue !== field.type) {
-      return {
-        ok: false,
-        error:
-          `Field "${field.name}" has wrong type: expected ${field.type} but got ${typeof fieldValue}`,
-      };
-    }
+    const error = fieldProblem(obj[field.name], field);
+    if (error !== undefined) return { ok: false, error };
   }
-
-  // AC1: all fields pass → return narrowed value.
   return { ok: true, value: obj };
 }

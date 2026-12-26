@@ -568,8 +568,20 @@ export interface ImageInputDeclaration {
 /** One declared field in a model station's output schema. */
 export interface StationOutputField {
   name: string;
+  /** string | number | boolean | object | array; checked at load by outputSchemaProblems. */
   type: string;
   required: boolean;
+  /** `type: array`: the type of every item (string | number | boolean | object). */
+  items?: string;
+  /** `type: array`: fewest and most items. */
+  min_items?: number;
+  max_items?: number;
+  /** `type: array` of strings or numbers: no two items are equal. */
+  unique?: boolean;
+  /** `type: string`: fewest characters, not counting leading and trailing whitespace. */
+  min_length?: number;
+  /** `items: string`: the same rule for every item. */
+  item_min_length?: number;
 }
 
 /** Declared output schema for a model (transform/agentic) station (WI-351). */

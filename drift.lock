@@ -3,7 +3,7 @@ version = 1
 [[bindings]]
 doc = "CLAUDE.md"
 target = "SPEC.md#the-rework-loop-and-its-four-bounding-guards"
-sig = "0752ba2f8b5d7a01"
+sig = "590ee08aafd66b64"
 
 [[bindings]]
 doc = "CLAUDE.md"
@@ -69,6 +69,31 @@ sig = "628a62f47032a145"
 doc = "SPEC.md"
 target = "src/flow/load.ts#validateSkipWhen"
 sig = "91057f5c2aad130c"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/flow/schema.ts#fieldProblem"
+sig = "db5c51232f7e4504"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/flow/schema.ts#fieldRuleProblems"
+sig = "1661114a17375641"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/flow/schema.ts#outputSchemaProblems"
+sig = "0f0b51bea1c64674"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/flow/schema.ts#validateAgainstFields"
+sig = "1748540e6d67c1b2"
+
+[[bindings]]
+doc = "SPEC.md"
+target = "src/flow/schema.ts#valueProblem"
+sig = "d67f3601f3072343"
 
 [[bindings]]
 doc = "SPEC.md"
@@ -199,6 +224,16 @@ sig = "789d8a3c7b448ad9"
 doc = "SPEC.md"
 target = "src/worker/worker-entry.ts#makeRunStation"
 sig = "8b2beeae3949569f"
+
+[[bindings]]
+doc = "docs/agent-sdk-structured-output.md"
+target = "src/worker/structured-output.ts#structuredOutputSchema"
+sig = "e5e4a421976dd8cd"
+
+[[bindings]]
+doc = "docs/agent-sdk-structured-output.md"
+target = "src/worker/structured-output.ts#validateStructuredOutput"
+sig = "a36ad25495879f38"
 
 [[bindings]]
 doc = "docs/ingress-listener.md"

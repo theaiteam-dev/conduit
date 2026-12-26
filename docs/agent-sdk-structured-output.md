@@ -19,9 +19,23 @@ outputs: [check.json]
 
 Tell the agent to return `{ "answer": "..." }` through `StructuredOutput`.
 The adapter supplies the SDK's `outputFormat` JSON schema from the declared
-fields. Supported field types are `string`, `number`, `boolean`, and `object`;
-unknown fields are rejected. Object fields must be non-null objects, not arrays.
-Nested object contents have no further constraints. Optional fields may be omitted.
+fields. The field types and rules are those of every
+[`output_schema`](../SPEC.md#4-the-routing--flowyaml-the-engineconfig-seam),
+checked by the same validator. In addition, undeclared fields are rejected.
+
+| `output_schema` | JSON Schema given to the SDK |
+|---|---|
+| `type` | `type` |
+| `items` | `items: { type }` |
+| `min_items`, `max_items` | `minItems`, `maxItems` |
+| `unique: true` | `uniqueItems: true` |
+| `min_length`, `item_min_length` | `minLength` |
+
+The Claude Code CLI in the pinned SDK (0.3.284) accepts all of these keywords, sends
+them to the model as the tool's input schema and refuses a call that breaks one.
+`minLength` counts whitespace at the start and end and `min_length` does not. The
+engine's own check refuses a padded string that the CLI let through, and the model
+is told why.
 
 The first resolved declared output receives the JSON result. The card must own
 the output entry itself, even if ordinary tool writes use the project boundary.

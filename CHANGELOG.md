@@ -11,8 +11,36 @@ historical context, not public releases or public repository history.
 
 ## [Unreleased]
 
+### Breaking
+
+- `output_schema` fields declared `type: object` no longer accept a list or
+  `null` on transform and harness stations
+  ([#228](https://github.com/theaiteam-dev/conduit/issues/228)). A flow that
+  declared a list as `type: object` still loads, but its station now fails and
+  the error says to use `type: array`. Before upgrading, change each one:
+
+  ```yaml
+  # before
+  - { name: children, type: object, required: true }
+  # after
+  - { name: children, type: array, items: object, required: true }
+  ```
+
+  `items` is optional. `type: number` also refuses `NaN` and infinities.
+- An unknown `output_schema` type, such as `strng`, is now a load error
+  (`INVALID_OUTPUT_SCHEMA`). Before, the flow loaded and the station refused
+  every answer.
+
 ### Added
 
+- `output_schema` can describe lists: `type: array` with `items`, `min_items`,
+  `max_items`, `unique` and `item_min_length`. String fields accept
+  `min_length`. Transform stations, harness stations and `StructuredOutput` on
+  `agent-sdk` use one validator, and the SDK is given the matching JSON Schema
+  ([#228](https://github.com/theaiteam-dev/conduit/issues/228)).
+- A transform station's `model-incompatible` scrap reason now names the field
+  and the rule that failed, when the answer could be parsed:
+  `model-incompatible: Field "names" has 2 items, needs at least 3` (#228).
 - Model gate critics accept `check.critic.params` and an optional per-attempt
   `check.critic.timeout_ms` ([#170](https://github.com/theaiteam-dev/conduit/issues/170)).
 

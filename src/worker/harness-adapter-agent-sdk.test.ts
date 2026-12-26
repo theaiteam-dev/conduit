@@ -1175,8 +1175,8 @@ describe('opt-in StructuredOutput', () => {
         // SDK execution errors keep the existing failure classification.
         expect(caught).toMatchObject({ code: mode === 'error' ? 'harness-nonzero-exit' : 'harness-invalid-structured-output' });
         const reason = {
-          missing: 'StructuredOutput must be an object',
-          malformed: 'StructuredOutput has invalid answer',
+          missing: 'StructuredOutput: Expected a plain object but received undefined',
+          malformed: 'StructuredOutput: Field "answer" has wrong type: expected string but got number',
           unapproved: 'not approved by the tool gate',
           'subagent-only': 'not approved by the tool gate',
           'missing-root': 'could not write StructuredOutput',

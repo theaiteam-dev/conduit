@@ -4011,7 +4011,11 @@ async function executeTransformStation(args: TransformArgs): Promise<boolean> {
       if (pendingIntentKey !== null) {
         discardIntent(stateDb, pendingIntentKey);
       }
-      advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, 'scrap', 'scrapped', 0, transformResult.reason, runId);
+      advanceCard(stateDb, db, cardId, stationId, card.lane, card.attempt, 'scrap', 'scrapped', 0,
+        // Issue #228: name the field and rule that failed. buildOutputSchema's
+        // errors hold declared names, types and counts, never model output.
+        transformResult.validationError !== undefined ? `${transformResult.reason}: ${transformResult.validationError}` : transformResult.reason,
+        runId);
       return true;
     }
 

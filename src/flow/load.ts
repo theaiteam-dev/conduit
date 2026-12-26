@@ -27,6 +27,8 @@
  *   13. MISSING_PROMPT_VERSION — model station has no prompt_version
  *   14. Prompt file not on disk (worker and gate-critic), named in error
  *   15. MISSING_OUTPUT_SCHEMA — model station has no output_schema
+ *   15a. INVALID_OUTPUT_SCHEMA — an output_schema field has an unknown type or a
+ *        rule that does not fit it (#228). Checked with or without `next`.
  *   16. UNDECLARED_PROMPT_INPUT — prompt {{ref}} not in station's declared inputs
  */
 
@@ -53,6 +55,7 @@ import type {
 import { findCycleNodes } from './dag-utils';
 import { validateTokenWeights } from '../control/token-weights';
 import { FEEDBACK_INPUT } from './render';
+import { OUTPUT_FIELD_RULES, outputSchemaProblems } from './schema';
 import { harnessOutputInputOverlap } from './resolve-output';
 import { SERVICE_NAME } from '../worker/harness-config';
 import { describeUnsafeToken, unsafeCommandTokens } from '../worker/deterministic';
@@ -182,6 +185,13 @@ interface RawOutputField {
   name?: string;
   type?: string;
   required?: boolean;
+  /** Untrusted: outputSchemaProblems checks these in collectErrors. */
+  items?: unknown;
+  min_items?: unknown;
+  max_items?: unknown;
+  unique?: unknown;
+  min_length?: unknown;
+  item_min_length?: unknown;
 }
 
 /** Parsed critic block inside a station's check config. */
@@ -372,7 +382,11 @@ export const FLOW_KEYS = {
     worker: {
       kind: true, role: true, model: true, command: true, args: true, timeout_seconds: true,
       idle_timeout_seconds: true, prompt_file: true, prompt_version: true, params: true,
-      output_schema: { fields: { name: true, type: true, required: true } },
+      output_schema: { fields: {
+          name: true, type: true, required: true, items: true, min_items: true, max_items: true,
+          unique: true, min_length: true, item_min_length: true,
+        },
+      },
       uses: true, harness: true, agent: true, run_as: true, service: true, switch_caps: true,
       flow: true, session: { key: true }, tools: true, unrestricted_tools: true,
     },
@@ -580,6 +594,8 @@ function buildStationConfig(
         name: f.name ?? '',
         type: f.type ?? '',
         required: f.required ?? false,
+        // collectErrors has validated each declared rule.
+        ...Object.fromEntries(OUTPUT_FIELD_RULES.flatMap((rule) => (f[rule] !== undefined ? [[rule, f[rule]]] : []))),
       })),
     };
   }
@@ -1794,6 +1810,15 @@ function collectErrors(
   // Stations without a `next` field are not yet wired into the declared topology
   // and therefore skip these validations (preserves pre-WI-351 fixture compatibility).
   const bashAllowList = yaml.security?.bash?.allow;
+
+  // 15a. Every declared output schema, whatever the station's kind or `next`.
+  for (const station of stations) {
+    const fields: unknown = station.worker?.output_schema?.fields;
+    if (fields === undefined) continue;
+    for (const problem of outputSchemaProblems(fields)) {
+      errors.push({ code: 'INVALID_OUTPUT_SCHEMA', message: `station '${station.id}' output_schema ${problem}` });
+    }
+  }
 
   // 11a. Runs for every deterministic station, with or without `next`: the
   // spawn check refuses the same command on both.

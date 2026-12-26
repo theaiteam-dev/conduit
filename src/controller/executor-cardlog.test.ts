@@ -401,7 +401,7 @@ describe('runExecutor — scrap records entered_lane + terminal (WI-381 AC3, FR-
     expect(term).toHaveLength(1);
     expect(term[0]!.reason.length).toBeGreaterThan(0);
     // The scrap cause is the model-incompatible transform result.
-    expect(term[0]!.reason).toMatch(/model/i);
+    expect(term[0]!.reason).toMatch(/^model-incompatible: .*"/);
   });
 });
 

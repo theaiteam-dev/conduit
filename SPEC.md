@@ -451,6 +451,42 @@ security:                      # the Law (§7)
   network_egress: deny         # warns at load, enforcement pending (#173)
 ```
 
+**Output schema — `worker.output_schema.fields`.** Each entry names one top-level field of
+the JSON object the station must produce:
+
+```yaml
+output_schema:
+  fields:
+    - { name: summary, type: string, required: true, min_length: 1 }
+    - { name: detail, type: object }          # required defaults to false
+    - name: names
+      type: array
+      required: true
+      items: string
+      item_min_length: 1
+      min_items: 3
+      max_items: 8
+      unique: true
+```
+
+| Key | Applies to | Rule |
+|---|---|---|
+| `type` | every field | `string`, `number`, `boolean`, `object` or `array`. `object` refuses a list and `null`. `number` refuses `NaN` and infinities |
+| `min_length` | `type: string` | fewest characters, not counting whitespace at the start and end, so whitespace alone counts as 0 |
+| `items` | `type: array` | type of every item: `string`, `number`, `boolean` or `object`. Without it, items can be anything |
+| `item_min_length` | `items: string` | `min_length` for every item |
+| `min_items`, `max_items` | `type: array` | fewest and most items, both inclusive |
+| `unique` | `items: string` or `items: number` | with `true`, no two items are equal. Strings are compared exactly |
+
+An optional field may be absent, but when present it follows its rules. The loader rejects
+an unknown type, a rule on the wrong type, a count that is not a whole number of 0 or more,
+and `min_items` above `max_items` (`INVALID_OUTPUT_SCHEMA`), naming the station and field.
+Transform output, a harness station's `outputs[0]` and an `agent-sdk` `StructuredOutput`
+result go through one validator. Its error names the field, for example
+`Field "names" has 2 items, needs at least 3`. An invalid answer spends an execution attempt
+(§6 guard 2). The contents of an object and of object items are not checked. Use a
+deterministic station for rules beyond these.
+
 **Card scope — `input_scope` / `output_scope` (fan-out children).** By default a
 station's declared `inputs` are read from `<project_root>/<name>` and its declared
 `outputs` written back there — a single static name per station. That is wrong for
@@ -993,7 +1029,8 @@ express it (this is why Conduit is a state machine, not Airflow). It is bounded 
    the API.)*
 2. **Per-execution-attempt cap.** Integrity-fail / parse-fail retries are bounded
    separately from quality rework (rev-1 H5) → on exhaustion, scrap with a
-   `model-incompatible`/`integrity` reason. A transform gate critic's failure
+   `model-incompatible`/`integrity` reason. A transform maker whose output parsed but broke
+   its `output_schema` gives `model-incompatible: <validator error>`. A transform gate critic's failure
    scraps under a reason naming its class instead: `critic-verdict-invalid:
    <validator error>` (parsed, failed the verdict schema),
    `critic-reject-without-findings`, `critic-verdict-unparseable`,
