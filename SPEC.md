@@ -270,7 +270,7 @@ against the matrix.
 | Event | Transition |
 |---|---|
 | Worker crash mid-`working` | → `interrupted`; reconcile re-hydrates (§9). Effectful side effects guarded by intent log (§5). |
-| Provider **rate limit** mid-`working` (harness) | → back to `ready` at the SAME lane, `cards.release_at` stamped with the provider's reported reset. Consumes **neither** the rework cap nor the execution-attempt cap: the work never ran and nothing was billed. This holds on a rework invocation exactly as on the first — a cap that lands after a QC reject parks the card, it does not scrap it. The release gate (§8) keeps the card undispatchable until then, and the liveness watchdog does not read a gated card as a stall — but the **consumption andon still applies**, so a cap the run cannot afford to wait out halts it rather than idling. That halt is **parked and resumable**, not a failure: nothing is scrapped, the card stays `ready` behind its gate, the run is recorded `status='halted', outcome='parked'`, and the operator is told the soonest `release_at` and the `conduit resume` command. A gate counts as a cap only when the card_log attributes it to one — the fan-out stagger (§8) stamps the same `release_at` column, and a run holding only stagger gates was halted for some other reason, so it must read as a plain halt. Under the ingress listener (§4A) that resume is automatic: the exit watchers keep the event `spawned` and the sweep issues `conduit resume` once the gate passes. An **effectful** station is the exception to all of this: its invoke is the billed or irreversible act, so a cap says only how the invocation ended, not whether its side effects landed first. A pending outbox intent (§5) therefore escalates to `hold` rather than parking, since a park spends no attempt and would re-dispatch at the same idempotency key, which reconcile can only ever answer `escalate_hold`. Because a park consumes none of the four guards, the parks themselves are bounded: a card that hits the cap `MAX_CONSECUTIVE_RATE_LIMIT_PARKS` times in a row without the station running escalates to `hold` rather than parking again, so a failure misreported as a cap — or a cap that never clears — ends in front of a human instead of looping. |
+| Provider **rate limit** mid-`working` (harness) | → back to `ready` at the SAME lane, `cards.release_at` stamped with the provider's reported reset. Consumes **neither** the rework cap nor the execution-attempt cap: the work never ran and nothing was billed. This holds on a rework invocation exactly as on the first — a cap that lands after a QC reject parks the card, it does not scrap it. The release gate (§8) keeps the card undispatchable until then, and the liveness watchdog does not read a gated card as a stall — but the **consumption andon still applies**, so a cap the run cannot afford to wait out halts it rather than idling: when every unfinished card waits on a provider and the soonest reset comes no earlier than the run's wall-clock deadline, the run halts at once and keeps the rest of its wall clock for the resume (§8). That halt is **parked and resumable**, not a failure: nothing is scrapped, the card stays `ready` behind its gate, the run is recorded `status='halted', outcome='parked'`, and the operator is told the soonest `release_at` and the `conduit resume` command. A gate counts as a cap only when the card_log attributes it to one — the fan-out stagger (§8) stamps the same `release_at` column, and a run holding only stagger gates was halted for some other reason, so it must read as a plain halt. Under the ingress listener (§4A) that resume is automatic: the exit watchers keep the event `spawned` and the sweep issues `conduit resume` once the gate passes. An **effectful** station is the exception to all of this: its invoke is the billed or irreversible act, so a cap says only how the invocation ended, not whether its side effects landed first. A pending outbox intent (§5) therefore escalates to `hold` rather than parking, since a park spends no attempt and would re-dispatch at the same idempotency key, which reconcile can only ever answer `escalate_hold`. Because a park consumes none of the four guards, the parks themselves are bounded: a card that hits the cap `MAX_CONSECUTIVE_RATE_LIMIT_PARKS` times in a row without the station running escalates to `hold` rather than parking again, so a failure misreported as a cap — or a cap that never clears — ends in front of a human instead of looping. |
 | Card becomes `ready` at a station whose `skip_when` predicate matches (§4) | `SKIP`: → the station's declared `next`, `status=waiting` (or `lane=done, status=complete` when the station is the last one, as `INTEGRITY_PASS` does). Legal only from `ready`. The station never runs: no claim, no worker, no checkpoint (§5). Consumes **neither** the execution-attempt cap nor the rework cap. A `card_log` row records the predicate and the value it read. A predicate that cannot be evaluated (missing seed file or output checkpoint, missing field, type mismatch) holds the card (`status=held`, lane unchanged) instead of choosing skip or run. |
 | `MARK_DONE` fails the Summary Hook (integrity) | → back to `working`, counts against the **execution-attempt** cap (§7), not the rework cap. |
 | QC reject, under cap | → `on_reject` lane, `attempt++`, `status=waiting`. |
@@ -729,7 +729,7 @@ journal spans are all keyed per card, so a pass never replays or collides with a
 pass. The run token budget is a ceiling over all passes together: `--append-pass` caps a
 pass at what earlier passes left and refuses one when nothing is left, and `conduit
 resume` of a run that has taken more than one pass applies the same cap and refusal. The
-wall-clock budget is per pass. A pass's invocation may name the ingress events it covers
+wall-clock budget is per pass: seeding a pass starts a new wall-clock allowance (§8). A pass's invocation may name the ingress events it covers
 (`--pass-event`); the kernel records them in `run_pass_events` in the same transaction
 that seeds the entry card. An invocation whose events are all already recorded exits 0
 without seeding, so a repeated launch is a no-op; one that mixes recorded and new events
@@ -840,7 +840,8 @@ reply provisionally against the interruption limit. Return that attempt
 on lease acquisition. A shared version pin alone cannot authorize automatic
 recovery. Check every selected flow version before driving a bare resume.
 A new event on a concluded keyed run may start a pass under a different
-version (§5). Preserve the pass budget, checkpoint and pending outbox rules.
+version (§5). Preserve the checkpoint and pending outbox rules, and give the
+resume only what is left of the run's allowance (§8). If nothing is left, refuse it.
 Never rebind automatically. Log each attempt as `interrupted-resume` and a successful
 completion as `interrupted-resume-complete`. Stop and alert once
 with the manual command on refusal or after three interrupted resumes
@@ -848,6 +849,8 @@ without a completed station. Persist the count and stop decision across
 restarts. Record the pending notice with the stop so a restart can
 dispatch it. A station commit resets the count. A manual resume clears both.
 Run status reports pending recovery or the stop and manual command.
+If a resume halts on its budget after its listener has died, the next
+listener records that stop and sends the alert.
 
 **Shutdown.** `shutdown_grace_seconds` in the engine manifest is how long the first
 SIGTERM or SIGINT waits for live runs. The default, 0, exits at once. Above 0, close the
@@ -1459,6 +1462,27 @@ breakdown that does not account for the whole reported total counts the differen
 which the journal records as uncached input so a journal-derived budget counts it too. The
 journal keeps raw figures; `conduit run status` prints the budget figure beside the raw one
 when they differ.
+
+**Allowances across resumes (issue #226).** A run gets one allowance of `max_tokens` and
+`wall_clock_minutes` when it is launched. A resume that no person asked for shares it: the
+listener's resume after an interruption, after a rate-limit park, or after a human reply gets
+only what is left. A subflow child follows the resume of its parent. This holds for every run,
+so neither a completed station nor a new process adds budget. When nothing is left of either,
+the resume is refused with a `budget_exceeded` cause, and the listener stops recovery and
+alerts once (§4A).
+
+- *Tokens* already spent are read from the journal, weighted as above. The total is a lower
+  bound: a harness call that was killed leaves no journal row, so its tokens are not in it
+  (issue #201).
+- *Wall clock* already used is the time drivers have run the engine, kept in
+  `runs.driven_seconds`. The driver saves it every 5 seconds, at exit and on SIGTERM. Waiting in
+  the process for a rate limit counts. Time with no driver never does: after a crash, while
+  parked, or while a card waits for a person after the driver has exited.
+- A manual `conduit resume` starts a new allowance. For a run with one pass that is tokens and
+  wall clock. For a run with several passes it is wall clock only, because its passes share one
+  token budget. Later automatic resumes deduct from the new allowance.
+- Wall clock is per pass. Tokens are per run.
+
 2. **Liveness watchdog** (rev-1 C5) — "no card has changed lane in `no_progress_minutes`
    AND no worker is active" → **immediate** deadlock alert *with the blocking reason*.
    Catches a *stalled* flow (dep scrapped, `hold` with no human, no idle worker) that

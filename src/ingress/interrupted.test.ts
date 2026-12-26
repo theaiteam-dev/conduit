@@ -8,7 +8,7 @@ import { cgroupIdentity, leaseClock } from '../run/run-lock';
 import { acquireResumeLease, claimIsLive } from '../run/interruption';
 import { getRunState } from '../run/run-state';
 import { processStartTime } from '../worker/cgroup-containment';
-import { reserveResume, runGatedHitlResume, startGatedResume } from './gated-resume';
+import { newResumeClaim, reserveResume, runGatedHitlResume, startGatedResume } from './gated-resume';
 import { processSlackInteractive, resumeAfterHitlReply } from './adapters/slack-events';
 import { resumeInterruptedRuns } from './interrupted';
 import type { ParkedResumeDeps } from './parked';
@@ -546,4 +546,23 @@ test('deleting a run clears pending notices and dependencies before the ID can b
   expect(alerts).toEqual([]);
   expect(db.getStateDb().query('SELECT * FROM subflow_holds').all()).toEqual([]);
   expect(db.getStateDb().query('SELECT * FROM pending_hitl_resumes').all()).toEqual([]);
+});
+
+test('a budget halt whose supervising listener died is stopped and reported once', () => {
+  const dead = JSON.stringify({ id: 'gone', parked: false, holderPid: 2147483647, holderStartTime: 1 });
+  const halt = (id: string, claim: string | null, cause: string) => {
+    seed(id);
+    db.getStateDb().query(`UPDATE runs SET status = 'halted', outcome = 'halted', holder_pid = NULL, halt_cause = ?, resume_claim = ?
+      WHERE run_id = ?`).run(cause, claim, id);
+  };
+  halt('a', dead, 'budget');
+  // Not a resume the listener started, one it still watches, and one that waits for a person.
+  halt('manual', null, 'budget');
+  halt('watched', newResumeClaim(), 'budget');
+  halt('asked', dead, 'hitl');
+  for (let sweep = 0; sweep < 2; sweep++) resumeInterruptedRuns(deps);
+  expect(alerts).toHaveLength(1);
+  expect(alerts[0]).toContain("Listener stopped trying to resume run 'a'. The run halted. A manual resume grants a new token and wall-clock allowance.");
+  expect(db.getStateDb().query('SELECT run_id FROM runs WHERE resume_stopped = 1').all()).toEqual([{ run_id: 'a' }]);
+  expect(calls).toEqual([]);
 });

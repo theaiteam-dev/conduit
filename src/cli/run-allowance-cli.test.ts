@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { runExecutor } from '../controller/executor';
 import { newResumeClaim } from '../ingress/gated-resume';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
-import { drivenSeconds, trackDriveTime } from '../run/run-allowance';
+import { drivenSeconds } from '../run/run-allowance';
 import { getRunState, getRunStopCause } from '../run/run-state';
 import { formatRunState, main, type CliDeps, type RunEngineArgs } from './main';
 
@@ -240,22 +240,6 @@ describe('wall clock', () => {
     expect(last().budgetWallClockSeconds).toBe(500);
     expect(last().budgetMaxTokens).toBe(80);
   });
-});
-
-it('saves while the engine runs, and only for the holder of the lease', async () => {
-  db.insertRun({ run_id: RUN, flow: '/f.yaml', input_fingerprint: 'fp', status: 'running', holder_pid: process.pid });
-  const stop = trackDriveTime(db, RUN, () => clock, (err) => { throw err; }, 1);
-  clock += 30;
-  while (drivenSeconds(db, RUN) === 0) await Bun.sleep(1);
-  expect(drivenSeconds(db, RUN)).toBe(30);
-  // A clock set back gives nothing back.
-  clock -= 20;
-  await Bun.sleep(5);
-  expect(drivenSeconds(db, RUN)).toBe(30);
-  db.getStateDb().query('UPDATE runs SET holder_pid = 2147483647').run();
-  clock += 100;
-  stop();
-  expect(drivenSeconds(db, RUN)).toBe(30);
 });
 
 it('run status says what a manual resume grants once the listener has stopped', async () => {

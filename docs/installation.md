@@ -596,7 +596,9 @@ restarts.
 
 Exit 1 is not always a failure. A run that stopped because every unfinished
 card is waiting out a provider rate limit is recorded as **parked**: nothing was
-scrapped, and the run stays resumable. It writes the gate time and the exact
+scrapped, and the run stays resumable. The run waits in the process for a limit
+that clears before its wall-clock deadline, and parks at once for one that does
+not. It writes the gate time and the exact
 command that continues it to **stderr** (so a pipeline that captures only
 stdout will not see it):
 
@@ -629,7 +631,10 @@ before the engine recorded causes. While a resume holds the run, it reports
 status says the listener will resume it. If a resume is refused or three
 automatic resumes are interrupted without a completed station, status
 says the listener stopped trying and shows the manual command. Review
-the run before using it. A manual resume resets the count. Older databases
+the run before using it. A manual resume resets the count and grants a new
+[allowance](./ingress-listener.md#the-budget-of-an-automatic-resume): tokens and
+wall clock for a run with one pass, wall clock only for a run with several. The
+resumes the listener starts share the run's budget. Older databases
 may only have a shared version pin. Check the flow and resume unfinished
 runs manually to establish their per-run versions.
 

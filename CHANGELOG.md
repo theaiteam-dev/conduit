@@ -80,6 +80,22 @@ historical context, not public releases or public repository history.
 
 ### Changed
 
+- Every resume `conduit listen` starts gets only what is left of the run's token
+  and wall-clock budgets
+  ([#226](https://github.com/theaiteam-dev/conduit/issues/226)). Before, each
+  automatic resume of a run with one pass started with both budgets in full, so
+  a run that finished a station between crashes had no upper limit. When nothing
+  is left, the listener stops and alerts once. Time with no driver is not
+  counted. The wall clock is per pass, and tokens are shared by all passes. A
+  manual `conduit resume` still grants a new allowance, and the alert and
+  `conduit run status` now say so. The state database moves to schema version
+  16. Time driven before the upgrade counts as zero. See
+  [the budget of an automatic resume](./docs/ingress-listener.md#the-budget-of-an-automatic-resume).
+- A run that only waits on a provider's rate limit now parks at once when the
+  limit clears after the run's wall-clock deadline (#226). Before, it waited in
+  the process until the deadline and then parked.
+- A resume that halts on its budget after its listener has died is now reported
+  by the next listener (#226).
 - Values of credential environment variables are replaced with `[REDACTED]` in
   stop causes, in the reasons of stopped cards and in the harness error messages
   that the state and journal databases keep (#217).

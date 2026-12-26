@@ -63,9 +63,9 @@ jobs:
       # before the suite starts. CONDUIT_REQUIRE_CGROUP_CONTAINMENT makes that
       # journey fail, naming the `conduit doctor` line, instead of skipping the
       # assertion if the runner image ever stops allowing this.
-      # The SIGKILL journeys in fault-interrupted-resume.test.ts also require
-      # this cgroup. They check cleanup before the replacement station starts.
-      - name: Black-box tests including flow validation, JSON run objects, stop causes and interrupted listener recovery
+      # The SIGKILL journeys in fault-interrupted-resume.test.ts and
+      # fault-resume-budget.test.ts also require this cgroup. They check cleanup before the replacement station starts.
+      - name: Black-box tests including flow validation, JSON run objects, stop causes, interrupted listener recovery and its shared run budget
         env:
           CONDUIT_REQUIRE_CGROUP_CONTAINMENT: '1'
           CONDUIT_REQUIRE_LANDLOCK: '1'

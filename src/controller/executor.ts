@@ -194,8 +194,8 @@ const DEFAULT_RATE_LIMIT_PARK_SECONDS = 5 * 60;
  * wakes, is capped again, re-parks) and buys two things: the consumption andon
  * is re-evaluated each time rather than once before a long sleep, and the reset
  * estimate is refreshed instead of trusted for hours. (The wall-clock budget
- * bounds the sleep on its own: the release-gate wait ends at the run's deadline
- * when that comes first, issue #84.)
+ * bounds the sleep on its own: the run parks at once when the reset comes no
+ * earlier than its deadline, issues #84 and #226.)
  */
 const MAX_RATE_LIMIT_PARK_SECONDS = 60 * 60;
 
@@ -207,7 +207,7 @@ const MAX_RATE_LIMIT_PARK_SECONDS = 60 * 60;
  * of the four rework guards (SPEC §6) bounds it: guard #1 skips a
  * 'rate_limited' card_log entry by design, guard #2's counter is untouched,
  * guard #3 has no findings hash to compare, and guard #4 halts the RUN — which
- * the ingress listener now resumes unattended, with a fresh per-process budget.
+ * the ingress listener now resumes unattended, for as long as its budget lasts.
  * A station that fails in a way the classifier reads as a cap therefore parks,
  * wakes, fails, and parks again forever, spending nothing and alerting once.
  *
@@ -1130,7 +1130,8 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
       // ends at the soonest gate (from the MIN(release_at) query below) or at the
       // wall-clock deadline, whichever comes first, floored at 1s: a gate past the
       // deadline wakes the loop at the deadline so the andon halts the run there
-      // (issue #84). The deadline is only used when it's a finite number: a
+      // (issue #84), and a run that only waits on a provider parks without
+      // waiting (issue #226, below). The deadline is only used when it's a finite number: a
       // non-finite caller budget can make wallClockSeconds NaN even with
       // a validated flow. Capping by a NaN deadline turns the whole wait
       // into NaN, which is a sleep that fires
@@ -4995,8 +4996,8 @@ async function executeHarnessStationBody(args: HarnessArgs): Promise<boolean> {
         // same lane. The existing release gate (planTick) keeps it
         // undispatchable until then, and the run loop sleeps to the soonest
         // gate or the wall-clock deadline, whichever is first, with the
-        // consumption andon checked before and after. A cap longer than the
-        // run's wall-clock budget halts at the deadline rather than idling.
+        // consumption andon checked before and after. A cap that outlasts the
+        // run's wall-clock budget parks the run at once rather than idling.
         if ((invokeErr as { code?: string }).code === 'harness-rate-limited') {
           const resetAtMs = (invokeErr as { resetAtMs?: number }).resetAtMs;
           const releaseAt = releaseAtForRateLimit(currentNow, resetAtMs, Date.now());

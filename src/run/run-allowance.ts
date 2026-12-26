@@ -51,6 +51,11 @@ export function startTokenAllowance(db: ConduitDB, runId: string, spentTokens: n
  * more when the returned function is called. The caller holds the run lease,
  * and a process that lost it writes nothing. A failed periodic save is made up
  * by the next one, since each writes the whole time so far.
+ *
+ * A SIGTERM saves too, because a listener that shuts down ends its runs with
+ * one and the next start resumes them (issue #223). SIGINT and SIGHUP are left
+ * alone: a shell can start a program with them ignored, and a handler would
+ * undo that.
  */
 export function trackDriveTime(
   db: ConduitDB,
@@ -65,12 +70,21 @@ export function trackDriveTime(
   const save = () => db.getStateDb().query(`
     UPDATE runs SET driven_seconds = MAX(driven_seconds, ?) WHERE run_id = ? AND holder_pid = ?
   `).run(before + now() - startedAt, runId, process.pid);
-  const timer = setInterval(() => {
+  const trySave = () => {
     try { save(); } catch { /* The next save covers this one. */ }
-  }, saveEveryMs);
+  };
+  const onTerm = () => {
+    trySave();
+    process.off('SIGTERM', onTerm);
+    // Let the signal end the process, unless another listener has that job.
+    if (process.listenerCount('SIGTERM') === 0) process.kill(process.pid, 'SIGTERM');
+  };
+  const timer = setInterval(trySave, saveEveryMs);
   timer.unref();
+  process.on('SIGTERM', onTerm);
   return () => {
     clearInterval(timer);
+    process.off('SIGTERM', onTerm);
     try { withBusyRetry(save); } catch (err) { onError(err); }
   };
 }

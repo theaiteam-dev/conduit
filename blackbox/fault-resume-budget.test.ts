@@ -62,9 +62,21 @@ appendFileSync("${id}.calls", "x");
 if (readFileSync("${id}.calls", "utf8") === "x") { process.kill(process.ppid, "SIGKILL"); await Bun.sleep(20_000); }
 `;
 
+/** Names its driver and waits to lose it, the first time it runs. */
+const waitOnce = `
+import { existsSync, writeFileSync } from "node:fs";
+if (!existsSync("driver")) { writeFileSync("driver", String(process.ppid)); await Bun.sleep(20_000); }
+`;
+
+/** The listener goes first, or it would resume the run before it dies. */
+async function killBoth(): Promise<void> {
+  await h.waitFor(() => read("driver") !== "", { timeoutMs: 30_000 });
+  await h.killListener();
+  process.kill(Number(read("driver")), "SIGKILL");
+}
+
 async function launch(yaml: string, files: Record<string, string>): Promise<string> {
-  h = await startJourneyHarness({ webhookFlow: yaml, redriveIntervalMs: 200 });
-  writeFileSync(file("../ask.md"), "Rank the candidates.\n");
+  h = await startJourneyHarness({ webhookFlow: yaml, webhookFiles: { "ask.md": "Rank the candidates.\n" }, redriveIntervalMs: 200 });
   for (const [name, content] of Object.entries(files)) writeFileSync(file(name), content);
   const body = '{"subject":"one"}';
   const res = await fetch(h.listenerBaseUrl + "/fault", {
@@ -94,17 +106,17 @@ const recoveryTest = test.skipIf(!await supportsRecovery());
 recoveryTest("a run killed after every station stops at its total token budget", async () => {
   const names = [1, 2, 3, 4, 5];
   const id = await launch(
-    flow("max_tokens: 5, wall_clock_minutes: 10",
+    flow("max_tokens: 7, wall_clock_minutes: 10",
       names.map(n => call(`ask${n}`, `kill${n}`) + script(`kill${n}`, n === 5 ? "done" : `ask${n + 1}`)).join("")),
     Object.fromEntries(names.map(n => [`kill${n}.ts`, killOnce(`kill${n}`)])),
   );
   await h.waitFor(() => alerts().length > 0);
 
-  // 2 tokens a call against 5: the third call crosses the budget and no fourth is bought.
-  // Each resume with a new allowance would have paid for all five.
-  expect((await usage(id)).budget).toMatchObject({ used: 6, max: 5 });
-  expect(read("ask3.json")).toContain("ranking");
-  expect(read("ask4.json")).toBe("");
+  // 2 tokens a call against 7: the fourth call crosses the budget and no fifth is bought.
+  // Resumes with a new allowance each would have paid for all five.
+  expect((await usage(id)).budget).toMatchObject({ used: 8, max: 7 });
+  expect(read("kill3.calls")).toBe("xx");
+  expect(read("ask5.json")).toBe("");
   expect((await statusJson(id)).cause).toMatchObject({ code: "budget_exceeded", detail: { budget: "tokens" } });
   // The count of interruptions in a row never got past 1, so it did not stop the run.
   expect(resumes().length).toBeGreaterThanOrEqual(2);
@@ -116,50 +128,56 @@ recoveryTest("a run killed after every station stops at its total token budget",
   await h.restartListener();
   await Bun.sleep(1_000);
   expect(alerts()).toHaveLength(1);
-  expect((await usage(id)).budget.used).toBe(6);
+  expect((await usage(id)).budget.used).toBe(8);
 
-  // The new allowance pays for the last two calls. kill3 to kill5 end this driver and two automatic ones.
+  // The new allowance pays for the fourth call again, whose answer the halt discarded, and the
+  // fifth. kill4 and kill5 end this driver and an automatic one, which gets what is left of it.
   await h.runConduit(["resume", file("../http-anchor.yaml"), "--run", id]);
   await h.waitFor(async () => (await status(id)).includes("outcome=complete"));
-  expect((await usage(id)).budget.used).toBe(10);
+  expect((await usage(id)).budget.used).toBe(12);
   expect(alerts()).toHaveLength(1);
 }, 90_000);
 
 recoveryTest("a run with no tokens left is refused, with one alert across a listener restart", async () => {
-  const id = await launch(
-    flow("max_tokens: 3", call("ask1", "ask2") + call("ask2", "kill1") + script("kill1", "done")),
-    { "kill1.ts": killOnce("kill1") },
-  );
-  // The andon halts the first driver at 4 of 3 tokens or kill1 ends it. Either way nothing is left.
-  await h.waitFor(async () => (await usage(id)).budget.used === 4 && (await statusJson(id)).driven === false);
+  const yaml = (max: number) => flow(`max_tokens: ${max}`, call("ask1", "wait") + script("wait", "ask2") + call("ask2", "done"));
+  const id = await launch(yaml(5), { "wait.ts": waitOnce });
+  await killBoth();
+  // The first call spent 2 tokens. With 2 as the budget, nothing is left for a resume.
+  writeFileSync(file("../http-anchor.yaml"), yaml(2));
+  await h.restartListener();
+  await h.waitFor(() => alerts().length > 0);
+
+  expect(alerts()[0]).toContain("earlier work has spent the run token budget (2)");
+  expect(alerts()[0]).toContain("conduit resume");
+  expect((await statusJson(id)).cause).toMatchObject({ code: "budget_exceeded", detail: { budget: "tokens", limit: 2, used: 2 } });
+  expect((await usage(id)).budget.used).toBe(2);
   await h.killListener();
   await h.restartListener();
-  await Bun.sleep(1_500);
-  expect((await usage(id)).budget.used).toBe(4);
-  expect(alerts().length).toBeLessThanOrEqual(1);
+  await Bun.sleep(1_000);
+  expect(alerts()).toHaveLength(1);
+  expect(resumes()).toHaveLength(1);
 }, 60_000);
 
 recoveryTest("wall clock: driven time is deducted, downtime is not, and nothing left means one alert", async () => {
   // 18 seconds. The first driver runs for about 8 and is killed.
   const id = await launch(
-    flow("wall_clock_minutes: 0.3", script("first", "second") + script("second", "third") + script("third", "done")),
+    flow("wall_clock_minutes: 0.3", script("first", "second") + script("second", "third") + script("third", "a") + script("a", "b") + script("b", "c") + script("c", "done")),
     {
       "first.ts": `await Bun.sleep(8_000);`,
-      "second.ts": killOnce("second"),
+      "second.ts": waitOnce,
       "third.ts": `import { appendFileSync } from "node:fs"; appendFileSync("third.calls", "x"); await Bun.sleep(14_000);`,
+      // The clock is checked between ticks, so the run needs work after the long station.
+      "a.ts": "", "b.ts": "", "c.ts": "",
     },
   );
-  await h.waitFor(() => read("second.calls") === "x", 30_000);
-  await h.killListener();
-  await h.waitFor(async () => !(await statusJson(id)).driven);
+  await killBoth();
   // Down for longer than the whole budget.
   await Bun.sleep(19_000);
   await h.restartListener();
-  await h.waitFor(() => alerts().length > 0, 40_000);
+  await h.waitFor(() => alerts().length > 0, { timeoutMs: 40_000 });
 
   // The resume ran, so downtime was not counted. It got no more than 18 - 5 saved seconds,
   // so the 14 seconds of the third station ended it. A new allowance of 18 would have covered them.
-  expect(read("second.calls")).toBe("xx");
   expect(read("third.calls")).toBe("x");
   const { cause } = await statusJson(id);
   expect(cause).toMatchObject({ code: "budget_exceeded", detail: { budget: "wall_clock" } });
