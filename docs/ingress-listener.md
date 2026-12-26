@@ -182,12 +182,14 @@ actually launches, so the redrive cap still bounds real launches only.
 **HITL resumes participate opportunistically — and deliberately bypass the cap under
 saturation.** A reply-triggered `conduit resume` claims a run slot when one is
 free, so accounting stays honest in the common case. When every slot is busy it proceeds
-anyway, unless the listener is [shutting down](#stopping-the-listener-shutdown_grace_seconds): a pick resumes work that was already admitted once, arrives at human latency, and
+anyway: a pick resumes work that was already admitted once, arrives at human latency, and
 a human's selection queueing behind a photo backlog would read as a broken reply loop. So
 under saturation the true process count can exceed `max_concurrent_runs` by the number of
 in-flight resumes. A second concurrent resume for the *same* run is suppressed (logged
 `'duplicate'`) — the double-driver guard; the run lease remains the backstop for resumes
-that bypassed the gate.
+that bypassed the gate. While the listener is
+[shutting down](#stopping-the-listener-shutdown_grace_seconds) no resume starts, and the
+next start launches it.
 
 ### Stopping the listener (`shutdown_grace_seconds`)
 
