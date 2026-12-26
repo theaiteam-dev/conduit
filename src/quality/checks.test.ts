@@ -71,6 +71,7 @@ import type { Lane, StationOutput } from '../types/kernel';
 import { openConduitDB, DEFAULT_RUN_ID, type ConduitDB } from '../persistence/db';
 import type { ModelAdapter, ModelCall, ModelResponse } from '../worker/adapter';
 import type { HarnessAdapter, HarnessInvocation, HarnessResult } from '../worker/harness-adapter';
+import { HARNESS_GATE_HOLD_CODE } from '../worker/harness-gate';
 import {
   transition,
   type FsmState,
@@ -673,6 +674,20 @@ describe('runHarnessGateCheck (issue #26 — usage, cost, and model threading)',
     expect(scrapped.criticUsage?.adapterName).toBe('fake-critic');
     expect(typeof scrapped.criticUsage?.durationMs).toBe('number');
   });
+
+  it.each([{ action: 'scrapped', code: undefined }, { action: 'hold', code: HARNESS_GATE_HOLD_CODE }])(
+    'masks a credential in the error of a critic call that ends $action (issue #217)', async ({ action, code }) => {
+      process.env.CHECKS_TEST_API_KEY = 'sk-live-0123456789abcdef';
+      try {
+        const adapter = harnessAdapter(() => {
+          throw Object.assign(new Error('refused sk-live-0123456789abcdef by host'), { code });
+        });
+        const decision = await runHarnessGateCheck(harnessGateConfig({ harnessAdapter: adapter }));
+        expect(decision).toMatchObject({ action, reason: expect.stringMatching(/refused \[REDACTED\] by host$/) });
+      } finally {
+        delete process.env.CHECKS_TEST_API_KEY;
+      }
+    });
 
   it('an adapter that throws a plain error still scraps harness-critic-invoke-failed, with unknown criticUsage (AC5)', async () => {
     const adapter = harnessAdapter(() => {

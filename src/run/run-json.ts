@@ -124,7 +124,8 @@ function cardRows(db: ConduitDB, runId: string): CardRow[] {
  * entry, and then the move itself names the station. A card with neither is
  * still in a station's lane, so the lane is the station. The cause is the
  * card's own, not the log's: a card that is held and then scrapped in one
- * attempt keeps its first 'terminal' entry.
+ * attempt keeps its first 'terminal' entry, and then the reason is the cause's
+ * message, so that both describe the same stop.
  */
 export function describeStoppedCard(
   db: ConduitDB,
@@ -134,14 +135,16 @@ export function describeStoppedCard(
   const log = db.getCardLogForRun(runId, card.id);
   const last = log.findLast((entry) => entry.kind === 'terminal');
   const move = log.findLast((entry) => entry.kind === 'entered_lane' && entry.destLane === card.lane && entry.sourceLane !== card.lane);
+  const cause = parseStopCause<CardStopCause>(card.stop_cause_json);
+  const logIsStale = last?.kind === 'terminal' && cause !== null && last.cause !== null && last.cause.code !== cause.code;
   return {
     card_id: card.id,
     lane: card.lane,
     status: card.status,
     station: last?.station ?? (card.lane === 'scrap' || card.lane === 'hold' ? move?.station : undefined) ?? card.lane,
     attempt: card.attempt,
-    reason: last?.reason ?? null,
-    cause: parseStopCause<CardStopCause>(card.stop_cause_json),
+    reason: logIsStale ? cause.message : (last?.reason ?? null),
+    cause,
   };
 }
 

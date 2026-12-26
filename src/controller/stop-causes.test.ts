@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import type { RunEngineArgs } from '../cli/main';
 import { loadFlow } from '../flow/load';
 import { openConduitDB, type ConduitDB, type StoredCardLogEntry } from '../persistence/db';
+import { buildRunStatus } from '../run/run-json';
 import { parseStopCause, type CardStopCause, type CardStopCode, type RunStopCause, type RunStopCode } from '../run/stop-cause';
 import type { Card } from '../types/kernel';
 import type { ModelAdapter, ModelCall } from '../worker/adapter';
@@ -614,6 +615,9 @@ it('a card held for a person and scrapped at its deadline in the same attempt re
   // The log keeps the first terminal row of the attempt, which is why the card carries its own.
   expect(terminals().map((t) => t.cause?.code)).toEqual(['awaiting_human']);
   expect(stop).toMatchObject({ code: 'cards_stopped', detail: { scrapped: 1, held: 0 } });
+  const [stopped] = buildRunStatus(db, RUN, 100_000).stopped_cards;
+  expect(stopped).toMatchObject({ lane: 'scrap', station: 'pick', cause: { code: 'hold_timed_out' } });
+  expect(stopped!.reason).toBe(stopped!.cause!.message);
 });
 
 describe('runExecutor returns why the run stopped', () => {

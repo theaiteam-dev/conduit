@@ -6461,8 +6461,9 @@ function moveCard(
     reasonClass: reworkDelta > 0 ? 'rework' : nextLane === 'scrap' ? 'scrap' : 'forward',
   });
 
-  // FR-4: terminal entries for a stop only (hold terminal is written in the
-  // escalation loop; reaching 'done' MUST NOT produce a terminal entry).
+  // FR-4: terminal entries for a stop only: scrap, or a station whose own `next`
+  // is a terminal lane other than 'done' (flow_routed). Hold entries are written
+  // where the card is held. Reaching 'done' MUST NOT produce one.
   if (stop !== null) {
     db.appendCardLog({ runId, kind: 'terminal', cardId, station: stationId, attempt, ...stop });
   }

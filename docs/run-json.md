@@ -215,7 +215,8 @@ When a card ran out of execution attempts, the code is the last attempt's and
 
 A card's current cause is in `stopped_cards[]`. The `card_log` keeps one
 `terminal` row per station and attempt, so a card that was held for a person and
-then scrapped at its deadline shows only the hold there.
+then scrapped at its deadline shows only the hold there. Its `reason` in
+`stopped_cards[]` is then the cause's `message`.
 
 ### Why a run stopped
 
