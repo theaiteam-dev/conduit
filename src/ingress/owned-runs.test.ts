@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { createOwnedRuns } from './owned-runs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -40,6 +41,35 @@ async function signalled(signal: NodeJS.Signals, { ignore = '', ownHandler = fal
     if (alive(run)) process.kill(run, 'SIGKILL');
   }
 }
+
+describe.skipIf(process.platform !== 'linux')('ending', () => {
+  it('names a run until the last process of its group is gone, not only the first', async () => {
+    // The run dies of the signal. Its child ignores it and stays, as a subflow's kernel does while it cleans up.
+    const run = Bun.spawn(['/bin/sh', '-c', `(trap '' TERM; echo ready; while :; do sleep 0.05; done) & wait`], {
+      detached: true, stdout: 'pipe',
+    });
+    const reader = run.stdout.getReader();
+    await reader.read();
+    const signals = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'] as const;
+    const before = signals.map((signal) => process.listeners(signal));
+    const runs = createOwnedRuns();
+    runs.add(run);
+    // The handlers `add` installs belong in a listener, not in the test process.
+    signals.forEach((signal, i) => {
+      for (const handler of process.listeners(signal)) if (!before[i]!.includes(handler)) process.off(signal, handler);
+    });
+    try {
+      expect(runs.ending()).toEqual([]);
+      runs.end();
+      await run.exited;
+      expect(runs.ending()).toEqual([run.pid]);
+    } finally {
+      process.kill(-run.pid, 'SIGKILL');
+    }
+    for (let i = 0; i < 100 && runs.ending().length > 0; i++) await Bun.sleep(20);
+    expect(runs.ending()).toEqual([]);
+  });
+});
 
 describe.skipIf(process.platform !== 'linux')('signals to a listener that owns runs', () => {
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'] as const) {

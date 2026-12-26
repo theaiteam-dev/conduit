@@ -871,8 +871,8 @@ runs still going when time runs out. In every case then send SIGTERM to the runs
 left, which ends their subflow children and station commands too, and exit 0. The exit
 code does not say whether runs were ended; the log and the run status do. Never send
 SIGKILL, because only a run's kernel can kill its station commands. Wait up to 5 seconds
-for the runs to exit, or not at all after a second signal, and log any that has not. Such
-a run outlives the listener until it handles the signal. The runs ended this way are
+for the runs and their subflow children to exit, or not at all after a second signal, and
+log any that has not. Such a run outlives the listener until it handles the signal. The runs ended this way are
 interrupted runs, and the next start applies the rules above. Start these runs in their
 own session, so a terminal's Ctrl-C reaches only the listener.
 

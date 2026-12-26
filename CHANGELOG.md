@@ -96,6 +96,8 @@ historical context, not public releases or public repository history.
   the process until the deadline and then parked.
 - A resume that halts on its budget after its listener has died is now reported
   by the next listener (#226).
+- A listener that ends its runs when `shutdown_grace_seconds` is over now also
+  waits, within the same 5 seconds, for their subflow children to exit (#226).
 - Values of credential environment variables are replaced with `[REDACTED]` in
   stop causes, in the reasons of stopped cards and in the harness error messages
   that the state and journal databases keep (#217).

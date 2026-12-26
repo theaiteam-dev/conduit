@@ -3830,7 +3830,7 @@ export function buildProductionDeps(): CliDeps {
     // #1: real HTTP server — binds a port (when a binding needs one, #44),
     // routes webhook/Slack POSTs to the booted listener, and blocks until
     // SIGTERM/SIGINT, stopping gracefully.
-    serve: (listener, opts) => serveListener(listener, opts, io, () => ownedRuns?.end()),
+    serve: (listener, opts) => serveListener(listener, opts, io, ownedRuns),
     // Wire the real WI-410 listener assembly with production I/O seams.
     startListener: (config) => {
       // #3: resolve secrets, the Slack signing secret, and the global alert
@@ -4266,9 +4266,9 @@ const SLACK_EVENTS_ROUTE = '/slack/events';
  * Resolves (allowing cmdListen to return 0) once SIGTERM or SIGINT is received
  * and the server has been stopped gracefully. With a shutdown grace (issue
  * #223) it first waits for live runs, still accepting events, then ends the
- * runs that are left with `endRuns`. A second signal skips the wait.
+ * runs that are left through `ownedRuns`. A second signal skips the wait.
  */
-async function serveListener(listener: Listener, opts: ServeOptions, io: CliIO, endRuns: () => void): Promise<void> {
+async function serveListener(listener: Listener, opts: ServeOptions, io: CliIO, ownedRuns: OwnedRuns | undefined): Promise<void> {
   const server = opts.http === null ? null : startIngressHttpServer(listener, opts.http);
 
   if (server === null || opts.http === null) {
@@ -4329,17 +4329,25 @@ async function serveListener(listener: Listener, opts: ServeOptions, io: CliIO, 
   if (grace > 0) {
     const liveRuns = () => listener.shutdown.liveRuns();
     await drainRuns({ graceSeconds: grace, liveRuns, log: io.err, interrupted: second.promise });
-    endRuns();
-    // Give the ended runs a moment to kill their stations, so the next start
-    // finds nothing running. A second signal skips this too.
+    ownedRuns?.end();
+    // Give the ended runs and their subflow children a moment to kill their
+    // stations, so the next start finds nothing running. A second signal skips
+    // this too.
+    const ending = () => ownedRuns?.ending() ?? [];
     const until = performance.now() + END_RUNS_WAIT_MS;
-    while (signals < 2 && liveRuns().length > 0 && performance.now() < until) {
+    while (signals < 2 && (liveRuns().length > 0 || ending().length > 0) && performance.now() < until) {
       await Promise.race([second.promise, Bun.sleep(50)]);
     }
     // No SIGKILL: only the run's own handler kills its station commands, which
     // have groups of their own. It still does when the run gets to the signal.
     if (signals < 2) {
-      for (const { runId, flow } of liveRuns()) {
+      const left = liveRuns();
+      if (left.length === 0) {
+        for (const pgid of ending()) {
+          io.err(`conduit listen: a run has exited, but its process group ${pgid} has not ${END_RUNS_WAIT_MS / 1000}s after SIGTERM; a subflow child may still be running`);
+        }
+      }
+      for (const { runId, flow } of left) {
         io.err(`conduit listen: run ${runId} (flow ${flow}) has not exited ${END_RUNS_WAIT_MS / 1000}s after SIGTERM; it may still be running`);
       }
     }
