@@ -115,6 +115,18 @@ max_concurrent_runs: 2
     }
   });
 
+  it('parses shutdown_grace_seconds, 0 included, and leaves it out when omitted (#223)', () => {
+    expect(expectOk('flows:\n  a: ./a.yaml\nshutdown_grace_seconds: 3600\n').shutdownGraceSeconds).toBe(3600);
+    expect(expectOk('flows:\n  a: ./a.yaml\nshutdown_grace_seconds: 0\n').shutdownGraceSeconds).toBe(0);
+    expect(expectOk('flows:\n  a: ./a.yaml\n').shutdownGraceSeconds).toBeUndefined();
+  });
+
+  it('rejects a malformed shutdown_grace_seconds', () => {
+    for (const bad of ['-1', '1.5', '"60"', 'true', '.inf', '.nan', '~']) {
+      expectCodes(`flows:\n  a: ./a.yaml\nshutdown_grace_seconds: ${bad}\n`, 'MANIFEST_INVALID_SHUTDOWN_GRACE_SECONDS');
+    }
+  });
+
   it('collects multiple errors in one pass instead of stopping at the first', () => {
     const errors = expectCodes(
       'flows:\n  "bad name!": ./a.yaml\n  b: 7\nextra: 1\n',

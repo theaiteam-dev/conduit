@@ -66,7 +66,7 @@ import { exitFailure } from './interrupted';
 import { interruptedRun } from '../run/interruption';
 import { resumeInFlight } from './gated-resume';
 import { inspectParkedRun, recordPark } from './parked';
-import { keyedRunSlotId, type RunSlots } from './run-slots';
+import { keyedRunSlotId, queuedReason, type RunSlots } from './run-slots';
 import type { SpawnExit, SpawnFailedAlert, SpawnSeam } from './spawn';
 
 // ---------------------------------------------------------------------------
@@ -405,7 +405,7 @@ async function launchPass(
 ): Promise<KeyedRouteOutcome | { outcome: 'full' }> {
   const { db, slots, alerts } = deps;
   const slotId = keyedRunSlotId(keyed.run_id);
-  const acquisition = slots.tryAcquire(slotId);
+  const acquisition = slots.tryAcquire(slotId, { runId: keyed.run_id });
   if (acquisition === 'full') return { outcome: 'full' };
   if (acquisition === 'duplicate') return coalesce(deps, keyed, event, 'a pass launch for this run is in flight');
 
@@ -627,7 +627,7 @@ export async function routeKeyedEvent(
           source: event.source,
           eventId: event.eventId,
           outcome: 'queued',
-          reason: 'all run slots busy: will spawn when a slot frees',
+          reason: queuedReason(deps.slots),
         });
       }
       return { outcome: 'queued', runId: keyed.run_id };

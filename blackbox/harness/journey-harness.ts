@@ -118,6 +118,15 @@ export interface Harness {
   peakConcurrency(): number;
   /** The listener child's accumulated stderr so far (continuously buffered since spawn). */
   listenerStderr(): string;
+  /**
+   * Sends `signal` to the listener: to the process alone (`docker stop`,
+   * systemd's KillMode=mixed), to its process group (a Ctrl-C in its terminal;
+   * needs `shutdownGraceSeconds`), or to it and every descendant (systemd's
+   * default KillMode=control-group).
+   */
+  signalListener(signal: NodeJS.Signals, target?: "process" | "group" | "tree"): void;
+  /** Resolves with the current listener child's exit code. */
+  listenerExited(): Promise<number>;
   /** Kills the current listener child (SIGKILL) and stops its spawn observer. */
   killListener(): Promise<void>;
   /**
@@ -1005,6 +1014,10 @@ export async function startJourneyHarness(opts?: {
   childFlow?: string;
   /** Enter a test-owned service cgroup before starting the real listener. */
   listenerCgroup?: () => string;
+  /** Serve from an engine manifest that sets this, above 0 in the listener's own process group (#223). */
+  shutdownGraceSeconds?: number;
+  /** Extra env for the listener and `runConduit`. */
+  env?: Record<string, string>;
 }): Promise<Harness> {
   // Spawn observation (SpawnObserver / descendantPids) reads /proc, which only
   // exists on Linux. On any other platform readdirSync('/proc') throws, is
@@ -1071,14 +1084,26 @@ export async function startJourneyHarness(opts?: {
     ...(opts?.redriveIntervalMs !== undefined && {
       CONDUIT_REDRIVE_INTERVAL_MS: String(opts.redriveIntervalMs),
     }),
+    ...opts?.env,
   };
+  const useManifest = opts?.shutdownGraceSeconds !== undefined;
+  const graceful = (opts?.shutdownGraceSeconds ?? 0) > 0;
+  const manifest = join(ws.root, "engine.yaml");
+  if (useManifest) {
+    writeFileSync(manifest, `flows:
+  journey: ${JSON.stringify(ws.flowPath)}
+  httpanchor: ${JSON.stringify(httpFlow)}
+shutdown_grace_seconds: ${opts.shutdownGraceSeconds}
+`);
+  }
 
   const spawnListener = () => {
-    const args = [process.execPath, CONDUIT_ENTRY, "listen", "--flows", listenFlows, "--port", String(listenerPort)];
+    const flows = useManifest ? ["--manifest", manifest] : ["--flows", listenFlows];
+    const args = [process.execPath, CONDUIT_ENTRY, "listen", ...flows, "--port", String(listenerPort)];
     if (opts?.listenerCgroup) {
       args.unshift("/bin/sh", "-ec", 'echo $$ > "$1/cgroup.procs"; shift; exec "$@"', "listener", opts.listenerCgroup());
     }
-    return Bun.spawn(args, { env, stdout: "pipe", stderr: "pipe" });
+    return Bun.spawn(args, { env, stdout: "pipe", stderr: "pipe", detached: graceful });
   };
   let listenerProc = spawnListener();
 
@@ -1216,6 +1241,24 @@ export async function startJourneyHarness(opts?: {
     peakConcurrency: () => fakeModel.peakConcurrency(),
 
     listenerStderr: () => listenerStderrBuf,
+
+    signalListener(signal, target = "process") {
+      if (target === "group" && !graceful) {
+        throw new Error('signalListener(signal, "group") needs shutdownGraceSeconds above 0: without it the listener has no process group of its own');
+      }
+      const { pid } = listenerProc;
+      const pids = target === "tree" ? [pid, ...descendantPids(pid)] : [target === "group" ? -pid : pid];
+      for (const p of pids) {
+        try {
+          process.kill(p, signal);
+        } catch (err) {
+          // A descendant can exit while the list is walked.
+          if (p === pid || p === -pid) throw err;
+        }
+      }
+    },
+
+    listenerExited: () => listenerProc.exited,
 
     async killListener() {
       spawnObserver.stop();
@@ -1395,6 +1438,12 @@ export async function startJourneyHarness(opts?: {
       if (cleaned) return;
       cleaned = true;
       spawnObserver.stop();
+      try {
+        // With a grace, SIGTERM would wait for the runs a failed test left.
+        if (graceful && listenerProc.exitCode === null) harness.signalListener("SIGKILL", "tree");
+      } catch {
+        /* the listener exited first */
+      }
       try {
         listenerProc.kill();
         await Promise.race([listenerProc.exited, sleep(5000)]);

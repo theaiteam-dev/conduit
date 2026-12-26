@@ -108,6 +108,10 @@ accepted work as failed. Generic providers (GitHub, Stripe) time out after
   - Spawn runs
   - Log outcomes
     ↓
+[SIGTERM or SIGINT]
+  - Exit at once, or with shutdown_grace_seconds: start nothing new, keep
+    accepting events, wait for live runs, then exit 0
+    ↓
 [Crash → Restart]
   - Re-drive unspawned events (bounded)
   - Resume from last clean state
@@ -183,7 +187,80 @@ a human's selection queueing behind a photo backlog would read as a broken reply
 under saturation the true process count can exceed `max_concurrent_runs` by the number of
 in-flight resumes. A second concurrent resume for the *same* run is suppressed (logged
 `'duplicate'`) — the double-driver guard; the run lease remains the backstop for resumes
-that bypassed the gate.
+that bypassed the gate. While the listener is
+[shutting down](#stopping-the-listener-shutdown_grace_seconds) no resume starts, and the
+next start launches it.
+
+### Stopping the listener (`shutdown_grace_seconds`)
+
+By default a SIGTERM or SIGINT stops the listener at once. In a container or a systemd
+unit that also ends the runs it started. The next start
+[resumes them](#crash-recovery), but the station that was running starts again from the
+beginning.
+
+`shutdown_grace_seconds` in the engine manifest makes the listener wait for its runs
+instead:
+
+```yaml
+flows:
+  pic-edit: ./flows/pic-edit/flow.yaml
+shutdown_grace_seconds: 3600   # default 0: exit at once
+```
+
+After the first SIGTERM or SIGINT the listener:
+
+1. **Starts nothing new**: no launch, re-drive, resume or keyed pass, including from a
+   sweep that was already running.
+2. **Keeps accepting events.** An event is saved as `accepted` and answered `queued`, as
+   when every run slot is busy. A Slack reply to a question is saved too. The next start
+   launches the events and resumes the answered runs.
+3. **Waits for its live runs**, up to the limit. At the start and once a minute it logs
+   each run's id, flow and running stations.
+4. **Does not wait for a run that only waits on a rate limit.** When every unfinished card
+   is behind a provider's limit, or depends on one that is, the run has no work to lose.
+   The listener ends it, and the next start resumes it once the limit has passed.
+5. **Exits 0** when there is nothing left to wait for. When time runs out it lists the
+   runs still going, ends them and exits 0. It gives them up to 5 seconds to stop their
+   commands, and logs any run that has not exited by then. The next start resumes them, subject to the checks in
+   [Crash recovery](#crash-recovery). A run on a host without cgroup containment needs a
+   container or host restart, or a manual resume.
+
+A second SIGTERM or SIGINT ends the runs and exits at once.
+
+The listener waits only for runs it started. It does not wait for a run started from the
+command line, or for one that a previous listener left behind.
+
+**The platform's own limit must be longer.** Docker, Podman, systemd and Kubernetes all
+kill the process some time after the first signal, by default after 10 to 90 seconds.
+Set their limit at least 30 seconds above `shutdown_grace_seconds`. For a grace of 3600:
+
+| Platform | Setting |
+|---|---|
+| Docker | `docker run --stop-timeout 3630`, or `docker stop -t 3630` |
+| Docker Compose | `stop_grace_period: 3630s` |
+| Podman | `podman run --stop-timeout 3630`, or `podman stop -t 3630` |
+| systemd | `TimeoutStopSec=3630` and `KillMode=mixed` |
+| Kubernetes | `terminationGracePeriodSeconds: 3630` |
+
+If the platform kills the listener first, the runs are interrupted and the next start
+resumes them, as without the setting.
+
+- **systemd needs `KillMode=mixed`.** The default, `control-group`, sends SIGTERM to every
+  process in the unit, station commands included, so the runs stop at once and there is
+  nothing to wait for. The next start resumes them. `mixed` sends SIGTERM to the listener
+  alone and kills what is left when the listener has exited. When systemd runs Podman, set
+  Podman's stop timeout as well: `podman stop` is what the unit waits for.
+- **In a container the listener must get the signal.** The engine image's `tini` passes it
+  to it. End your own entrypoint script with `exec`, or the shell gets the signal and the
+  listener does not.
+- **In a terminal**, Ctrl-C starts the wait and a second Ctrl-C ends it. With the setting
+  above 0 each run has its own session, so Ctrl-C does not reach it. Closing the terminal
+  ends the listener and its runs. If the listener is killed with SIGKILL outside a
+  container or unit, its runs keep going, as they do without the setting.
+- **Kubernetes** stops routing Service traffic to a pod that is terminating, so webhooks
+  sent during the wait usually do not reach the listener and the sender must retry. Use
+  the `Recreate` strategy, because [one state database takes one
+  listener](./single-host-concurrency.md#explicit-non-goals).
 
 ### HTTP server: when it starts and where it binds (`--port`, `--bind`)
 
@@ -719,7 +796,7 @@ Append-only journal of all event outcomes. Columns:
   - `'spawn_failed'` — Spawn succeeded, conduit run had an error
   - `'redriven'` — Re-drive attempt on restart
   - `'parked'` — The launched run halted parked behind a provider rate limit (`runs.outcome='parked'`); the row stays `spawned` and the sweep resumes it once its gate passes. Written on every park; the reason names the run id and the gate as ISO-8601 UTC
-  - `'queued'` — Accepted, but all run slots busy (`max_concurrent_runs`); launches via the re-drive sweep as slots free
+  - `'queued'`: accepted, but not launched yet. Either all run slots are busy (`max_concurrent_runs`) and the re-drive sweep launches it as slots free, or the listener is [shutting down](#stopping-the-listener-shutdown_grace_seconds) and its next start launches it
   - `'filtered'`: The binding's `when` conditions did not match; acked, never accepted
   - `'rejected_run_key'`: The binding declares `run_key` and a part did not resolve; refused with 400
   - `'coalesced'`: A keyed event folded into its run's pending pass

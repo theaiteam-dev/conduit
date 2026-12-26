@@ -260,7 +260,7 @@ async function redriveRow(
   }
 
   // ── Run-slot gate (the original listener-backpressure work) ───────────────────────────────────────────
-  const acquisition = slots?.tryAcquire(event.event_id) ?? 'acquired';
+  const acquisition = slots?.tryAcquire(event.event_id, { runId: event.run_id ?? undefined }) ?? 'acquired';
   if (acquisition === 'duplicate') {
     // A launch for this event is in flight RIGHT NOW (hot path or an earlier
     // sweep) — its row just hasn't reached a terminal state yet. Re-driving

@@ -93,4 +93,18 @@ describe('createRunSlots', () => {
     expect(() => createRunSlots({ capacity: -1 })).toThrow();
     expect(() => createRunSlots({ capacity: 1.5 })).toThrow();
   });
+
+  it('close refuses every later acquisition, the bypass included, and keeps held slots', () => {
+    const slots = createRunSlots({ capacity: 5 });
+    slots.tryAcquire('a', { runId: 'run-a' });
+    slots.close();
+    expect(slots.closed).toBe(true);
+    expect(slots.tryAcquire('a')).toBe('duplicate');
+    expect(slots.tryAcquire('b')).toBe('full');
+    expect(slots.tryAcquire('b', { bypass: true })).toBe('full');
+    expect(slots.holdsRun('run-a')).toBe(true);
+    slots.release('a');
+    expect(slots.held()).toEqual([]);
+    expect(slots.tryAcquire('b')).toBe('full');
+  });
 });

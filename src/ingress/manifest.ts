@@ -12,6 +12,7 @@
  *     studio:   ./flows/studio/flow.yaml       # the manifest's directory
  *   global_alert_channel: "#conduit-ops"       # optional
  *   max_concurrent_runs: 2                     # optional run backpressure (the original listener-backpressure work)
+ *   shutdown_grace_seconds: 3600               # optional wait for live runs on SIGTERM (#223)
  *
  * Config is validated, not trusted (design principle): unknown top-level
  * keys, a missing/empty flows map, or non-string entries are load errors —
@@ -33,6 +34,8 @@ export interface EngineManifest {
    * Optional — omitted means unlimited.
    */
   maxConcurrentRuns?: number;
+  /** How long SIGTERM or SIGINT waits for live runs (issue #223). Omitted means 0: exit at once. */
+  shutdownGraceSeconds?: number;
 }
 
 export interface ManifestError {
@@ -44,7 +47,7 @@ export type ParseManifestResult =
   | { ok: true; manifest: EngineManifest }
   | { ok: false; errors: ManifestError[] };
 
-const KNOWN_TOP_LEVEL_KEYS = new Set(['flows', 'global_alert_channel', 'max_concurrent_runs']);
+const KNOWN_TOP_LEVEL_KEYS = new Set(['flows', 'global_alert_channel', 'max_concurrent_runs', 'shutdown_grace_seconds']);
 
 /** Flow names must be addressable in logs/CLI args — same charset as run ids. */
 const FLOW_NAME_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
@@ -138,6 +141,14 @@ export function parseEngineManifest(yamlText: string, manifestDir: string): Pars
     });
   }
 
+  const rawGrace = doc['shutdown_grace_seconds'];
+  if (rawGrace !== undefined && (typeof rawGrace !== 'number' || !Number.isSafeInteger(rawGrace) || rawGrace < 0)) {
+    errors.push({
+      code: 'MANIFEST_INVALID_SHUTDOWN_GRACE_SECONDS',
+      message: `shutdown_grace_seconds must be an integer of 0 or more, got ${JSON.stringify(rawGrace)}`,
+    });
+  }
+
   if (errors.length > 0) return { ok: false, errors };
 
   return {
@@ -146,6 +157,7 @@ export function parseEngineManifest(yamlText: string, manifestDir: string): Pars
       flows,
       ...(typeof rawAlertChannel === 'string' && { globalAlertChannel: rawAlertChannel }),
       ...(typeof rawMaxConcurrentRuns === 'number' && { maxConcurrentRuns: rawMaxConcurrentRuns }),
+      ...(typeof rawGrace === 'number' && { shutdownGraceSeconds: rawGrace }),
     },
   };
 }

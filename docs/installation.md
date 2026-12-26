@@ -81,7 +81,11 @@ container's process limit. `bun` does not do this, so the image runs `tini` as P
 
 - **Signals and exit codes.** `tini` passes `docker stop`'s SIGTERM to the kernel and
   exits with the kernel's exit code. `docker stop` ends a listener with exit code 0. A run
-  stopped while a station command is running exits with 143.
+  stopped while a station command is running exits with 143. To let a listener's runs
+  finish first, set
+  [`shutdown_grace_seconds`](ingress-listener.md#stopping-the-listener-shutdown_grace_seconds)
+  and a longer `--stop-timeout`: Docker kills the container 10 seconds after SIGTERM by
+  default.
 - **`docker run --init`**, or Compose `init: true`, is not needed and does no harm.
 - **`docker exec` and `HEALTHCHECK`** do not go through ENTRYPOINT. What they leave behind
   is collected by the same PID 1.
