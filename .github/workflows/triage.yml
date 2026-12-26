@@ -42,6 +42,18 @@
 # outcome is a skip, never a red job, so an API blip does not look like a
 # broken workflow.
 #
+# REQUIRES A REPOSITORY ACTIONS POLICY. Since 2026-12-02 GitHub blocks
+# `pull_request_target` in public repositories unless a policy allows it. Without
+# one, every PR event here ends in `startup_failure` before the job `if` is
+# evaluated, while `issues` events keep working. The policy is a repository
+# setting, so merging this file does not apply it. Its definition is in
+# .github/triage-actions-policy.json, and an admin creates it once with:
+#   gh api -X POST repos/OWNER/REPO/actions/policies --input .github/triage-actions-policy.json
+# It names this one workflow file, so GitHub's block still covers every other
+# workflow. Do not widen it: a new `pull_request_target` workflow needs its own
+# review and its own policy.
+# https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target
+#
 # DRY RUN BY DEFAULT. The job applies nothing until repository variable
 # TRIAGE_APPLY is set to '1'. Burn in against real issues and read the job
 # summary first, matching the burn-in-then-promote pattern in blackbox.yml and
