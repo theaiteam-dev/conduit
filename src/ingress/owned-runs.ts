@@ -6,7 +6,8 @@
  * then has to end what is left itself, or a run would outlive it. It signals
  * the whole process group, because a run's subflow children and pooled workers
  * share it. Station commands have groups and cgroups of their own, which each
- * kernel kills when it gets the signal (worker/process-group.ts).
+ * kernel kills when it gets the signal (worker/process-group.ts). A run is never
+ * sent SIGKILL: it could not kill its station commands, and they would run on.
  *
  * This cannot stop a signal a service manager sends to every process in a
  * cgroup, as systemd's default KillMode=control-group does. Station commands

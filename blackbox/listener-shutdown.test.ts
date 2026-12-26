@@ -225,10 +225,25 @@ recoveryTest("a signal to every process, as KillMode=control-group sends, ends t
   expect(lines("last")).toHaveLength(1);
 }, TIMEOUT_MS);
 
+test("a run that does not react to SIGTERM is logged, and still ends with its command", async () => {
+  await start(1);
+  const { id, kernel, command } = await working();
+  process.kill(kernel, "SIGSTOP");
+  try {
+    h.signalListener("SIGTERM");
+    expect(await exits(15_000)).toBe(0);
+    expect(h.listenerStderr()).toContain(`run ${id} (flow httpanchor) has not exited 5s after SIGTERM`);
+    expect(alive(command)).toBe(true);
+  } finally {
+    process.kill(kernel, "SIGCONT");
+  }
+  await h.waitFor(() => !alive(kernel) && !alive(command));
+}, TIMEOUT_MS);
+
 recoveryTest("it does not wait for a run behind a rate limit, which resumes after the restart", async () => {
   scratch = mkdtempSync(join(tmpdir(), "conduit-bb-limit-"));
   const agent = join(scratch, "claude");
-  const resetsAt = Math.floor(Date.now() / 1000) + 12;
+  const resetsAt = Math.floor(Date.now() / 1000) + 20; // The listener must exit before this.
   const limited = [
     { type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt, rateLimitType: "five_hour", utilization: 1 } },
     { type: "result", subtype: "success", is_error: true, api_error_status: 429, terminal_reason: "api_error", result: "limit", usage: { input_tokens: 1, output_tokens: 1 }, total_cost_usd: 0 },

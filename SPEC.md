@@ -845,7 +845,9 @@ all behind a rate limit's `release_at` or depend on one that is; judge a subflow
 by its child run. Log each awaited run's id, flow and stations at the start and once a
 minute. Exit 0 when none is left. When time runs out, list the runs still going and
 exit 0. A second signal exits at once. In every case end the runs that are left, their
-subflow children and station commands included, so none outlives the listener. They are
+subflow children and station commands included, so none outlives the listener. End them
+with SIGTERM, never SIGKILL, because only a run's kernel can kill its station commands. Log
+a run that has not exited after 5 seconds; it ends when it handles the signal. They are
 interrupted runs, and the next start applies the rules above. Start these runs in their
 own session, so a terminal's Ctrl-C reaches only the listener.
 

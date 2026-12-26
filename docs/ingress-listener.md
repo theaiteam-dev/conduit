@@ -219,7 +219,7 @@ After the first SIGTERM or SIGINT the listener:
    The listener ends it, and the next start resumes it once the limit has passed.
 5. **Exits 0** when there is nothing left to wait for. When time runs out it lists the
    runs still going, ends them and exits 0. It gives them up to 5 seconds to stop their
-   commands. The next start resumes them, subject to the checks in
+   commands, and logs any run that has not exited by then. The next start resumes them, subject to the checks in
    [Crash recovery](#crash-recovery). A run on a host without cgroup containment needs a
    container or host restart, or a manual resume.
 

@@ -4219,6 +4219,13 @@ async function serveListener(listener: Listener, opts: ServeOptions, io: CliIO, 
     while (signals < 2 && liveRuns().length > 0 && performance.now() < until) {
       await Promise.race([second.promise, Bun.sleep(50)]);
     }
+    // No SIGKILL: only the run's own handler kills its station commands, which
+    // have groups of their own. It still does when the run gets to the signal.
+    if (signals < 2) {
+      for (const { runId, flow } of liveRuns()) {
+        io.err(`conduit listen: run ${runId} (flow ${flow}) has not exited ${END_RUNS_WAIT_MS / 1000}s after SIGTERM; it may still be running`);
+      }
+    }
     listener.sockets.stop();
     await Promise.race([server?.stop(), second.promise.then(() => server?.stop(true))]);
     // From here a signal takes its default action again, as on the path below.
