@@ -112,7 +112,7 @@ export type GatedResumeStart =
   | { outcome: 'ran'; done: Promise<void> }
   /** A resume for this run is already in flight — suppressed and logged. */
   | { outcome: 'duplicate' }
-  /** No free slot and no bypass — not started; the caller retries on a later sweep. */
+  /** No free slot and no bypass, or the gate is closed. Not started; a later sweep or the next start retries. */
   | { outcome: 'full' };
 
 /**
@@ -128,7 +128,7 @@ export function startGatedResume(
 ): GatedResumeStart {
   const acquisition = resumeInFlight(slots, opts.runId)
     ? 'duplicate'
-    : slots.tryAcquire(opts.slotId, opts.bypassWhenSaturated);
+    : slots.tryAcquire(opts.slotId, { bypass: opts.bypassWhenSaturated, runId: opts.runId });
   if (acquisition === 'duplicate') {
     db.appendIngressLog({
       source: opts.source,
@@ -138,7 +138,9 @@ export function startGatedResume(
     });
     return { outcome: 'duplicate' };
   }
-  if (acquisition === 'full' && !opts.bypassWhenSaturated) return { outcome: 'full' };
+  // With the bypass this means the gate is closed: the listener is shutting
+  // down. The selection stays queued and the next start resumes the run.
+  if (acquisition === 'full') return { outcome: 'full' };
 
   // `resume()` is invoked inside the try, not just awaited: a closure that
   // throws SYNCHRONOUSLY never produces a promise, so a bare
@@ -151,12 +153,10 @@ export function startGatedResume(
   try {
     running = resume();
   } catch (err) {
-    if (acquisition === 'acquired') slots.release(opts.slotId);
+    slots.release(opts.slotId);
     throw err;
   }
-  const done = running.finally(() => {
-    if (acquisition === 'acquired') slots.release(opts.slotId);
-  });
+  const done = running.finally(() => slots.release(opts.slotId));
   return { outcome: 'ran', done };
 }
 
@@ -172,6 +172,9 @@ export function startGatedResume(
  *     and other replies still see a bypassed resume.
  *   - A resume for the SAME run already in flight → suppressed (logged as
  *     'duplicate').
+ *   - Gate closed → not started. The listener is shutting down (issue #223);
+ *     the selection is already in pending_hitl_resumes, which the next start
+ *     reads.
  */
 export async function runGatedHitlResume(
   slots: RunSlots,

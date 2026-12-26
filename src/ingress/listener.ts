@@ -64,6 +64,8 @@ import {
 } from './adapters/slack-socket';
 import type { SpawnPathDeps, SpawnSeam, AlertSeam } from './spawn';
 import { createRunSlots } from './run-slots';
+import { gateLaunches } from './launch-gate';
+import { listLiveRuns, type LiveRun } from './drain';
 import { runGatedHitlResume } from './gated-resume';
 import { resumeInterruptedRuns } from './interrupted';
 import { resumeDueParkedRuns } from './parked';
@@ -111,6 +113,13 @@ export interface ListenerConfig {
    * events are still never concurrently re-driven.
    */
   maxConcurrentRuns?: number;
+  /**
+   * Issue #223: how long the first SIGTERM or SIGINT waits for live runs
+   * before the listener exits. 0 or omitted exits at once. startListener only
+   * validates it; the process that serves the listener does the waiting,
+   * through `Listener.shutdown`.
+   */
+  shutdownGraceSeconds?: number;
 }
 
 export interface ListenerBootError {
@@ -144,6 +153,17 @@ export interface Listener {
   redrive: {
     start(): void;
     stop(): void;
+  };
+  /**
+   * Graceful shutdown (issue #223). `begin()` closes the run-slot gate for
+   * good and stops the sweeps: nothing launches after it returns, from any
+   * start path, a sweep already running included. Events are still accepted
+   * and stay 'accepted' for the next start. `liveRuns()` lists the runs this
+   * listener started that have not exited.
+   */
+  shutdown: {
+    begin(): void;
+    liveRuns(): LiveRun[];
   };
   /**
    * Flows excluded by per-flow fail-closed loading (the original multi-flow engine work), with the
@@ -222,7 +242,7 @@ export interface ListenerDeps {
  * the caller must fix the configuration before retrying.
  */
 export async function startListener(
-  deps: ListenerDeps,
+  rawDeps: ListenerDeps,
   config: ListenerConfig,
 ): Promise<StartListenerResult> {
   // ── Run-slot gate (the original listener-backpressure work) — validated before anything boots ──────────
@@ -244,6 +264,16 @@ export async function startListener(
       ],
     };
   }
+  const grace = config.shutdownGraceSeconds;
+  if (grace !== undefined && (!Number.isSafeInteger(grace) || grace < 0)) {
+    return {
+      ok: false,
+      errors: [{
+        code: 'INVALID_SHUTDOWN_GRACE_SECONDS',
+        message: `shutdownGraceSeconds must be an integer of 0 or more, got ${JSON.stringify(grace)}`,
+      }],
+    };
+  }
   // One gate for the whole listener: the hot spawn path and the re-drive
   // sweeps all draw from the same slot pool. When a slot frees, kick the
   // periodic sweep so queued events launch immediately instead of waiting out
@@ -254,6 +284,9 @@ export async function startListener(
     ...(config.maxConcurrentRuns !== undefined && { capacity: config.maxConcurrentRuns }),
     onRelease: () => periodicRedrive?.kick(),
   });
+  // Issue #223: from here on only the gated launch seams are reachable, so a
+  // start path that takes no slot cannot launch. Do not use rawDeps below.
+  const deps: ListenerDeps = { ...rawDeps, ...gateLaunches(runSlots, rawDeps) };
 
   // Per-flow fail-closed loading (the original multi-flow engine work): in quarantine mode a failing
   // flow is excluded and recorded instead of withholding the whole listener.
@@ -685,6 +718,13 @@ export async function startListener(
     },
     quarantined,
     needsHttp,
+    shutdown: {
+      begin: () => {
+        runSlots.close();
+        listener.redrive.stop();
+      },
+      liveRuns: () => listLiveRuns(deps.db, runSlots, Math.floor(deps.now() / 1000)),
+    },
     redrive: {
       start: () => {
         if (periodicRedrive !== null) return; // idempotent — one schedule per listener

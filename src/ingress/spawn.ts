@@ -44,7 +44,7 @@ import { resumeInFlight } from './gated-resume';
 import { inspectParkedRun, recordPark } from './parked';
 import { routeKeyedEvent, type KeyedRunDeps } from './keyed-runs';
 import { deriveIngressRunId, deriveKeyedIngressRunId } from './run-id';
-import { createRunSlots, type RunSlots } from './run-slots';
+import { createRunSlots, queuedReason, type RunSlots } from './run-slots';
 import type { ConduitDB } from '../persistence/db';
 import type { FlowConfig } from '../types/kernel';
 
@@ -332,13 +332,13 @@ export async function runSpawnPath(
   //                 provider redelivery re-accepted a 'failed' row mid-redrive):
   //                 suppress the second spawn; the in-flight launch will mark
   //                 the row's final state.
-  const acquisition = slots?.tryAcquire(eventId) ?? 'acquired';
+  const acquisition = slots?.tryAcquire(eventId, { runId }) ?? 'acquired';
   if (acquisition === 'full') {
     db.appendIngressLog({
       source,
       eventId,
       outcome: 'queued',
-      reason: 'all run slots busy — will spawn when a slot frees',
+      reason: queuedReason(slots),
     });
     return { outcome: 'queued', runId };
   }

@@ -24,6 +24,11 @@
  * Children can outlive their listener. These registrations last for this
  * process only. A new listener checks the durable run lease and any
  * reservation before resuming an interrupted run.
+ *
+ * The gate is also what "start nothing new" means during a graceful shutdown
+ * (issue #223). `close()` makes every later acquisition 'full', a human reply's
+ * bypass included. Every launch must hold a slot (launch-gate.ts refuses one
+ * that does not), so closing the gate stops every start path at once.
  */
 
 // ---------------------------------------------------------------------------
@@ -35,8 +40,15 @@ export type SlotAcquisition =
   | 'acquired'
   /** This event id is ALREADY in flight — suppress the launch, do not release. */
   | 'duplicate'
-  /** Capacity is exhausted — leave the row 'accepted' for the re-drive sweep. */
+  /** No slot: capacity is exhausted, or the gate is closed. Leave the row 'accepted' for the re-drive sweep. */
   | 'full';
+
+export interface AcquireOptions {
+  /** Take a slot even when every slot is busy. A closed gate still refuses. */
+  bypass?: boolean;
+  /** The run this slot is for. Omit it only when the run id is unknown (a pre-v9 row). */
+  runId?: string;
+}
 
 export interface RunSlots {
   /** Configured capacity — Infinity when no max_concurrent_runs is set. */
@@ -45,7 +57,10 @@ export interface RunSlots {
    * Atomically (synchronously — no await between check and take) claim a slot
    * for eventId. Exactly one 'acquired' per id until the matching release().
    */
-  tryAcquire(eventId: string, bypass?: boolean): SlotAcquisition;
+  tryAcquire(eventId: string, options?: AcquireOptions): SlotAcquisition;
+  /** Refuse every later acquisition. Slots already held stay held. There is no reopening. */
+  close(): void;
+  readonly closed: boolean;
   /**
    * Free eventId's slot. Idempotent — releasing an id that is not in flight is
    * a no-op (never releases someone else's slot). Fires onRelease AFTER the
@@ -56,6 +71,17 @@ export interface RunSlots {
   inFlight(eventId: string): boolean;
   /** Number of runs currently in flight. */
   inFlightCount(): number;
+  /** Is a slot held for this run, under any slot id? */
+  holdsRun(runId: string): boolean;
+  /** Every held slot, with its run id when known. */
+  held(): Array<{ slotId: string; runId: string | null }>;
+}
+
+/** Why an accepted event was queued rather than launched, for its ingress_log entry. */
+export function queuedReason(slots: RunSlots | undefined): string {
+  return slots?.closed
+    ? 'the listener is shutting down: will spawn at its next start'
+    : 'all run slots busy: will spawn when a slot frees';
 }
 
 /** Slot registration for a keyed run's pass launches (issue #36). */
@@ -87,14 +113,21 @@ export function createRunSlots(options: RunSlotsOptions = {}): RunSlots {
     throw new Error(`run-slot capacity must be a positive integer, got ${capacity}`);
   }
   const onRelease = options.onRelease ?? (() => {});
-  const inFlightIds = new Set<string>();
+  const inFlightIds = new Map<string, string | null>();
+  let closed = false;
 
   return {
     capacity,
-    tryAcquire(eventId: string, bypass = false): SlotAcquisition {
+    get closed() {
+      return closed;
+    },
+    close(): void {
+      closed = true;
+    },
+    tryAcquire(eventId: string, { bypass = false, runId }: AcquireOptions = {}): SlotAcquisition {
       if (inFlightIds.has(eventId)) return 'duplicate';
-      if (!bypass && inFlightIds.size >= capacity) return 'full';
-      inFlightIds.add(eventId);
+      if (closed || (!bypass && inFlightIds.size >= capacity)) return 'full';
+      inFlightIds.set(eventId, runId ?? null);
       return 'acquired';
     },
     release(eventId: string): void {
@@ -106,6 +139,12 @@ export function createRunSlots(options: RunSlotsOptions = {}): RunSlots {
     },
     inFlightCount(): number {
       return inFlightIds.size;
+    },
+    holdsRun(runId: string): boolean {
+      return [...inFlightIds.values()].includes(runId);
+    },
+    held() {
+      return [...inFlightIds].map(([slotId, runId]) => ({ slotId, runId }));
     },
   };
 }

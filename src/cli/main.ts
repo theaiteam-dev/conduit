@@ -108,6 +108,8 @@ import {
 } from '../ingress/listener';
 import { parseEngineManifest } from '../ingress/manifest';
 import type { RedriveLaunch } from '../ingress/recovery';
+import { drainRuns } from '../ingress/drain';
+import { createOwnedRuns, type OwnedRuns } from '../ingress/owned-runs';
 import type { SpawnFailedAlert } from '../ingress/spawn';
 import { socketDialOptions } from '../ingress/socket-proxy';
 import { verifySlackSignature, type HitlResumeSpawn } from '../ingress/adapters/slack-events';
@@ -312,6 +314,8 @@ export interface ServeOptions {
    * `explicitBind` is false when `hostname` is the loopback default.
    */
   http: { port: number; hostname: string; explicitBind: boolean } | null;
+  /** Issue #223: how long the first SIGTERM or SIGINT waits for live runs. 0 or omitted exits at once. */
+  shutdownGraceSeconds?: number;
 }
 
 export interface CliDeps {
@@ -2871,6 +2875,7 @@ async function cmdListen(argv: string[], deps: CliDeps): Promise<number> {
   let bind: string | undefined;
   let globalAlertChannel: string | undefined;
   let maxConcurrentRuns: number | undefined;
+  let shutdownGraceSeconds: number | undefined;
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -2948,6 +2953,7 @@ async function cmdListen(argv: string[], deps: CliDeps): Promise<number> {
     globalAlertChannel ??= parsed.manifest.globalAlertChannel;
     // The original listener-backpressure work: same precedence for the run backpressure cap.
     maxConcurrentRuns ??= parsed.manifest.maxConcurrentRuns;
+    shutdownGraceSeconds = parsed.manifest.shutdownGraceSeconds;
   } else {
     for (const entry of flowsValue!.split(',')) {
       const eqIdx = entry.indexOf('=');
@@ -2985,6 +2991,7 @@ async function cmdListen(argv: string[], deps: CliDeps): Promise<number> {
     ...(quarantine && { quarantine }),
     ...(validateOnly && { validateOnly }),
     ...(maxConcurrentRuns !== undefined && { maxConcurrentRuns }),
+    ...(shutdownGraceSeconds !== undefined && { shutdownGraceSeconds }),
   });
 
   if (!result.ok) {
@@ -3042,6 +3049,7 @@ async function cmdListen(argv: string[], deps: CliDeps): Promise<number> {
       http: needsHttp
         ? { port, hostname: bind ?? DEFAULT_LISTEN_BIND, explicitBind: bind !== undefined }
         : null,
+      ...(shutdownGraceSeconds !== undefined && { shutdownGraceSeconds }),
     });
   }
 
@@ -3477,6 +3485,10 @@ export function buildProductionDeps(): CliDeps {
     redriveCap = 3;
   }
 
+  // Issue #223: set when this process is a listener with a shutdown grace. The
+  // runs it launches then get their own session, and it ends them itself.
+  let ownedRuns: OwnedRuns | undefined;
+
   // ── #3: spawn `conduit run` as a child of the same Bun binary ─────────────
   // Shared by the accept-spawn seam and the boot re-drive seam so both launch
   // through one well-tested path.
@@ -3497,6 +3509,7 @@ export function buildProductionDeps(): CliDeps {
       Bun.spawn([process.execPath, import.meta.path, command, ...args], {
         stdout: null,
         stderr: null,
+        ...(ownedRuns && { detached: true }),
         // The child's lease is independent of the parent's reservation.
         env: {
           ...process.env,
@@ -3505,6 +3518,7 @@ export function buildProductionDeps(): CliDeps {
         },
       }),
     );
+    ownedRuns?.add(proc);
     return { exited: proc.exited.then((code) => ({ code })) };
   };
 
@@ -3618,10 +3632,12 @@ export function buildProductionDeps(): CliDeps {
         [process.execPath, import.meta.path, 'resume', req.flowPath, '--run', req.runId],
         {
           stdout: null, stderr: null,
+          ...(ownedRuns && { detached: true }),
           env: { ...process.env, CONDUIT_RESUME_CLAIM: req.claim },
         },
       ),
     );
+    ownedRuns?.add(proc);
     const exitCode = await proc.exited;
     if (exitCode === EXIT_RESUME_NO_CONTAINMENT) {
       return { ok: false, error: 'Cannot confirm station cleanup for the previous driver. Stop any surviving commands before resuming.' };
@@ -3755,12 +3771,13 @@ export function buildProductionDeps(): CliDeps {
     // #1: real HTTP server — binds a port (when a binding needs one, #44),
     // routes webhook/Slack POSTs to the booted listener, and blocks until
     // SIGTERM/SIGINT, stopping gracefully.
-    serve: (listener, opts) => serveListener(listener, opts, io),
+    serve: (listener, opts) => serveListener(listener, opts, io, () => ownedRuns?.end()),
     // Wire the real WI-410 listener assembly with production I/O seams.
     startListener: (config) => {
       // #3: resolve secrets, the Slack signing secret, and the global alert
       // channel from the environment, then merge them into the boot config.
       const slackSigningSecret = process.env.CONDUIT_SLACK_SIGNING_SECRET ?? '';
+      if ((config.shutdownGraceSeconds ?? 0) > 0) ownedRuns = createOwnedRuns();
       const { secrets, hasSlackEventsBinding } = resolveIngressSecrets(config.allowlist, loadFlow);
 
       if (hasSlackEventsBinding && !process.env.CONDUIT_SLACK_SIGNING_SECRET) {
@@ -4169,6 +4186,9 @@ function resolveIngressSecrets(
 // #1 — HTTP server: bind a port, route webhook/Slack POSTs, block on signal
 // ---------------------------------------------------------------------------
 
+/** How long a listener with a shutdown grace waits for the runs it ended to exit. */
+const END_RUNS_WAIT_MS = 5_000;
+
 /** The Slack Events API route served by the listener. */
 const SLACK_EVENTS_ROUTE = '/slack/events';
 
@@ -4185,9 +4205,11 @@ const SLACK_EVENTS_ROUTE = '/slack/events';
  * re-drive sweep still run. The startup log line names which case applied.
  *
  * Resolves (allowing cmdListen to return 0) once SIGTERM or SIGINT is received
- * and the server has been stopped gracefully.
+ * and the server has been stopped gracefully. With a shutdown grace (issue
+ * #223) it first waits for live runs, still accepting events, then ends the
+ * runs that are left with `endRuns`. A second signal skips the wait.
  */
-async function serveListener(listener: Listener, opts: ServeOptions, io: CliIO): Promise<void> {
+async function serveListener(listener: Listener, opts: ServeOptions, io: CliIO, endRuns: () => void): Promise<void> {
   const server = opts.http === null ? null : startIngressHttpServer(listener, opts.http);
 
   if (server === null || opts.http === null) {
@@ -4220,16 +4242,55 @@ async function serveListener(listener: Listener, opts: ServeOptions, io: CliIO):
   listener.redrive.start();
 
   // Block until SIGTERM/SIGINT, then stop the server gracefully.
-  await new Promise<void>((resolveSignal) => {
-    const onSignal = (sig: NodeJS.Signals) => {
+  const grace = opts.shutdownGraceSeconds ?? 0;
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  let signals = 0;
+  const onSignal = (sig: NodeJS.Signals) => {
+    signals += 1;
+    if (signals === 1) {
       io.err(`conduit listen: received ${sig}, shutting down`);
+      // In the handler itself, so nothing can start between the signal and here.
+      if (grace > 0) listener.shutdown.begin();
+      first.resolve();
+    } else if (signals === 2) {
+      io.err(`conduit listen: received ${sig} again, exiting now`);
+      second.resolve();
+    }
+    // Without a grace, a second signal keeps its default action.
+    if (grace === 0) {
       process.off('SIGTERM', onSignal);
       process.off('SIGINT', onSignal);
-      resolveSignal();
-    };
-    process.on('SIGTERM', onSignal);
-    process.on('SIGINT', onSignal);
-  });
+    }
+  };
+  process.on('SIGTERM', onSignal);
+  process.on('SIGINT', onSignal);
+  await first.promise;
+
+  if (grace > 0) {
+    const liveRuns = () => listener.shutdown.liveRuns();
+    await drainRuns({ graceSeconds: grace, liveRuns, log: io.err, interrupted: second.promise });
+    endRuns();
+    // Give the ended runs a moment to kill their stations, so the next start
+    // finds nothing running. A second signal skips this too.
+    const until = performance.now() + END_RUNS_WAIT_MS;
+    while (signals < 2 && liveRuns().length > 0 && performance.now() < until) {
+      await Promise.race([second.promise, Bun.sleep(50)]);
+    }
+    // No SIGKILL: only the run's own handler kills its station commands, which
+    // have groups of their own. It still does when the run gets to the signal.
+    if (signals < 2) {
+      for (const { runId, flow } of liveRuns()) {
+        io.err(`conduit listen: run ${runId} (flow ${flow}) has not exited ${END_RUNS_WAIT_MS / 1000}s after SIGTERM; it may still be running`);
+      }
+    }
+    listener.sockets.stop();
+    await Promise.race([server?.stop(), second.promise.then(() => server?.stop(true))]);
+    // From here a signal takes its default action again, as on the path below.
+    process.off('SIGTERM', onSignal);
+    process.off('SIGINT', onSignal);
+    return;
+  }
 
   listener.redrive.stop();
   listener.sockets.stop();
