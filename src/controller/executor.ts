@@ -868,7 +868,8 @@ export async function runExecutor(args: RunEngineArgs): Promise<RunStopCause | n
             // 'hold' (issue #244): the worker could not run the station, for example
             // because it cannot use the kernel's cgroup. That is a problem of the
             // host, not of the card, so no attempt is spent and a person decides.
-            const { what, reason } = msg.hold ?? { what: 'worker', reason: 'no reason given' };
+            // The codec refuses a 'hold' message that has no detail.
+            const { what, reason } = msg.hold!;
             escalateToHold(stateDb, db, msg.cardId, msg.station, card,
               cardStop('setup_failed', { what }, `the worker of station '${msg.station}' could not run the command: ${reason}`), io.err, runId);
           }

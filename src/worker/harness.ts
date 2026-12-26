@@ -12,7 +12,7 @@
  */
 
 import { CgroupUnavailableError } from './cgroup-containment';
-import { sanitizeStderrTail } from './ipc-protocol';
+import { safeErrorText } from '../run/stop-cause';
 import type { MarkDoneMessage, StartWorkMessage, WorkerMessage, WorkerUsage, WorkerFailureDetail, WorkerHoldDetail } from './ipc-protocol';
 
 // Lease is 600 s (LEASE_SECONDS in executor.ts); this heartbeat interval keeps
@@ -63,7 +63,7 @@ export async function handleStartWork(start: StartWorkMessage, deps: HarnessDeps
       attempt: start.attempt,
       hold: {
         what: err instanceof CgroupUnavailableError ? 'containment' : 'worker',
-        reason: sanitizeStderrTail(err instanceof Error ? err.message : String(err)) || 'unknown error',
+        reason: safeErrorText(err) || 'unknown error',
       },
     };
   }
