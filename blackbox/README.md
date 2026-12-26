@@ -18,7 +18,8 @@ user or CI consumer actually sees, not internal implementation details.
 - `output-schema-lists.test.ts` checks that an answer with too few list items
   fails its station with the field named, on a transform and a harness station,
   that a corrected answer passes, and that `conduit explain` reports a bad
-  `output_schema` (#228).
+  `output_schema` (#228). A list or `null` in a `type: object` field passes with
+  one warning.
 - `pool-flow-snapshot.test.ts` breaks, removes, edits and blocks `flow.yaml`
   during a run with `--concurrency 2` and checks that the workers still run the
   flow from run start. It also checks that `conduit resume` uses the current

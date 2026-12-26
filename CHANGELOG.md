@@ -13,11 +13,45 @@ historical context, not public releases or public repository history.
 
 ### Breaking
 
-- `output_schema` fields declared `type: object` no longer accept a list or
-  `null` on transform and harness stations
-  ([#228](https://github.com/theaiteam-dev/conduit/issues/228)). A flow that
-  declared a list as `type: object` still loads, but its station now fails and
-  the error says to use `type: array`. Before upgrading, change each one:
+- **Before upgrading**, run `conduit explain <flow.yaml>` with the new binary
+  for each flow. Unknown keys and incomplete checks now fail at load
+  ([#218](https://github.com/theaiteam-dev/conduit/issues/218)).
+  - Correct an unknown `output_schema` type, such as `strng` or `integer`
+    (`INVALID_OUTPUT_SCHEMA`, #228). Before, the flow loaded, and the station
+    failed when an answer had the field.
+  - Correct misspellings, move maker timeouts to `worker.timeout_seconds`
+    and expand YAML merge keys (`<<`) explicitly. Each `image_inputs` entry
+    now accepts only `path`. Remove extra fields such as `detail`.
+  - Remove unused keys copied from older examples, including station-level
+    `materialize` and `adapter`, and top-level `output` with `tag_assets`.
+    Use a gate before expensive work and format exports in the assembly worker.
+  - Omit empty `check:` blocks. A gate needs a critic and `on_reject`, a rank
+    check needs one source, and every critic needs `prompt_file`. Use mappings
+    for `worker.params` and `check.critic.params`. Only model gate critics
+    accept `params` and `timeout_ms`. Only harness gate critics accept
+    `timeout_seconds`. Remove both timeout keys from rank critics.
+  - Use positive finite budget limits and YAML booleans for `effectful` and
+    `defaults.enforce_owned_paths`. Only `findings_hash` is supported for
+    `progress_signal`, and `deny_shell_metachars` must be true if set.
+    `network_egress: deny` warns that denial is still unenforced (#173).
+- A flow with an unsafe argument now fails at load. Before, the run stopped
+  when the station started, after every station before it had run
+  ([#229](https://github.com/theaiteam-dev/conduit/issues/229)).
+  - A deterministic station's `command` and `args` may contain only letters,
+    digits and `_ . / : = @ , + -`. `UNSAFE_COMMAND_ARG` names the station, the
+    argument and the characters for every bad entry. The check at the spawn
+    remains, and its message now names them too.
+  - `args` must be a list of strings. Put numbers, booleans and nulls in
+    quotes: `args: ["--threads", "5"]`. These flows ran before, with the value
+    YAML parsed (`1.50` became `1.5`). They now fail with `INVALID_COMMAND_ARG`.
+
+### Deprecated
+
+- A list or `null` in an `output_schema` field declared `type: object`
+  ([#228](https://github.com/theaiteam-dev/conduit/issues/228)). Transform and
+  harness stations still accept it, and the engine now prints a warning that
+  names the station and the field. The next major version will refuse it, and the
+  station will fail. Change each field that the warning names:
 
   ```yaml
   # before
@@ -26,15 +60,8 @@ historical context, not public releases or public repository history.
   - { name: children, type: array, items: object, required: true }
   ```
 
-  `items` is optional. `type: number` also refuses `NaN` and infinities.
-- An unknown `output_schema` type, such as `strng`, is now a load error
-  (`INVALID_OUTPUT_SCHEMA`). Before, the flow loaded and the station refused
-  every answer.
-- The state database moves to schema version 21, and the upgrade changes old
-  outbox records. Stop every process that uses the database first, and read the
-  [upgrade notes](./docs/installation.md#upgrading-to-schema-version-21): an
-  unfinished run can be held for a person where the old record does not say
-  whose effect it was, and a query lists the effects that were skipped.
+  `items` is optional. Older versions refuse `type: array`, so change a flow
+  after the upgrade.
 
 ### Security
 
@@ -196,6 +223,11 @@ historical context, not public releases or public repository history.
 
 ### Changed
 
+- The state database moves to schema version 21, and the upgrade changes old
+  outbox records. Stop every process that uses the database first, and read the
+  [upgrade notes](./docs/installation.md#upgrading-to-schema-version-21): an
+  unfinished run can be held for a person where the old record does not say
+  whose effect it was, and a query lists the effects that were skipped.
 - `conduit run delete` refuses a run that a live process holds, with exit code 75
   ([#222](https://github.com/theaiteam-dev/conduit/issues/222)).
 - A model call with no reported cost is now recorded as unknown, not as $0
@@ -246,35 +278,10 @@ historical context, not public releases or public repository history.
   Arguments, exit codes and `docker run --init` work as before, and images
   built by `conduit build` inherit it once they are rebuilt. A container that
   sets its own entrypoint does not get the init. End its script with
-  `exec tini -s -- bun src/cli/main.ts "$@"`.
-- A flow with an unsafe argument now fails at load. Before, the run stopped
-  when the station started, after every station before it had run
-  ([#229](https://github.com/theaiteam-dev/conduit/issues/229)).
-  - A deterministic station's `command` and `args` may contain only letters,
-    digits and `_ . / : = @ , + -`. `UNSAFE_COMMAND_ARG` names the station, the
-    argument and the characters for every bad entry. The check at the spawn
-    remains, and its message now names them too.
-  - `args` must be a list of strings. Put numbers, booleans and nulls in
-    quotes: `args: ["--threads", "5"]`. These flows ran before, with the value
-    YAML parsed (`1.50` became `1.5`). They now fail with `INVALID_COMMAND_ARG`.
-- **Before upgrading**, run `conduit explain <flow.yaml>` with the new binary
-  for each flow. Unknown keys and incomplete checks now fail at load
-  ([#218](https://github.com/theaiteam-dev/conduit/issues/218)).
-  - Correct misspellings, move maker timeouts to `worker.timeout_seconds`
-    and expand YAML merge keys (`<<`) explicitly. Each `image_inputs` entry
-    now accepts only `path`. Remove extra fields such as `detail`.
-  - Remove unused keys copied from older examples, including station-level
-    `materialize` and `adapter`, and top-level `output` with `tag_assets`.
-    Use a gate before expensive work and format exports in the assembly worker.
-  - Omit empty `check:` blocks. A gate needs a critic and `on_reject`, a rank
-    check needs one source, and every critic needs `prompt_file`. Use mappings
-    for `worker.params` and `check.critic.params`. Only model gate critics
-    accept `params` and `timeout_ms`. Only harness gate critics accept
-    `timeout_seconds`. Remove both timeout keys from rank critics.
-  - Use positive finite budget limits and YAML booleans for `effectful` and
-    `defaults.enforce_owned_paths`. Only `findings_hash` is supported for
-    `progress_signal`, and `deny_shell_metachars` must be true if set.
-    `network_egress: deny` warns that denial is still unenforced (#173).
+  `exec tini -s -- bun --no-env-file --config=/dev/null src/cli/main.ts "$@"`.
+- An `output_schema` field declared `type: number` refuses a number that is too
+  large to represent, such as `1e999`. Before, the station accepted it and a
+  transform wrote `null` to its output file (#228).
 
 ### Fixed
 

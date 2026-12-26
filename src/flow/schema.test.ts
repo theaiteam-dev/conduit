@@ -29,7 +29,7 @@
  */
 import { describe, it, expect } from 'bun:test';
 import type { StationOutputField } from '../types/kernel';
-import { buildOutputSchema } from './schema';
+import { buildOutputSchema, objectMismatchWarning } from './schema';
 
 // ---------------------------------------------------------------------------
 // Discriminated-union narrowing helpers (fail the test on the wrong branch,
@@ -246,6 +246,33 @@ describe('buildOutputSchema — object, number and array types (issue #228)', ()
     expect(check({ type: 'object' }, {})).toBeUndefined();
     expect(check({ type: 'object' }, [1])).toBe('Field "f" has wrong type: expected object but got array. Declare a list as type: array');
     expect(check({ type: 'object' }, null)).toBe('Field "f" has wrong type: expected object but got null');
+  });
+
+  it('accepts a list or null in an object field when the caller is told, once the whole answer passes', () => {
+    const told: string[] = [];
+    const fields = [
+      { name: 'a', type: 'object', required: true },
+      { name: 'b', type: 'object', required: false },
+      { name: 'n', type: 'number', required: true },
+      { name: 'list', type: 'array', items: 'object', required: false },
+    ];
+    const schema = buildOutputSchema(fields, (field, got) => told.push(`${field}:${got}`));
+    expect(expectOk(schema.validate({ a: [1], b: null, n: 1 }))).toEqual({ a: [1], b: null, n: 1 });
+    expect(told).toEqual(['a:array', 'b:null']);
+    told.length = 0;
+    expect(schema.validate({ a: {}, n: 1 }).ok).toBe(true);
+    expect(expectErr(schema.validate({ a: [1], n: 'x' }))).toContain('"n"');
+    // Only a list and null are let through, and only in the field itself.
+    expect(expectErr(schema.validate({ a: 'x', n: 1 }))).toContain('expected object but got string');
+    expect(expectErr(schema.validate({ a: {}, n: 1, list: [[]] }))).toContain('item [0]');
+    expect(told).toEqual([]);
+  });
+
+  it('words the warning with the station, the field, what it got and the fix', () => {
+    expect(objectMismatchWarning('s', 'f', 'array')).toBe(
+      "warning: station 's' output_schema field 'f' is declared type: object, and the answer has a list. The next major version of Conduit refuses this. Declare a list as type: array",
+    );
+    expect(objectMismatchWarning('s', 'f', 'null')).toMatch(/the answer has null\. .*required: false.*type: array$/);
   });
 
   it('number refuses NaN and infinities', () => {
