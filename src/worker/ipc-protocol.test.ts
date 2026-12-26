@@ -35,7 +35,7 @@
  *     station: string;
  *     attempt: number;
  *     // The result outcome the worker reports back for the DONE transaction.
- *     outcome: 'success' | 'rework' | 'scrap';
+ *     outcome: 'success' | 'rework' | 'failed' | 'hold';
  *   }
  *   export interface HeartbeatMessage {
  *     type: 'HEARTBEAT';
@@ -182,6 +182,24 @@ describe('parseWorkerMessage — well-formed round-trips (AC2)', () => {
     expect(sanitizeStderrTail(`${'\n'.repeat(400)}real error`, 10)).toBe('real error');
   });
 
+  it('carries why a worker could not run the station with a hold, and only there (issue #244)', () => {
+    const base = { type: 'MARK_DONE', cardId: 'c1', station: 's', attempt: 1 };
+    const hold = { what: 'containment', reason: 'no cgroup' };
+    const parse = (over: object) => parseWorkerMessage(JSON.stringify({ ...base, ...over }));
+    expect(parse({ outcome: 'hold', hold })).toEqual({ ok: true, message: { ...base, outcome: 'hold', hold } as MarkDoneMessage });
+    for (const bad of [
+      { outcome: 'hold' },
+      { outcome: 'hold', hold: null },
+      { outcome: 'success', hold },
+      { outcome: 'hold', hold: { ...hold, what: 'card' } },
+      { outcome: 'hold', hold: { ...hold, reason: '' } },
+      { outcome: 'hold', hold: { ...hold, reason: 'first\nsecond' } },
+      { outcome: 'hold', hold: { ...hold, reason: 'x'.repeat(MAX_STDERR_TAIL + 1) } },
+      { outcome: 'hold', hold: { ...hold, bytes: 'x' } },
+      { outcome: 'scrap' }, // A worker cannot scrap a card.
+    ]) expect(parse(bad).ok, JSON.stringify(bad).slice(0, 80)).toBe(false);
+  });
+
   it("rejects failure detail on any outcome other than 'failed' (no ambiguous verdicts)", () => {
     const parsed = parseWorkerMessage(
       JSON.stringify({
@@ -189,7 +207,7 @@ describe('parseWorkerMessage — well-formed round-trips (AC2)', () => {
         cardId: 'c1',
         station: 's',
         attempt: 0,
-        outcome: 'scrap',
+        outcome: 'rework',
         failure: { exitCode: 1 },
       }),
     );
@@ -327,7 +345,6 @@ describe('parseWorkerMessage — well-formed round-trips (AC2)', () => {
   it.each([
     ['success' as const],
     ['rework' as const],
-    ['scrap' as const],
   ])('accepts MARK_DONE outcome=%s', (outcome) => {
     const msg: MarkDoneMessage = {
       type: 'MARK_DONE',

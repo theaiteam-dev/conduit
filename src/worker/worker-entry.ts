@@ -20,7 +20,7 @@
  * in-process path), so this runner deliberately handles only that case.
  */
 
-import { resolveContainment } from './cgroup-containment';
+import { CgroupUnavailableError, resolveContainment } from './cgroup-containment';
 import { runDeterministic, deterministicCardEnv } from './deterministic';
 import { handleStartWork } from './harness';
 import type { HarnessTimers, StationRunResult } from './harness';
@@ -61,8 +61,10 @@ function makeRunStation(
     if (cgroupParent) {
       const containment = await resolveContainment();
       if (containment.mechanism !== 'cgroup' || containment.parent !== cgroupParent) {
-        err('worker: cannot use the driver cgroup for station containment');
-        return { outcome: 'scrap', attempt: start.attempt };
+        const why = containment.mechanism === 'cgroup' ? `the worker is in ${containment.parent}` : containment.reason;
+        const message = `cannot use the engine's cgroup ${cgroupParent}: ${why}`;
+        err(`worker: ${message}`);
+        throw new CgroupUnavailableError(message);
       }
     }
     const { command, args, allowlist, timeoutMs } = start.run;
@@ -89,7 +91,6 @@ function makeRunStation(
     // named scrap at it — exactly as the synchronous path does, so the same
     // flaky command behaves identically at concurrency=1 and K>1. The worker
     // never decides terminality for a command failure; it only reports.
-    // ('scrap' remains the worker's verdict for the containment refusal above.)
     if (!result.ok) {
       // Sanitized (control chars stripped) + sliced to the codec cap — the tail
       // lands in kernel reason strings and journal rows, never raw.
@@ -141,7 +142,7 @@ export function runWorkerProcess(config: WorkerProcessConfig, io: WorkerProcessI
     if (parsed.message.type !== 'START_WORK') return;
 
     const start = parsed.message;
-    // handleStartWork never throws — a body that throws becomes a scrap MARK_DONE.
+    // handleStartWork never throws — a body that throws becomes a 'hold' MARK_DONE.
     void handleStartWork(start, {
       runStation,
       send: (msg: WorkerMessage) => {

@@ -414,7 +414,7 @@ describe('HEARTBEAT → renewLease for the worker slot (AC3)', () => {
 // ---------------------------------------------------------------------------
 
 describe('MARK_DONE(failure) → routed by the FSM, not dropped (AC4)', () => {
-  it('routes a scrap outcome to the scrap terminal lane', async () => {
+  it('holds the card at its station, with no attempt spent, on a hold outcome (issue #244)', async () => {
     const flow = setupPoolFlow(projectDir, 5);
     db = openDb();
     seedCard(db, 'c1', 'work');
@@ -429,7 +429,8 @@ describe('MARK_DONE(failure) → routed by the FSM, not dropped (AC4)', () => {
             cardId: msg.cardId,
             station: msg.station,
             attempt: 0,
-            outcome: 'scrap',
+            outcome: 'hold',
+            hold: { what: 'worker', reason: 'no such command' },
           };
           driver.deliver(fail);
         }
@@ -448,9 +449,7 @@ describe('MARK_DONE(failure) → routed by the FSM, not dropped (AC4)', () => {
       onMessage: driver.onMessage,
     } as RunEngineArgs);
 
-    // A scrap failure must terminate the card at scrap — not leave it stuck on
-    // 'work' (dropped) and not advance it to 'done'.
-    expect(db.getCard(DEFAULT_RUN_ID, 'c1')?.lane).toBe('scrap');
+    expect(db.getCard(DEFAULT_RUN_ID, 'c1')).toMatchObject({ lane: 'work', status: 'held', attempt: 0 });
     expect(activeWorkerRows(db)).toHaveLength(0);
   });
 
@@ -464,7 +463,7 @@ describe('MARK_DONE(failure) → routed by the FSM, not dropped (AC4)', () => {
     const spawn = (args: { cardId: string; station: string }) => {
       const send = (msg: WorkerMessage) => {
         if (msg.type === 'START_WORK') {
-          driver.deliver({ type: 'MARK_DONE', cardId: msg.cardId, station: msg.station, attempt: 0, outcome: 'scrap' });
+          driver.deliver({ type: 'MARK_DONE', cardId: msg.cardId, station: msg.station, attempt: msg.attempt, outcome: 'failed', failure: { exitCode: 1 } });
         }
       };
       return { pid: 6002, send };
@@ -481,7 +480,7 @@ describe('MARK_DONE(failure) → routed by the FSM, not dropped (AC4)', () => {
       onMessage: driver.onMessage,
     } as RunEngineArgs);
 
-    expect(db.getCard(DEFAULT_RUN_ID, 'c1')?.lane).not.toBe('done');
+    expect(db.getCard(DEFAULT_RUN_ID, 'c1')?.lane).toBe('scrap');
   });
 });
 

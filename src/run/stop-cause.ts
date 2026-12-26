@@ -84,6 +84,7 @@ export type SetupStep =
   | 'agent'
   | 'login'
   | 'capabilities'
+  | 'containment'
   | 'session'
   | 'rank'
   | 'delivery'

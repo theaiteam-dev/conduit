@@ -207,7 +207,7 @@ When a card ran out of execution attempts, the code is the last attempt's and
 | `rate_limit_not_clearing` | The provider refused too many times in a row. | `parks` |
 | `effect_unresolved` | A side effect was started and may or may not have happened. Check before running it again. | `idempotency_key` |
 | `delivery_failed` | A file could not be sent. | `file` |
-| `setup_failed` | The engine could not prepare the station, so nothing ran. | `what`: `prompt`, `inputs`, `outputs`, `adapter`, `agent`, `login`, `capabilities`, `session`, `rank`, `delivery`, `gate`, `subflow`, `worker` or `skip_when` |
+| `setup_failed` | The engine could not prepare the station, so nothing ran. | `what`: `prompt`, `inputs`, `outputs`, `adapter`, `agent`, `login`, `capabilities`, `containment` (a deterministic command could not run in the engine's cgroup), `session`, `rank`, `delivery`, `gate`, `subflow`, `worker` (a worker process could not start the command) or `skip_when` |
 | `fan_out_rejected` | The proposed child cards failed validation. | `validation_code` |
 | `fan_in_failed` | The children did not meet the merge rule. | `rule` (`child_scrapped`, `child_held` or `quorum_unmet`) |
 | `subflow_failed` | The child run did not finish. | `child_run_id`, `child_cause` (the child run's own cause, or null) |

@@ -485,20 +485,22 @@ function fakePool(failures: Array<'refused' | { exitCode: number; timedOut?: boo
         const failure = failures[n++];
         queueMicrotask(() => handler({
           type: 'MARK_DONE', cardId: msg.cardId, station: msg.station, attempt: msg.attempt,
-          ...(failure === undefined ? { outcome: 'success' } : failure === 'refused' ? { outcome: 'scrap' } : { outcome: 'failed', failure: { stderrTail: '', ...failure } }),
+          ...(failure === undefined ? { outcome: 'success' } : failure === 'refused' ? { outcome: 'hold', hold: { what: 'containment', reason: 'no cgroup' } } : { outcome: 'failed', failure: { stderrTail: '', ...failure } }),
         } as WorkerMessage));
       },
     }),
   };
 }
 
-it('a pooled worker that refuses to run outside the engine’s cgroup is setup_failed (issue #244)', async () => {
+it('a pooled worker that could not use the engine’s cgroup holds its card, and other cards keep going (issue #244)', async () => {
   seed('work');
+  seed('work', { id: 'c2' });
   await drive({ stations: deterministic('true') }, fakePool(['refused']));
   expect(recorded()).toEqual({
-    code: 'setup_failed', detail: { what: 'worker' }, message: expect.stringContaining("could not use the engine's cgroup"),
+    code: 'setup_failed', detail: { what: 'containment' }, message: "the worker of station 'work' could not run the command: no cgroup",
   });
-  expect(db.getCard(RUN, CARD)?.lane).toBe('scrap');
+  expect(db.getCard(RUN, CARD)).toMatchObject({ lane: 'work', status: 'held', attempt: 0 });
+  expect(db.getCard(RUN, 'c2')?.lane).toBe('done');
 });
 
 it('masks a credential in the error of any stop, on the card and in the log', async () => {
