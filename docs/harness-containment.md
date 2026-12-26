@@ -531,34 +531,70 @@ process-tree guarantee is weaker: **a command that calls `setsid`, which include
 command Claude Code's Bash tool runs, can outlive its invocation.** The container boundary
 is then what bounds it, and a stopped container takes it down.
 
-To get cgroup containment inside a container, the container needs a writable cgroup
-namespace, and the kernel's user needs a cgroup it owns. With rootless Podman (which
-[`deployment-hardening.md`](deployment-hardening.md) already recommends),
-`--systemd=always` mounts the container's own cgroup read-write. The engine image runs as
-the non-root `conduit` user, which cannot write the root-owned container cgroup, so start
-the container as root, delegate a subtree to `conduit`, and drop privileges before the
-kernel starts. This keeps to the non-root guidance in
-[`deployment-hardening.md`](deployment-hardening.md): under rootless Podman the
-container's root is the unprivileged host service user, it runs only the setup commands,
-and `setpriv` switches to `conduit` before the kernel, so the kernel and every station
-still run as `conduit`:
+Inside a container, the mechanism needs a writable cgroup namespace and a cgroup the
+kernel's user owns. The next section sets up both.
 
-```sh
-podman run --systemd=always --user root --entrypoint sh <image> -c '
-  mkdir /sys/fs/cgroup/conduit &&
-  chown -R conduit:conduit /sys/fs/cgroup/conduit &&
-  echo $$ > /sys/fs/cgroup/conduit/cgroup.procs &&
-  exec setpriv --reuid=conduit --regid=conduit --init-groups tini -s -- bun src/cli/main.ts "$@"' sh doctor
-```
-
-`--entrypoint` replaces the image's own init, so the last line starts the kernel through
-`tini` again ([`installation.md`](installation.md#pid-1-and-leftover-processes)).
-
-Docker mounts `/sys/fs/cgroup` read-only in every container that is not `--privileged`,
-and `--privileged` removes more isolation than this recovers, so under Docker expect the
-fallback. The kernel's own tests require the cgroup mechanism in CI
+The kernel's own tests require the cgroup mechanism in CI
 (`CONDUIT_REQUIRE_CGROUP_CONTAINMENT=1`); on a development host without it, the tests that
 need it are reported as skipped with the reason.
+
+### Starting a container with `conduit-entry`
+
+The engine image includes `conduit-entry`, a start script for deployments that want cgroup
+containment or `run_as`. It is not the default entrypoint. Start the container as root and
+name it:
+
+```sh
+# Rootless Podman, which deployment-hardening.md recommends
+podman run --systemd=always --stop-signal=SIGTERM \
+  --user root --entrypoint conduit-entry <image> doctor
+
+# Docker 28 or later
+docker run --security-opt writable-cgroups=true \
+  --user root --entrypoint conduit-entry <image> doctor
+```
+
+The arguments are `conduit` arguments, as with the default entrypoint.
+
+- **`--systemd=always`** mounts the container's own cgroup read-write. It also makes
+  `podman stop` send SIGRTMIN+3, which ends the engine at once instead of letting a listener
+  shut down, so set `--stop-signal=SIGTERM` with it. Podman refuses it together with
+  `--init`, which is not needed here.
+- **Docker** mounts `/sys/fs/cgroup` read-only unless `writable-cgroups=true` is set. Older
+  versions make it writable only with `--privileged`, which removes more isolation than this
+  recovers. Without a writable cgroup, expect the fallback.
+
+**Started as root, the script:**
+
+1. creates a cgroup below the container's own, gives it to `conduit` and moves itself in;
+2. sets `HOME` to `conduit`'s home if the runtime set it to root's;
+3. becomes `conduit` through `setpriv`, with `no_new_privs`, and with `CAP_SETUID` and
+   `CAP_SETGID` as its only capabilities, for [`run_as`](#running-the-child-as-another-user-run_as);
+4. starts the engine, under `tini` when it is PID 1.
+
+Each step replaces the last process, so no root process of the script remains. Under rootless
+Podman the container's root is the unprivileged host user. If the cgroup cannot be set up, the
+script says so on stderr and starts the engine anyway: `conduit doctor` reports the fallback
+and a station with `run_as` holds its card. If it cannot switch to `conduit`, the engine does
+not start.
+
+**Started as any other user**, it only starts the engine, under `tini` when it is PID 1.
+
+**What stays root.** With `--init`, the runtime's own init is PID 1 and runs as root for as
+long as the container does. Leave `--init` out. `docker exec` and a `HEALTHCHECK` also run as the
+container's user, which is root here: pass `--user conduit` to `exec`, and start a health
+check's command with `setpriv --reuid=conduit --regid=conduit --init-groups --inh-caps=-all
+--bounding-set=-all --`.
+
+**What the caller can influence.** The script names every program by absolute path and reads
+one variable, `HOME`, which only the engine receives. Neither `PATH` nor an argument can
+choose what runs as root. Two things are outside its control. Loader variables such as
+`LD_PRELOAD` act on any dynamically linked program, this script's shell included, before its
+first line. Whoever can mount files over the image can replace the script. Both belong to
+whoever writes the container's configuration, who can also choose another entrypoint.
+
+CI runs `scripts/test-container-entry.sh`, which tests the script under Docker and rootless
+Podman.
 
 ## Write confinement of overlapped calls
 
@@ -791,24 +827,26 @@ When the state DB is a file, it also makes the login's directory for a scratch s
 under `harness-sessions/`, has the session helper write and read a file in it as the login,
 and removes it, so a keyed station that could not keep its session is named before a run
 (issue #182). A station whose `run_as` fails any of these holds the card with the same
-sentence. Extending
-the cgroup setup above, with a login named `conduit-agent`:
+sentence. To set it
+up in a container, add the login in an image built from the engine's:
 
-```sh
-podman run --systemd=always --user root --entrypoint sh <image> -c '
-  useradd --system --create-home --shell /bin/false conduit-agent &&
-  usermod -aG conduit-agent conduit &&
-  mkdir /sys/fs/cgroup/conduit &&
-  chown -R conduit:conduit /sys/fs/cgroup/conduit &&
-  echo $$ > /sys/fs/cgroup/conduit/cgroup.procs &&
-  exec setpriv --reuid=conduit --regid=conduit --init-groups \
-    --inh-caps=-all,+setuid,+setgid --ambient-caps=-all,+setuid,+setgid \
-    --bounding-set=-all,+setuid,+setgid \
-    env CONDUIT_HARNESS_USER=conduit-agent tini -s -- bun src/cli/main.ts "$@"' sh doctor
+```dockerfile
+FROM <image>
+USER root
+RUN useradd --system --create-home --shell /bin/false conduit-agent && \
+    usermod -aG conduit-agent conduit
+USER conduit
 ```
 
-Add the login in the image rather than at start if the container's root filesystem is
-read-only. The kernel takes the two capabilities out of its ambient set at start and
+and start it with [`conduit-entry`](#starting-a-container-with-conduit-entry), which grants
+the capabilities and the cgroup:
+
+```sh
+podman run --systemd=always --stop-signal=SIGTERM --user root --entrypoint conduit-entry \
+  -e CONDUIT_HARNESS_USER=conduit-agent <image> doctor
+```
+
+The kernel takes the two capabilities out of its ambient set at start and
 raises them only around a spawn that switches, so other children, deterministic stations
 and gate critics included, start with none. The one exception is a deterministic station that
 declares `worker.switch_caps: keep` (next section). They stay in the kernel's permitted and

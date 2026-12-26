@@ -1,9 +1,13 @@
 #!/bin/sh
 # Run the run_as tests (issue #181) in the engine image, as the recommended
 # deployment would run the kernel: started as root, a second login created,
-# a cgroup subtree delegated to `conduit`, then `setpriv` to `conduit` with
-# CAP_SETUID and CAP_SETGID as its only capabilities (permitted, inheritable,
-# ambient and bounding), and `conduit` a member of the second login's group.
+# `conduit` a member of its group, then the image's own `conduit-entry` (issue
+# #233), which delegates a cgroup to `conduit` and becomes `conduit` with
+# CAP_SETUID and CAP_SETGID as its only capabilities.
+#
+# conduit-entry starts nothing but the engine's src/cli/main.ts. The tests need
+# the real one, so they run from a copy of /app, and the file in /app is
+# replaced, in this container only, by one that starts them.
 #
 # The same grant lets a deterministic station keep the capabilities with
 # worker.switch_caps: keep (issue #191); its container test also starts the
@@ -23,10 +27,8 @@
 # writable cgroup from rootless Podman with --systemd=always
 # (docs/harness-containment.md).
 #
-# --init puts an init process at PID 1 so orphaned test descendants are
-# reaped, as on a host. --entrypoint replaces the image's own init (tini), so
-# without --init bun is PID 1 and the containment suite's reap checks see
-# zombies.
+# conduit-entry is PID 1 here, so it starts the tests under tini, which reaps
+# orphaned test descendants. The containment suite's reap checks rely on that.
 #
 # Usage: scripts/run-as-container-test.sh [image-tag]
 set -eu
@@ -51,23 +53,29 @@ src/worker/harness-adapter-codex-app-server.test.ts
 src/worker/harness-adapter-opencode.test.ts'
 
 # shellcheck disable=SC2086 # $tests is a whitespace-separated list of paths without spaces.
-docker run --rm --init --privileged --cgroupns=private --user root --entrypoint /bin/sh \
+docker run --rm --privileged --cgroupns=private --user root --entrypoint /bin/sh \
   -e CONDUIT_RUN_AS_TEST_USER=conduit-agent \
   -e CONDUIT_RUN_AS_OTHER_USER=conduit-other \
   -e CONDUIT_REQUIRE_RUN_AS=1 \
   -e CONDUIT_REQUIRE_CGROUP_CONTAINMENT=1 \
+  -e HOME=/tmp/conduit-home \
   "$image" -c '
     set -eu
     useradd --system --create-home --shell /bin/false conduit-agent
     useradd --system --create-home --shell /bin/false conduit-other
     usermod -aG conduit-agent,conduit-other conduit
-    mkdir -p /sys/fs/cgroup/conduit
-    chown -R conduit:conduit /sys/fs/cgroup/conduit
-    echo $$ > /sys/fs/cgroup/conduit/cgroup.procs
     # bun writes its transpiler cache under HOME; conduit has none in the image.
     mkdir -p /tmp/conduit-home && chown conduit:conduit /tmp/conduit-home
-    exec setpriv --reuid=conduit --regid=conduit --init-groups \
-      --inh-caps=-all,+setuid,+setgid --ambient-caps=-all,+setuid,+setgid \
-      --bounding-set=-all,+setuid,+setgid \
-      env HOME=/tmp/conduit-home bun scripts/test-parallel.ts "$@"
+    mkdir /tests
+    for entry in /app/* /app/.[!.]*; do
+      [ "$entry" = /app/node_modules ] || cp -a "$entry" /tests/
+    done
+    ln -s /app/node_modules /tests/node_modules
+    cat >/app/src/cli/main.ts <<"MAIN"
+const tests = Bun.spawn([process.execPath, "scripts/test-parallel.ts", ...process.argv.slice(2)], {
+  cwd: "/tests", stdio: ["inherit", "inherit", "inherit"],
+});
+process.exit(await tests.exited);
+MAIN
+    exec conduit-entry "$@"
   ' sh $tests

@@ -64,6 +64,10 @@ around it matters just as much:
   secrets that are on the filesystem; a container only *has* the paths you mount. Your
   home directory isn't merely `Permission denied` — it does not exist in the flow's world.
 
+If the flow uses `run_as` or needs cgroup containment, start the container with the image's
+[`conduit-entry`](harness-containment.md#starting-a-container-with-conduit-entry). It starts
+as root inside the container and leaves no root process behind.
+
 Quadlet `.container` units under the service user's systemd manager give you one
 supervised process with restart policy — and structurally prevent the classic operational
 failure of a second, forgotten listener started by hand.

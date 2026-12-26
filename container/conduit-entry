@@ -1,0 +1,86 @@
+#!/bin/sh
+# conduit-entry: start the engine for run_as and cgroup containment (issue #233).
+#
+#   docker run --user root --entrypoint conduit-entry <image> <conduit arguments>
+#
+# Started as root it creates a cgroup, gives it to `conduit`, moves itself in,
+# and becomes `conduit` with CAP_SETUID and CAP_SETGID as its only
+# capabilities. Every step after that is an exec, so no root process of this
+# script stays. When it cannot set up the cgroup it says so and starts anyway.
+# Started as any other user it only starts the engine. As PID 1 it starts the
+# engine under tini, which reaps orphans.
+#
+# This runs as root, so:
+#   - every program is named by absolute path and PATH is never used to find one;
+#   - the only variable read from the environment is HOME, and only the engine
+#     receives it. Every other variable is set here before it is used;
+#   - arguments go to the engine only, after the switch to `conduit`;
+#   - it writes only to the cgroup it creates;
+#   - when it cannot drop its privileges, the engine does not start.
+# See docs/harness-containment.md, "Starting a container with conduit-entry".
+set -eu
+
+say() { echo "conduit-entry: $*" >&2; }
+
+# Create a cgroup below this process's own, give it to $uid:$gid and move in.
+# Below its own, not at the mount point: with the host's cgroup namespace the
+# mount point is outside the container's cgroup and its limits.
+enter_cgroup() {
+  own=
+  while IFS= read -r line; do
+    case $line in 0::/*) own=${line#0::} ;; esac
+  done </proc/self/cgroup
+  case $own/ in
+    / | */../*) say 'this process has no cgroup v2 path here'; return 1 ;;
+  esac
+  parent=/sys/fs/cgroup${own%/}
+  # Only cgroup v2 has this file, so nothing is written to another filesystem.
+  if ! [ -f "$parent/cgroup.controllers" ]; then
+    say "$parent is not a cgroup v2 directory"
+    return 1
+  fi
+  # The kernel's sweep of stale cgroups matches conduit-<pid>-*, not this name.
+  cgroup=$parent/conduit-entry-$$
+  /usr/bin/mkdir -m 0755 -- "$cgroup" || return 1
+  # The directory and the files cgroup v2 delegation needs; the limits stay root's.
+  if /usr/bin/chown -- "$uid:$gid" "$cgroup" "$cgroup/cgroup.procs" \
+    "$cgroup/cgroup.threads" "$cgroup/cgroup.subtree_control" &&
+    echo "$$" >"$cgroup/cgroup.procs"; then
+    return 0
+  fi
+  /usr/bin/rmdir -- "$cgroup" || :
+  return 1
+}
+
+set -- /usr/local/bin/bun /app/src/cli/main.ts "$@"
+if [ "$$" -eq 1 ]; then set -- /usr/local/bin/tini -s -- "$@"; fi
+
+if [ "$(/usr/bin/id -u)" -ne 0 ]; then exec "$@"; fi
+
+uid= gid= home=
+while IFS=: read -r name _ entry_uid entry_gid _ entry_home _; do
+  if [ "$name" = conduit ]; then
+    uid=$entry_uid gid=$entry_gid home=$entry_home
+    break
+  fi
+done </etc/passwd
+case $uid:$gid in
+  :* | *: | *[!0-9:]*) say 'no usable conduit user in /etc/passwd'; exit 1 ;;
+esac
+if [ "$uid" -eq 0 ] || [ "$gid" -eq 0 ]; then
+  say 'the conduit user in /etc/passwd is root or in group 0'
+  exit 1
+fi
+
+if ! enter_cgroup; then
+  say 'could not create a cgroup for the engine; starting without one. Stations with run_as will be held.'
+fi
+
+# The runtime set root's home. The engine gets the one it has when the image
+# starts as conduit; a HOME the operator chose is kept.
+case ${HOME:-} in '' | / | /root) HOME=$home ;; esac
+export HOME
+
+exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --init-groups \
+  --inh-caps=-all,+setuid,+setgid --ambient-caps=-all,+setuid,+setgid \
+  --bounding-set=-all,+setuid,+setgid --no-new-privs -- "$@"
