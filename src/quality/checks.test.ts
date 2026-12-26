@@ -786,7 +786,11 @@ describe('runRankCheck (rank / curate)', () => {
 
     const decision = await runRankCheck(rankConfig({ adapter, maxExecutionAttempts: 3 }));
 
-    expect(decision).toEqual({ action: 'scrapped', reason: 'model-incompatible' });
+    expect(decision).toMatchObject({
+      action: 'scrapped',
+      reason: 'model-incompatible',
+      failure: { status: 'scrapped', reason: 'model-incompatible', attempts: 3 },
+    });
   });
 
   it('journals the critic usage under config.runId, not DEFAULT_RUN_ID (the original per-run usage-attribution work)', async () => {

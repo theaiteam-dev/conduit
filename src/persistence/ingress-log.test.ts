@@ -50,6 +50,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConduitDB, type ConduitDB, type IngressOutcome } from './db';
+import { cardStop } from '../run/stop-cause';
 
 const ALL_OUTCOMES: IngressOutcome[] = [
   'accepted',
@@ -268,7 +269,7 @@ describe('ingress_log self-heal and journal-table isolation (AC4)', () => {
     // NOT EXISTS in JOURNAL_DDL) while leaving card_log and its row untouched.
     const db1 = open();
     db1.appendCardLog({
-      runId: DEFAULT_RUN_ID, cardId: 'c1', station: 's', attempt: 0, kind: 'terminal', reason: 'done' });
+      runId: DEFAULT_RUN_ID, cardId: 'c1', station: 's', attempt: 0, kind: 'terminal', reason: 'done', cause: cardStop('kernel_error', {}, 'done') });
     db1.close();
 
     const rawJournal = new Database(journalDbPath);

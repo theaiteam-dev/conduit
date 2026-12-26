@@ -35,6 +35,7 @@ import type { ModelAdapter, ModelCall, ModelResponse } from '../worker/adapter';
 import type { RunEngineArgs } from '../cli/main';
 import type { FlowConfig, Card } from '../types/kernel';
 import { openConduitDB, type ConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
+import type { CardStopCause } from '../run/stop-cause';
 import { ensureCheckpointSchema } from '../checkpoint/checkpoint';
 import { loadFlow } from '../flow/load';
 import { runExecutor } from './executor';
@@ -66,7 +67,7 @@ type StoredCardLogEntry =
       findings: string[];
       returnTo: string | null;
     }
-  | { runId: string; cardId: string; station: string; attempt: number; kind: 'terminal'; reason: string };
+  | { runId: string; cardId: string; station: string; attempt: number; kind: 'terminal'; reason: string; cause: CardStopCause | null };
 
 interface CardLogDB extends ConduitDB {
   getCardLog(cardId: string): StoredCardLogEntry[];

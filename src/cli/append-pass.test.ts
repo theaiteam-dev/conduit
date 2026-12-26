@@ -1239,7 +1239,7 @@ describe('conduit run: retrying a launch that failed before seeding', () => {
     const engine = completingEngine();
     expect(await runPass1(flowPath, makeDeps({ runEngine: engine.runEngine }))).toBe(0);
     expect(engine.calls).toHaveLength(0);
-    expect(io.lines.at(-1)).toContain('halted with 1 unfinished card');
+    expect(io.lines.at(-1)).toContain('halted (engine_error) with 1 unfinished card');
   });
 
   it('retries a launch killed before it could record anything: the row reads running with a dead holder', async () => {

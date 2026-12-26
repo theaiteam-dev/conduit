@@ -14,6 +14,7 @@ import { deriveView, emptyFold, foldEvents, replay, type WatchContext } from './
 import { openReadOnly } from '../persistence/read-only';
 import { newestRunId, openWatchReader, WatchBusyError, type WatchReader } from './reader';
 import { card, createWatchFixture, setSpanTime, type WatchFixture } from './test-fixture';
+import { cardStop } from '../run/stop-cause';
 
 const NOW = 1_000_600;
 
@@ -151,7 +152,7 @@ describe('following the journal', () => {
 
   test('rows of another run are not read', () => {
     fx.db.appendCardLog({
-      runId: 'other', cardId: 'x', station: 'draft', attempt: 0, kind: 'terminal', reason: 'done',
+      runId: 'other', cardId: 'x', station: 'draft', attempt: 0, kind: 'terminal', reason: 'done', cause: cardStop('kernel_error', {}, 'done'),
     });
     expect(open().poll()).toEqual([]);
   });

@@ -20,6 +20,7 @@ import {
   resolveKeyedRunId,
 } from './run-json';
 import { leaseClaimFor } from './run-lock';
+import { cardStop } from './stop-cause';
 
 const NOW = 1_800_000_000;
 const CREATED = 1_799_990_000;
@@ -60,8 +61,11 @@ function seedCard(id: string, lane: string, status: Card['status'], over: Partia
   });
 }
 
+/** Record why a card stopped, on the card and in its log, as the kernel does. */
 function terminal(cardId: string, station: string, reason: string, attempt = 1): void {
-  db.appendCardLog({ runId: RUN, cardId, station, attempt, kind: 'terminal', reason });
+  const cause = cardStop('kernel_error', {}, reason);
+  db.appendCardLog({ runId: RUN, cardId, station, attempt, kind: 'terminal', reason, cause });
+  db.getStateDb().prepare('UPDATE cards SET stop_cause_json = ? WHERE run_id = ? AND id = ?').run(JSON.stringify(cause), RUN, cardId);
 }
 
 function span(name: string, over: Partial<JournalSpanInput> = {}): void {
@@ -102,10 +106,11 @@ function expectShape(value: unknown, shape: Shape, at = '$'): void {
 
 const STATUS_SHAPE: Shape = {
   schema: 'string', run_id: 'string', flow_path: 'string|null', state: 'string', outcome: 'string|null',
-  created_at: 'string|null', driven: 'boolean', release_at: 'string|null',
+  created_at: 'string|null', driven: 'boolean', release_at: 'string|null', cause: 'object|null',
   cards: { total: 'number', done: 'number', scrapped: 'number', held: 'number', unfinished: 'number' },
   stopped_cards: [{
     card_id: 'string', lane: 'string', status: 'string', station: 'string', attempt: 'number', reason: 'string|null',
+    cause: { code: 'string', detail: 'object', message: 'string' },
   }],
   passes: { last: 'number', can_append: 'boolean', blocked_by: 'string|null', detail: 'string|null' },
   ingress: {
@@ -138,6 +143,7 @@ const EXPORT_SHAPE = {
     card_id: 'string', station: 'string', attempt: 'number', kind: 'string',
     source_lane: 'string|null', dest_lane: 'string|null', reason_class: 'string|null',
     verdict: 'string|null', findings: 'array|null', return_to: 'string|null', reason: 'string|null',
+    cause: 'object|null',
   }],
   spans: [{
     card_id: 'string', station: 'string', attempt: 'number', name: 'string', span: 'string',
@@ -252,7 +258,7 @@ describe('buildRunStatus', () => {
     seedCard(`entry-${RUN}`, 'done', 'complete');
     expect(status()).toEqual({
       schema: 'conduit.run-status/v1', run_id: RUN, flow_path: flowPath,
-      state: 'terminal', outcome: 'complete', created_at: iso(CREATED), driven: false, release_at: null,
+      state: 'terminal', outcome: 'complete', created_at: iso(CREATED), driven: false, release_at: null, cause: null,
       cards: { total: 1, done: 1, scrapped: 0, held: 0, unfinished: 0 },
       stopped_cards: [],
       passes: { last: 1, can_append: true, blocked_by: null, detail: null },
@@ -269,6 +275,7 @@ describe('buildRunStatus', () => {
     expect(value.stopped_cards).toEqual([{
       card_id: `entry-${RUN}`, lane: 'scrap', status: 'scrapped', station: 'execute', attempt: 1,
       reason: "deterministic station 'execute' failed (exit 1)",
+      cause: { code: 'kernel_error', detail: {}, message: "deterministic station 'execute' failed (exit 1)" },
     }]);
   });
 

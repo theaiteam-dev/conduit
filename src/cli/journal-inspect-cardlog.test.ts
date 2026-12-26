@@ -47,6 +47,7 @@ import {
   type RunEngineArgs,
   type PrereqProbe,
 } from './main';
+import { cardStop } from '../run/stop-cause';
 
 // ---------------------------------------------------------------------------
 // Captured IO + stub adapter + deps factory (mirrors cli.test.ts)
@@ -128,7 +129,7 @@ function terminal(o: {
   attempt: number;
   reason: string;
 }): CardLogEntryInput {
-  return { runId: DEFAULT_RUN_ID, kind: 'terminal', ...o };
+  return { runId: DEFAULT_RUN_ID, kind: 'terminal', cause: cardStop('kernel_error', {}, o.reason), ...o };
 }
 
 /** Index of the first printed line containing `needle`, or -1 if none. */
