@@ -1854,6 +1854,9 @@ function collectErrors(
   // Stations without a `next` field are not yet wired into the declared topology
   // and therefore skip these validations (preserves pre-WI-351 fixture compatibility).
   const bashAllowList = commandAllowlist(yaml);
+  if (bashAllowList !== yaml.security?.bash?.allow) {
+    errors.push({ code: 'INVALID_BASH_ALLOW', message: 'security.bash.allow must be a list of commands' });
+  }
 
   // 15a. Every declared output schema, whatever the station's kind or `next`.
   for (const station of stations) {

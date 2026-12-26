@@ -194,6 +194,8 @@ historical context, not public releases or public repository history.
 
 ### Fixed
 
+- A `security.bash.allow` that is not a list is now the load error
+  `INVALID_BASH_ALLOW`. Before, loading such a flow could crash.
 - A deterministic command that ran longer than `no_progress_minutes` at
   `--concurrency 1` no longer makes the run stop as `stalled` when the next
   station is due (#230).
