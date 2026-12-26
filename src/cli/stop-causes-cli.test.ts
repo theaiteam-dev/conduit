@@ -253,6 +253,8 @@ describe('opening a database from before stop causes', () => {
     db.appendCardLog({ runId: RUN, cardId: 'c', station: 'work', attempt: 1, kind: 'terminal', reason: 'why', cause: cardStop('kernel_error', {}, 'why') });
     db.close();
     const state = new Database(paths.stateDbPath);
+    // Bun 1.3's SQLite cannot drop a last column that follows a comment, so add one after it.
+    state.exec('ALTER TABLE runs ADD COLUMN spare TEXT');
     state.exec('ALTER TABLE cards DROP COLUMN stop_cause_json; ALTER TABLE runs DROP COLUMN stop_cause_json;');
     if (version === 13) {
       for (const column of ['flow_version', 'resume_attempts', 'resume_stopped', 'resume_claim', 'halt_cause']) {
