@@ -85,9 +85,11 @@ docker run -v /srv/conduit-locks:/locks -e CONDUIT_HOST_LOCK_DIR=/locks ... cond
 docker run -v /srv/conduit-locks:/locks -e CONDUIT_HOST_LOCK_DIR=/locks ... conduit-engine run /flow/b.yaml ...
 ```
 
-Do not use a folder with the sticky bit, such as `/tmp`: Linux can then refuse `flock` a lock file
-that another user created. Engines that run as different users need a folder they can all write
-to, for example through a shared group.
+Do not use a world-writable folder with the sticky bit, such as `/tmp`. There Linux
+(`fs.protected_regular`) can refuse to open a file that another user created when the open may also
+create it, which is how `/usr/bin/flock` opens the lock file. Engines that run as different users
+need a folder they can all write to, for example through a shared group. The lock file itself only
+has to be readable.
 
 Any user who can open the lock file can hold it for as long as they like, which is also what lets
 `flock` take part. On a host with users you do not trust, close the folder to them
