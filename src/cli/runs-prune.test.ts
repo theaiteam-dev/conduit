@@ -183,7 +183,7 @@ ${retention}
     expect(readPruneOutcome(JSON.stringify({ ...ok.json(), alert: 'full' }), 0)).toEqual({ alert: 'full' });
     const bad = await cli('runs', 'prune', join(dir, 'none.yaml'), '--json');
     expect(readPruneOutcome(bad.out, 1)).toEqual({ error: expect.stringContaining('none.yaml') });
-    expect(readPruneOutcome('', 137)).toEqual({ error: 'conduit runs prune exited with 137 and printed no result' });
+    expect(readPruneOutcome('', 137)).toEqual({ error: 'conduit runs prune exited with 137 and printed no conduit.runs-prune/v1 result' });
   });
 
   // ── The other commands ───────────────────────────────────────────────────

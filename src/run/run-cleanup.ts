@@ -197,7 +197,7 @@ function endRunCleanup(db: ConduitDB, rows: readonly CleanupRow[], now: number, 
     for (const { run_id, prior_lease_json } of rows) {
       if (report.left.count === 0) state.query('UPDATE run_cleanups SET finished_at = ? WHERE run_id = ?').run(now, run_id);
       if (run_id === keepLeaseOf) continue;
-      const prior = (prior_lease_json === null ? {} : JSON.parse(prior_lease_json)) as Record<string, number | string | null>;
+      const prior = (JSON.parse(prior_lease_json ?? 'null') ?? {}) as Record<string, number | string | null>;
       state.query(`UPDATE runs SET (${LEASE_COLUMNS}) = (?, ?, ?, ?, ?) WHERE run_id = ? AND holder_pid = ?`).run(
         prior.holder_pid ?? null, prior.lease_acquired_at ?? null, prior.holder_start_time ?? null,
         prior.holder_clock ?? null, prior.holder_cgroup ?? null, run_id, process.pid,

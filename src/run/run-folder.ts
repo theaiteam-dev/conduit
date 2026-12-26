@@ -18,6 +18,7 @@
 import { accessSync, closeSync, constants as C, fchmodSync, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, unlinkSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
 import { at, entryNames, errnoOf, lstatAt, openDirAt, removeEntry, type AnchoredDeps, type EntryName } from '../worker/anchored-fs';
+import { validateRunId } from './run-id';
 
 /** Where the run folders of a project root are. */
 export const RUNS_DIR = ['.conduit', 'runs'] as const;
@@ -67,12 +68,12 @@ function openChain(projectRoot: string, parts: readonly string[], fds: number[])
   return 'open';
 }
 
-/** `name` is a validated run id, so it holds no separator. */
 export function openRunFolder(projectRoot: string, name: string): OpenedRunFolder {
   if (process.platform !== 'linux') return { status: 'refused', reason: 'removing run folders needs Linux (/proc/self/fd)' };
   const fds: number[] = [];
   const close = (): void => { for (const fd of fds.splice(0)) closeSync(fd); };
   try {
+    validateRunId(name);
     const opened = openChain(projectRoot, [...RUNS_DIR, name], fds);
     if (opened === 'open') {
       const [parentFd, fd] = fds.slice(-2) as [number, number];
@@ -158,7 +159,7 @@ const myUid = (): number => process.getuid?.() ?? -1;
 
 /**
  * Remove through `dirFd`. A directory of this user's without write permission,
- * as the Go module cache makes, gets it first, on the open descriptor.
+ * as the Go module cache makes, gets it for the removal, on the open descriptor.
  */
 function removeIn(dirFd: number, name: EntryName, remove: (p: EntryName) => void): void {
   try {
@@ -169,7 +170,11 @@ function removeIn(dirFd: number, name: EntryName, remove: (p: EntryName) => void
     const st = fstatSync(dirFd);
     if (st.uid !== myUid() || (st.mode & 0o300) === 0o300) throw err;
     fchmodSync(dirFd, (st.mode & 0o7777) | 0o700);
-    removeEntry(at(dirFd, name), remove);
+    try {
+      removeEntry(at(dirFd, name), remove);
+    } finally {
+      fchmodSync(dirFd, st.mode & 0o7777);
+    }
   }
 }
 

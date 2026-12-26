@@ -122,5 +122,5 @@ export function readPruneOutcome(stdout: string, exitCode: number): PruneOutcome
     if (report.code === 'run_locked') return { busy: true };
     if (report.message !== undefined) return { error: report.message };
   } catch { /* It ended before it printed its object. */ }
-  return { error: `conduit runs prune exited with ${exitCode} and printed no result` };
+  return { error: `conduit runs prune exited with ${exitCode} and printed no ${RUNS_PRUNE_SCHEMA} result` };
 }

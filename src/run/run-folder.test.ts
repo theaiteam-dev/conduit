@@ -163,6 +163,21 @@ describeLinux('run folder removal (issue #222)', () => {
     expect(clean()).toMatchObject({ gone: true, left: { count: 0 } });
   });
 
+  itNotRoot('leaves a directory that stays with the mode it had', () => {
+    put(join(run, 'ro/x.md'), 'k');
+    put(join(run, 'ro/gone'), 'y');
+    chmodSync(join(run, 'ro'), 0o555);
+    const report = clean(['**/*.md']);
+    const mode = statSync(join(run, 'ro')).mode & 0o777;
+    chmodSync(join(run, 'ro'), 0o755);
+    expect(report).toMatchObject({ removedFiles: 1, keptFiles: 1, left: { count: 0 } });
+    expect(mode).toBe(0o555);
+  });
+
+  it.each(['.', '..', '', 'r1/sub', '../runs/r1'])('refuses %j, which is not a run id', (name) => {
+    expect(openRunFolder(root, name).status).toBe('refused');
+  });
+
   itNotRoot('reports what it cannot remove and does not count it as freed', () => {
     put(join(run, 'locked/x'), 'y'.repeat(5000));
     put(join(run, 'free'), 'y'.repeat(5000));

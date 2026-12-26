@@ -86,6 +86,8 @@ export function openDirAt(parentFd: number, name: EntryName, deps: AnchoredDeps 
  * through descriptors. A link is removed, never followed. Missing is done.
  */
 export function removeAt(parentFd: number, name: EntryName, deps: AnchoredDeps = {}): void {
+  // `at` allows it, to list a directory.
+  if (String(name) === '.') throw new Error("'.' is not the name of an entry");
   const st = lstatAt(parentFd, name);
   if (st === undefined) return;
   if (!st.isDirectory()) {

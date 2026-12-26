@@ -19,7 +19,7 @@ afterEach(() => {
 });
 const itLinux = it.skipIf(process.platform !== 'linux');
 
-itLinux.each(['', '..', '../outside', 'sub/x'])('refuses %j, which is not the name of an entry', (name) => {
+itLinux.each(['', '.', '..', '../outside', 'sub/x'])('refuses %j, which is not the name of an entry', (name) => {
   expect(() => removeAt(fd, name)).toThrow('is not the name of an entry');
   expect(existsSync(join(dir, 'outside'))).toBe(true);
 });
