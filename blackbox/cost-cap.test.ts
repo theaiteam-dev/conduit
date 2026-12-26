@@ -155,8 +155,11 @@ describe("cost cap journey", () => {
     setFlow(`${head("bb-cost-cap", ", max_cost_usd: 1")}${["a", "b", "c", "d"].map((id, i, all) => transform(id, "usd-0.6", all[i + 1] ?? "done")).join("")}\n`);
     expect((await run("manual")).exitCode).toBe(1);
     expect(calls).toHaveLength(2);
-    await conduit(["resume", f.flowPath, "--run", "manual"]);
-    expect(calls.length).toBeGreaterThan(2);
+    // The halt discarded the second answer, so the resume pays for it again, and then for the third.
+    const resumed = await conduit(["resume", f.flowPath, "--run", "manual"]);
+    expect(await cause("manual")).toMatchObject({ code: "budget_exceeded", detail: { budget: "cost", limit: 1, used: 1.2 } });
+    expect(resumed.stderr).toContain("cost budget exceeded ($1.20 spent, limit $1.00)");
+    expect(calls).toHaveLength(4);
   }, TIMEOUT_MS);
 
   test("calls with no reported cost do not stop the run, and are warned about once", async () => {

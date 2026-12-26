@@ -746,9 +746,9 @@ spent, limit $20.00)`. Know what the figure covers:
   warning, and `run status` counts those calls. Set `max_tokens` too, since it
   limits them.
 - `codex-exec` and `codex-app-server` never report a cost. A flow with a cap
-  that uses one for a station, a critic or a subflow child does not load
-  (`COST_CAP_WITHOUT_COST`), unless the model is one [that costs
-  nothing](#models-that-cost-nothing). A child is checked again with its own
+  that uses one for a harness station or a critic, in the flow itself or in a
+  subflow child, does not load (`COST_CAP_WITHOUT_COST`), unless the model is
+  one [that costs nothing](#models-that-cost-nothing). A child is checked again with its own
   settings when it starts, and one that is refused there fails its station.
 
 `run status` also prints what the run's model calls cost, subflows included:

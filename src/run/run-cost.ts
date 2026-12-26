@@ -88,7 +88,8 @@ export function costNotIn(row: SpanBudgetRow, childRows: readonly SpanBudgetRow[
 
 /**
  * A run's cost, with every subflow child's calls counted once, at any depth.
- * `reportedByChild` receives each direct child's part of it, in dollars.
+ * `reportedByChild` receives each direct child's part of it, in dollars: the
+ * amount a resume deducts, so 0 for a child whose calls reported none.
  */
 export function runCost(db: ConduitDB, runId: string, reportedByChild?: Map<string, number>): CostTotal {
   const sum = (rows: SpanBudgetRow[]) => rows.reduce((total, row) => addCost(total, spanCost(costSpanOf(row))), NO_COST as CostTotal);
