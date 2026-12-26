@@ -50,7 +50,7 @@ export function isGroupAlive(pgid: number): boolean {
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
       // The command name before these fields can hold spaces and parentheses.
       const [state, , group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-      return Number(group) === pgid && state !== 'Z' && state !== 'X';
+      return Number(group) === pgid && !/[ZX]/i.test(state!);
     } catch {
       return false; // It has exited.
     }

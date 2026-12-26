@@ -46,8 +46,10 @@ interface InterruptedResumeDeps extends ParkedResumeDeps {
 
 /**
  * A resume can outlive the listener that started it and then halt on its
- * budget. Its reservation is still on the run, with a dead owner. Record the
- * stop and send the alert that listener would have sent (issue #226).
+ * budget. The engine released the lease, but the reservation is still on the
+ * run, and the listener that made it is dead. Record the stop and send the
+ * alert that listener would have sent (issue #226). A resume that was refused
+ * kept its lease instead, and the sweep below resumes it to be refused again.
  */
 function stopUnsupervisedBudgetHalts(deps: InterruptedResumeDeps): void {
   const rows = deps.db.getStateDb().query(`

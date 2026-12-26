@@ -1465,10 +1465,10 @@ which the journal records as uncached input so a journal-derived budget counts i
 journal keeps raw figures; `conduit run status` prints the budget figure beside the raw one
 when they differ.
 
-**Allowances across resumes (issue #226).** A run gets one allowance of `max_tokens` and
-`wall_clock_minutes` when it is launched. A resume that no person asked for shares it: the
-listener's resume after an interruption, after a rate-limit park, or after a human reply gets
-only what is left. A subflow child follows the resume of its parent. This holds for every run,
+**Allowances across resumes (issue #226).** A run gets one allowance of `max_tokens`
+when it is launched, and one of `wall_clock_minutes` for each pass. A resume that no person
+asked for shares them: the listener's resume after an interruption, after a rate-limit park, or
+after a human reply gets only what is left. A subflow child follows the resume of its parent. This holds for every run,
 so neither a completed station nor a new process adds budget. When nothing is left of either,
 the resume is refused with a `budget_exceeded` cause, and the listener stops recovery and
 alerts once (§4A).
