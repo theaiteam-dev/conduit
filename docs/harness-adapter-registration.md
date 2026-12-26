@@ -604,7 +604,9 @@ that parsed (only a known schema error is quoted; any other gives a bare
 `critic-reject-without-findings`, `critic-verdict-unparseable`
 when no attempt parsed, `critic-output-truncated` when the model stopped at
 `max_tokens`, and `critic-vision-unsupported` when the model refused image
-input. `model-incompatible` stays the reason for a transform maker.
+input. A transform maker's reason stays `model-incompatible`, followed by the
+field and rule that failed when the last parsed response broke the station's
+`output_schema`.
 
 [`examples/prompts/research-critic.md`](../examples/prompts/research-critic.md)
 is the reference critic prompt that instructs the model to write exactly this

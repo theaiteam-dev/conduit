@@ -75,6 +75,7 @@ type Behavior =
   | { kind: 'missing' }
   | { kind: 'unparseable' }
   | { kind: 'invalid' }
+  | { kind: 'write'; json: string }
   | { kind: 'throw'; code?: string; message: string };
 
 function makeScriptedHarness(
@@ -111,6 +112,9 @@ function makeScriptedHarness(
           break;
         case 'invalid':
           writeFileSync(abs, JSON.stringify({ notSummary: 'x' }), 'utf-8');
+          break;
+        case 'write':
+          writeFileSync(abs, b.json, 'utf-8');
           break;
         case 'ok':
           writeFileSync(abs, JSON.stringify({ summary: 'ok' }), 'utf-8');
@@ -268,6 +272,21 @@ describe('WI-566 — a persistent harness failure scraps with a distinct named r
       expect(coderCheckpoint(db)).toBeNull();
     },
   );
+
+  it.each([
+    ['a list', '{"summary":"s","detail":[1]}', 'expected object but got array. Declare a list as type: array'],
+    ['null', '{"summary":"s","detail":null}', 'expected object but got null'],
+  ])('refuses %s for a field declared object, naming the field (issue #228)', async (_label, json, problem) => {
+    db = openDb();
+    const registry = createHarnessRegistry([makeScriptedHarness({ kind: 'write', json }).adapter]);
+    const flow = writeHarnessFlow(projectDir, registry, { maxAttempts: 1 });
+    flow.stations['coder']!.output_schema!.fields.push({ name: 'detail', type: 'object', required: false });
+    seedCoderCard(db);
+
+    await run(flow, registry);
+
+    expect(terminalReasons(db)).toEqual([`harness-output-invalid: station 'coder': Field "detail" has wrong type: ${problem}`]);
+  });
 
   it('names the exhausting failure class in the scrap reason, distinct from a transform model-incompatible scrap', async () => {
     db = openDb();

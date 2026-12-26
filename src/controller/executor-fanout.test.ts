@@ -67,7 +67,7 @@ const PARENT_ID = 'root';
 // (a DIFFERENT station than child_entry) so a routing that infers the next lane
 // from station order is observably distinguishable from FAN_OUT routing.
 // ---------------------------------------------------------------------------
-function setupFanOutFlow(dir: string): FlowConfig {
+function setupFanOutFlow(dir: string, childrenRule: string): FlowConfig {
   mkdirSync(join(dir, 'prompts'), { recursive: true });
   writeFileSync(join(dir, 'prompts', 'plan.md'), 'Propose the child decomposition.');
 
@@ -93,7 +93,7 @@ stations:
       prompt_version: "1"
       output_schema:
         fields:
-          - { name: children, type: object, required: true }
+          - { name: children, ${childrenRule}, required: true }
     inputs: []
     outputs: [children.json]
     fan_out: 2
@@ -166,8 +166,8 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 /** Drive the real runExecutor over the fan-out flow with the given proposal. */
-async function runFanOut(proposal: unknown, extra: { projectRoot?: string } = {}): Promise<{ lines: string[] }> {
-  const flow = setupFanOutFlow(projectDir);
+async function runFanOut(proposal: unknown, { childrenRule = 'type: array, items: object', ...extra }: { projectRoot?: string; childrenRule?: string } = {}): Promise<{ lines: string[] }> {
+  const flow = setupFanOutFlow(projectDir, childrenRule);
   db = openConduitDB({ stateDbPath: ':memory:', journalDbPath: ':memory:' });
   ensureCheckpointSchema(db.getStateDb());
   db.insertCard({
@@ -241,10 +241,11 @@ describe('runExecutor fan-out — seeds N children at child_entry (AC1)', () => 
 
 describe('runExecutor fan-out — malformed proposal rejected (AC2)', () => {
   it.each([
-    ['children is not an array', { children: { nope: true } }],
-    ['a child is not an object', { children: [42] }],
-  ])('escalates the parent and seeds no children when %s', async (_label, badProposal) => {
-    await runFanOut(badProposal);
+    // Each schema admits its proposal, so the kernel's own proposal check is what refuses it.
+    ['children is not an array', { children: { nope: true } }, 'type: object'],
+    ['a child is not an object', { children: [42] }, 'type: array'],
+  ])('escalates the parent and seeds no children when %s', async (_label, badProposal, childrenRule) => {
+    await runFanOut(badProposal, { childrenRule });
 
     // No children seeded — the whole proposal was rejected.
     expect(childIds(db!, PARENT_ID)).toEqual([]);
@@ -403,7 +404,7 @@ stations:
       prompt_version: "1"
       output_schema:
         fields:
-          - { name: children, type: object, required: true }
+          - { name: children, type: array, items: object, required: true }
     inputs: []
     outputs: [children.json]
     check:
