@@ -67,6 +67,7 @@ describe('a refused block', () => {
     ['{ failed_days: 1, keep: ["a/../../b"] }', 'stay inside'],
     ['{ failed_days: 1, keep: ["{a,..}/b"] }', 'stay inside'],
     ['{ failed_days: 1, keep: ["!*.md"] }', "'!'"],
+    ['{ failed_days: 1, keep: ["./!*.md"] }', "'!'"],
     ['{ failed_days: 1, confirm: bun }', '.confirm must be a mapping'],
     ['{ failed_days: 1, confirm: { args: [x] } }', '.confirm needs a command'],
     ['{ failed_days: 1, confirm: { command: bun, timeout_seconds: 0 } }', '.confirm.timeout_seconds'],
@@ -83,6 +84,20 @@ describe('a refused block', () => {
   it('refuses unknown keys', () => {
     expect(codes('{ failed_days: 1, complete_days: 3 }').join()).toContain('complete_days');
     expect(codes('{ failed_days: 1, confirm: { command: bun, timeout: 3 } }').join()).toContain('timeout');
+  });
+  it('an allowlist that is not a list allows no confirm command', () => {
+    const path = join(dir, 'flow.yaml');
+    writeFileSync(path, `flow: f
+flow_version: 1
+defaults: { workspace: per_run }
+terminal_lanes: [done, scrap, hold]
+security: { bash: { allow: null } }
+stations:
+  - { id: a, next: done, worker: { kind: deterministic, command: bun, args: [-v] } }
+retention: { failed_days: 1, confirm: { command: bun } }
+`);
+    const loaded = loadFlow(path);
+    expect(loaded.ok ? [] : loaded.errors.map((e) => e.message)).toContainEqual(expect.stringContaining("retention.confirm command 'bun' is not in"));
   });
   it('holds confirm to the rules of a deterministic command', () => {
     expect(codes('{ failed_days: 1, confirm: { command: curl } }')).toEqual([expect.stringMatching(/^COMMAND_NOT_ALLOWLISTED: retention.confirm/)]);

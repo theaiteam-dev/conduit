@@ -3,16 +3,16 @@
  * Everything here lives in a temp directory.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
 import type { Card, FlowConfig, FlowRetention } from '../types/kernel';
 import { acquireResumeLease } from './interruption';
-import { getRunCleanup, isRunCleaned, subflowChildRunId } from './run-cleanup';
+import { finishRunCleanup, getRunCleanup, isRunCleaned, subflowChildRunId } from './run-cleanup';
 import { acquireRunLease, leaseClaimFor, leaseClock } from './run-lock';
 import { claimDailyPass, forgetDailyPass, pruneRunFolders, releasePruneLock, takePruneLock, type RetentionDeps } from './retention';
-import { cleanRunFolder } from './run-folder';
+import { cleanRunFolder, emptyReport } from './run-folder';
 import { getRunState } from './run-state';
 
 const NOW = 1_800_000_000;
@@ -196,6 +196,14 @@ describeLinux('run folder retention (issue #222)', () => {
     expect(db.getRun('r')!.holder_pid).toBe(DEAD_PID);
   });
 
+  it('an accepted event that has used its launch attempts does not keep the run', async () => {
+    run('r');
+    event('ev', 'r', 'accepted', 2);
+    expect(reasons(await prune(BOTH))).toEqual({ r: 'queued' });
+    sql('UPDATE ingress_events SET spawn_attempts = 3');
+    expect(removed(await prune(BOTH))).toEqual(['r']);
+  });
+
   it('counts the limit from the last activity, not the start', async () => {
     run('r', { days: 2 });
     sql('UPDATE runs SET created_at = ? WHERE run_id = ?', NOW - 400 * DAY, 'r');
@@ -294,6 +302,68 @@ describeLinux('run folder retention (issue #222)', () => {
       expect(report.alert).toContain('over max_size_gb');
       expect(report.alert).toContain("'failed' (within_limit");
     });
+    describe('files with hard links in two run folders', () => {
+      const link = (from: string, to: string) => linkSync(join(folder(from), 'big'), join(folder(to), 'big'));
+      const big = (id: string) => writeFileSync(join(folder(id), 'big'), 'b'.repeat(1_000_000));
+      const both = async (over: Partial<FlowRetention>) => {
+        const dry = await prune(over, { dryRun: true });
+        const real = await prune(over);
+        // The second folder's links are fewer once the first is gone. Only the totals must agree.
+        const plain = (r: typeof real) => ({ ...r, dryRun: false, removed: r.removed.map((x) => ({ ...x, report: { ...x.report, linked: null } })) });
+        expect(plain(dry)).toEqual(plain(real));
+        return real;
+      };
+
+      it('count once, and are freed with the last link', async () => {
+        run('a');
+        big('a');
+        run('b', { days: 20 });
+        link('a', 'b');
+        const report = await both({ ...BOTH, maxSizeBytes: 1e9 });
+        expect(removed(report)).toEqual(['a', 'b']);
+        expect(report.sizeBefore).toBeGreaterThan(1_000_000);
+        expect(report.sizeBefore).toBeLessThan(1_100_000);
+        expect(report.removed[0]!.report.freedBytes).toBeLessThan(100_000);
+        expect(report.removed[1]!.report.freedBytes).toBeGreaterThan(1_000_000);
+        expect(report.sizeAfter).toBe(0);
+      });
+
+      it('go when every folder that holds one can go early', async () => {
+        for (const [id, days] of [['a', 5], ['b', 4]] as const) {
+          run(id, { days });
+          rmSync(join(folder(id), 'out.txt'));
+        }
+        big('a');
+        link('a', 'b');
+        const report = await both({ ...BOTH, maxSizeBytes: 500_000 });
+        expect(removed(report)).toEqual(['a', 'b']);
+        expect(report.sizeAfter).toBe(0);
+      });
+
+      it('stay when a run that cannot go holds one too', async () => {
+        run('a', { days: 5 });
+        rmSync(join(folder('a'), 'out.txt'));
+        big('a');
+        run('failed', { ...halted, days: 5 });
+        link('a', 'failed');
+        const report = await both({ ...BOTH, maxSizeBytes: 500_000 });
+        expect(removed(report)).toEqual([]);
+        expect(report.alert).toContain('over max_size_gb');
+      });
+
+      it('count once when one of them is left from an unfinished cleanup', async () => {
+        run('a');
+        big('a');
+        run('b', { days: 1 });
+        link('a', 'b');
+        sql("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('a', 'a', 1, '[]')");
+        const report = await both({ ...BOTH, maxSizeBytes: 1e9 });
+        expect(removed(report)).toEqual(['a']);
+        expect(report.sizeAfter).toBeGreaterThan(1_000_000);
+        expect(report.sizeAfter).toBeLessThan(1_100_000);
+      });
+    });
+
     it('asks confirm before an early removal too', async () => {
       run('old', { bytes: MB });
       const report = await prune({ maxSizeBytes: 1000, confirm: { command: 'x', args: [], timeoutSeconds: 1 } }, { confirm: async () => ({ verdict: 'not_yet' }) });
@@ -418,14 +488,39 @@ describeLinux('run folder retention (issue #222)', () => {
 
   it('records a cleanup whose folder went before it was marked finished', async () => {
     run('r', { folder: false });
+    mkdirSync(join(root, '.conduit', 'runs'), { recursive: true });
     sql("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('r', 'r', 1, '[]')");
     await prune(BOTH);
     expect(getRunCleanup(db, 'r')!.finishedAt).toBe(NOW);
   });
 
+  it('an unfinished cleanup deletes nothing in a folder the run did not work in', async () => {
+    run('r', { root: join(base, 'before', '.conduit', 'runs', 'r') });
+    run('gone', { root: join(base, 'before', '.conduit', 'runs', 'gone'), folder: false });
+    for (const id of ['r', 'gone']) sql("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES (?1, ?1, 1, '[]')", id);
+    expect(reasons(await prune(BOTH, { dryRun: true }))).toEqual({ r: 'folder_refused' });
+    expect(reasons(await prune(BOTH))).toEqual({ r: 'folder_refused', gone: 'not_removable' });
+    expect(finishRunCleanup({ db, now: () => NOW }, root, 'r').left.samples[0]).toContain('is recorded with the project root');
+    expect(files('r')).toEqual(['out.txt']);
+    expect([getRunCleanup(db, 'r')!.finishedAt, getRunCleanup(db, 'gone')!.finishedAt]).toEqual([null, null]);
+  });
+
+  it('a stopped pass finishes no cleanup', async () => {
+    run('r');
+    run('gone', { folder: false });
+    const stopping = new AbortController();
+    stopping.abort(new Error('stopped'));
+    for (const id of ['r', 'gone']) {
+      sql("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES (?1, ?1, 1, '[]')", id);
+      await expect(prune(BOTH, { signal: stopping.signal })).rejects.toThrow('stopped');
+      expect(getRunCleanup(db, id)!.finishedAt).toBeNull();
+    }
+    expect(files('r')).toEqual(['out.txt']);
+  });
+
   it('reports files that could not go, does not count them, and tries again', async () => {
     run('r');
-    const some = { totalBytes: 100, freedBytes: 40, removedFiles: 1, keptFiles: 0, left: { count: 2, samples: ['a', 'b'] }, gone: false };
+    const some = { ...emptyReport(), totalBytes: 100, freedBytes: 40, removedFiles: 1, left: { count: 2, samples: ['a', 'b'] } };
     const report = await prune({ ...BOTH, maxSizeBytes: 1e9 }, { clean: () => some });
     expect(reasons(report)).toEqual({ r: 'not_removable' });
     expect(report.removed[0]!.report.freedBytes).toBe(40);
@@ -437,7 +532,7 @@ describeLinux('run folder retention (issue #222)', () => {
 
   it('a cleanup that removed nothing at all leaves the run resumable', async () => {
     run('r', halted);
-    const none = { totalBytes: 100, freedBytes: 0, removedFiles: 0, keptFiles: 0, left: { count: 1, samples: ['a'] }, gone: false };
+    const none = { ...emptyReport(), totalBytes: 100, left: { count: 1, samples: ['a'] } };
     expect(reasons(await prune(BOTH, { clean: () => none }))).toEqual({ r: 'not_removable' });
     expect(isRunCleaned(db, 'r')).toBe(false);
   });

@@ -12,16 +12,16 @@
  * parked, queued or waiting to resume, the folder stays, and its age is counted
  * from the last activity of all of them.
  */
-import { realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { ConduitDB, RunRecord } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
 import type { FlowConfig, FlowRetention, Status } from '../types/kernel';
 import { pendingListenerWork } from '../ingress/pending-work';
 import { settingsEnv } from '../flow/settings';
+import type { Containment } from '../worker/cgroup-containment';
 import { runDeterministic } from '../worker/deterministic';
-import { beginRunCleanup, finishRunCleanup, getRunCleanup, isRunCleaned, RunInUseError, undoRunCleanup } from './run-cleanup';
-import { cleanRunFolder, listRunFolders, openRunFolder, RUNS_DIR, type FolderReport } from './run-folder';
+import { beginRunCleanup, finishRunCleanup, getRunCleanup, isRunCleaned, realPathOf, RunInUseError, undoRunCleanup } from './run-cleanup';
+import { cleanRunFolder, listRunFolders, openRunFolder, RUNS_DIR, type FolderReport, type LinkedFile } from './run-folder';
 import { deadDriverIsClear } from './interruption';
 import { isLeaseHolderAlive, leaseClaimFor, leaseClock, peekRunLeaseHolder } from './run-lock';
 import { readRunSettings } from './run-settings';
@@ -99,6 +99,10 @@ export interface ConfirmInput {
   outcome: RetentionKind;
 }
 
+type Confirm = (
+  confirm: NonNullable<FlowRetention['confirm']>, input: ConfirmInput, cwd: string, env: Record<string, string>, signal?: AbortSignal,
+) => Promise<ConfirmVerdict>;
+
 export interface RetentionDeps {
   db: ConduitDB;
   /** Epoch seconds. */
@@ -108,7 +112,7 @@ export interface RetentionDeps {
   /** This process's station cgroup (`cgroupIdentity`), or null. */
   cgroup: string | null;
   /** Test seams. */
-  confirm?: (confirm: NonNullable<FlowRetention['confirm']>, input: ConfirmInput, cwd: string, env: Record<string, string>, signal?: AbortSignal) => Promise<ConfirmVerdict>;
+  confirm?: Confirm;
   clean?: typeof cleanRunFolder;
   /** Ends the pass: kills a running `confirm`, and starts no other cleanup. */
   signal?: AbortSignal;
@@ -199,14 +203,6 @@ interface FolderVerdict {
 /** Every run that can use a folder, with the real path of its recorded project root. */
 type RunRoots = Array<{ runId: string; root: string }>;
 
-function realPathOf(path: string): string | null {
-  try {
-    return realpathSync(path);
-  } catch {
-    return null;
-  }
-}
-
 function readRunRoots(db: ConduitDB): RunRoots {
   const rows = db.getStateDb().query(`
     SELECT run_id AS runId, project_root AS root FROM runs r
@@ -257,11 +253,12 @@ function confirmInput(db: ConduitDB, runId: string, outcome: RetentionKind): Con
   return { run_id: runId, event_id: event?.event_id ?? null, outcome };
 }
 
-const runConfirm: NonNullable<RetentionDeps['confirm']> = async (confirm, input, cwd, env, signal) => {
+/** A dry run passes `containment`, because looking for the cgroup kills what a dead engine left running. */
+const runConfirm = (containment?: Containment): Confirm => async (confirm, input, cwd, env, signal) => {
   try {
     const result = await runDeterministic(
       { command: confirm.command, args: confirm.args },
-      { allowlist: [confirm.command], cwd, env, stdin: JSON.stringify(input), maxStdoutBytes: MAX_CONFIRM_STDOUT_BYTES, timeoutMs: confirm.timeoutSeconds * 1000, ...(signal !== undefined && { signal }) },
+      { allowlist: [confirm.command], cwd, env, stdin: JSON.stringify(input), maxStdoutBytes: MAX_CONFIRM_STDOUT_BYTES, timeoutMs: confirm.timeoutSeconds * 1000, ...(signal !== undefined && { signal }), ...(containment !== undefined && { containment }) },
     );
     if (result.timedOut === true) return { verdict: 'failed', detail: `it did not finish in ${confirm.timeoutSeconds} seconds` };
     if (result.stdoutTooLong === true) return { verdict: 'failed', detail: 'it printed more than 1 MiB to stdout' };
@@ -291,6 +288,53 @@ interface Candidate extends FolderVerdict {
 }
 
 /**
+ * Disk use of the flow's run folders. A file with hard links in several of them
+ * counts once, and is freed when its last link goes.
+ */
+class DiskUse {
+  total = 0;
+  /** By inode. */
+  private readonly linksLeft = new Map<string, number>();
+
+  add(report: FolderReport): void {
+    this.total += report.totalBytes;
+    for (const [id, file] of report.linked) {
+      if (this.linksLeft.has(id)) this.total -= file.bytes;
+      else this.linksLeft.set(id, file.links);
+    }
+  }
+
+  private left(id: string, file: LinkedFile): number {
+    return this.linksLeft.get(id) ?? file.links;
+  }
+
+  /** What a removal frees, given what went before it. A plan made earlier does not know that. */
+  freedBy(report: FolderReport): number {
+    let freed = report.freedBytes;
+    for (const [id, file] of report.linked) {
+      if (file.gone > 0 && file.gone < file.links && file.gone >= this.left(id, file)) freed += file.bytes;
+    }
+    return freed;
+  }
+
+  remove(report: FolderReport): number {
+    const freed = this.freedBy(report);
+    for (const [id, file] of report.linked) this.linksLeft.set(id, this.left(id, file) - file.gone);
+    this.total -= freed;
+    return freed;
+  }
+
+  /** Does the folder hold a file whose links left are all in folders that can go? `evictable` counts those links by inode. */
+  sharesOnlyWith(report: FolderReport, evictable: ReadonlyMap<string, number>): boolean {
+    return [...report.linked].some(([id, file]) => file.gone > 0 && (evictable.get(id) ?? 0) >= this.left(id, file));
+  }
+}
+
+function countLinks(counts: Map<string, number>, report: FolderReport, sign: 1 | -1): void {
+  for (const [id, file] of report.linked) counts.set(id, (counts.get(id) ?? 0) + sign * file.gone);
+}
+
+/**
  * Remove what the flow's `retention` block allows. The caller holds the flow's
  * prune lock, except for a dry run, which writes nothing.
  */
@@ -305,7 +349,7 @@ export async function pruneRunFolders(
     dryRun, removed: [], kept: [], unknownFolders: [], sizeBefore: null, sizeAfter: null, maxSizeBytes: rules.maxSizeBytes ?? null, alert: null,
   };
   const measured = rules.maxSizeBytes !== undefined;
-  let size = 0;
+  const disk = new DiskUse();
   const roots = readRunRoots(db);
   const limitDays = (kind: RetentionKind): number | undefined => (kind === 'completed' ? rules.completedDays : rules.failedDays);
   const isPastLimit = (f: FolderVerdict): boolean => {
@@ -319,6 +363,7 @@ export async function pruneRunFolders(
   const runs = db.getStateDb().query('SELECT run_id FROM runs WHERE flow = ? ORDER BY created_at, run_id').all(resolve(flowPath)) as Array<{ run_id: string }>;
   const due: Candidate[] = [];
   const early: Candidate[] = [];
+  const unfinished: Array<Pick<Candidate, 'run' | 'lastActiveAt'> & { left: FolderReport }> = [];
 
   for (const { run_id } of runs) {
     const run = db.getRun(run_id);
@@ -327,7 +372,11 @@ export async function pruneRunFolders(
     const cleanup = getRunCleanup(db, run_id);
     if (opened.status === 'missing') {
       // A process died after the last file went and before it recorded that.
-      if (cleanup !== null && cleanup.finishedAt === null && !dryRun) finishIfFree(deps, projectRoot, run_id);
+      if (cleanup !== null && cleanup.finishedAt === null && !dryRun) {
+        deps.signal?.throwIfAborted();
+        const report = finishIfFree(deps, projectRoot, run_id);
+        if (!('reason' in report) && report.left.count > 0) settle(result, { run, lastActiveAt: lastActivity(db, run_id) }, 'failed', report, false);
+      }
       continue;
     }
     const lastActiveAt = lastActivity(db, run_id);
@@ -337,31 +386,26 @@ export async function pruneRunFolders(
     }
     const { folder } = opened;
     try {
+      const recorded = run.project_root === null ? null : realPathOf(run.project_root);
+      const elsewhere: Keep = { reason: 'folder_refused', detail: `the run is recorded with the project root '${run.project_root}'` };
       if (cleanup !== null) {
+        if (cleanup.finishedAt !== null && !measured) continue;
         // Cleaned before. What is left is what `keep` matches, or a removal that did not finish.
         const left = (deps.clean ?? cleanRunFolder)(folder, cleanup.keep, true);
-        size += left.totalBytes;
-        if (measured) result.sizeBefore = (result.sizeBefore ?? 0) + left.totalBytes;
+        disk.add(left);
         if (cleanup.finishedAt !== null) continue;
-        const kind: RetentionKind = run.status === 'done' && run.outcome === 'complete' ? 'completed' : 'failed';
-        const report = dryRun ? left : finishIfFree(deps, projectRoot, run_id);
-        if ('reason' in report) keepRun({ run, lastActiveAt }, report, true);
-        else {
-          size -= report.freedBytes;
-          settle(result, { run, lastActiveAt }, kind, report, dryRun);
-        }
+        if (recorded === folder.path) unfinished.push({ run, lastActiveAt, left });
+        else keepRun({ run, lastActiveAt }, elsewhere, true);
         continue;
       }
 
-      const recorded = run.project_root === null ? null : realPathOf(run.project_root);
       const judged = judgeFolder(deps, run, folder.path, roots);
       const plan = measured || 'kind' in judged.verdict ? (deps.clean ?? cleanRunFolder)(folder, rules.keep, true) : null;
-      size += plan?.totalBytes ?? 0;
-      if (measured) result.sizeBefore = (result.sizeBefore ?? 0) + plan!.totalBytes;
+      if (plan !== null) disk.add(plan);
       const candidate: Candidate = { ...judged, run, path: folder.path, plan };
       const pastLimit = isPastLimit(judged);
       if (recorded !== folder.path) {
-        keepRun(candidate, { reason: 'folder_refused', detail: `the run is recorded with the project root '${run.project_root}'` }, pastLimit);
+        keepRun(candidate, elsewhere, pastLimit);
       } else if ('keep' in judged.verdict) {
         keepRun(candidate, judged.verdict.keep, pastLimit);
       } else if (plan!.removedFiles === 0 && !plan!.gone && plan!.left.count === 0) {
@@ -374,6 +418,17 @@ export async function pruneRunFolders(
     }
   }
 
+  // Nothing is removed before every folder is measured: a removal lowers the link counts the others report.
+  if (measured) result.sizeBefore = disk.total;
+
+  for (const { run, lastActiveAt, left } of unfinished) {
+    deps.signal?.throwIfAborted();
+    const kind: RetentionKind = run.status === 'done' && run.outcome === 'complete' ? 'completed' : 'failed';
+    const report = dryRun ? left : finishIfFree(deps, projectRoot, run.run_id);
+    if ('reason' in report) keepRun({ run, lastActiveAt }, report, true);
+    else settle(result, { run, lastActiveAt }, kind, { ...report, freedBytes: disk.remove(report) }, dryRun);
+  }
+
   const oldestFirst = (a: Candidate, b: Candidate): number => a.lastActiveAt - b.lastActiveAt;
   let confirmFailures = 0;
   const remove = async (c: Candidate, pastLimit: boolean): Promise<void> => {
@@ -383,7 +438,7 @@ export async function pruneRunFolders(
       if (confirmFailures >= MAX_CONFIRM_FAILURES) {
         return keepRun(c, { reason: 'confirm_failed', detail: `not asked: confirm failed for ${MAX_CONFIRM_FAILURES} runs in a row` }, pastLimit);
       }
-      const answer = await (deps.confirm ?? runConfirm)(
+      const answer = await (deps.confirm ?? runConfirm(dryRun ? { mechanism: 'process-group', reason: 'a dry run changes nothing' } : undefined))(
         rules.confirm, confirmInput(db, c.run.run_id, kind), c.path, settingsEnv(readRunSettings(db.getStateDb(), c.run.run_id) ?? []), deps.signal,
       );
       deps.signal?.throwIfAborted();
@@ -391,10 +446,7 @@ export async function pruneRunFolders(
       if (answer.verdict === 'not_yet') return keepRun(c, { reason: 'confirm_not_yet', detail: 'confirm answered not yet' }, pastLimit);
       if (answer.verdict === 'failed') return keepRun(c, { reason: 'confirm_failed', detail: `confirm failed: ${answer.detail}` }, pastLimit);
     }
-    if (dryRun) {
-      size -= c.plan!.freedBytes;
-      return settle(result, c, kind, c.plan!, true);
-    }
+    if (dryRun) return settle(result, c, kind, { ...c.plan!, freedBytes: disk.remove(c.plan!) }, true);
 
     const { run_id } = c.run;
     const begun = beginRunCleanup<Keep>(deps, run_id, rules.keep, () => {
@@ -408,22 +460,22 @@ export async function pruneRunFolders(
     if ('refused' in begun) return keepRun(c, begun.refused, pastLimit);
     const report = finishRunCleanup(deps, projectRoot, run_id, { ...(deps.clean !== undefined && { clean: deps.clean }) });
     if (report.removedFiles === 0 && report.left.count > 0) undoRunCleanup(db, run_id);
-    size -= report.freedBytes;
-    settle(result, c, kind, report, false);
+    settle(result, c, kind, { ...report, freedBytes: disk.remove(report) }, false);
   };
 
   for (const c of due.sort(oldestFirst)) await remove(c, true);
   // Over the limit, completed runs go before their age limit. Failed ones never do.
+  const evictable = new Map<string, number>();
+  for (const c of early) if (c.limitKind === 'completed') countLinks(evictable, c.plan!, 1);
   for (const c of early.sort(oldestFirst)) {
-    if (measured && size > rules.maxSizeBytes! && c.limitKind === 'completed' && c.plan!.freedBytes > 0) await remove(c, false);
+    const useful = c.limitKind === 'completed' && (disk.freedBy(c.plan!) > 0 || disk.sharesOnlyWith(c.plan!, evictable));
+    if (c.limitKind === 'completed') countLinks(evictable, c.plan!, -1);
+    if (measured && disk.total > rules.maxSizeBytes! && useful) await remove(c, false);
     else keepRun(c, { reason: 'within_limit', detail: describeLimit(c.limitKind, limitDays(c.limitKind)) }, false);
   }
 
   result.unknownFolders = listRunFolders(projectRoot).filter((name) => db.getRun(name) === null);
-  if (measured) {
-    result.sizeBefore ??= 0;
-    result.sizeAfter = size;
-  }
+  if (measured) result.sizeAfter = disk.total;
   result.kept.sort((a, b) => a.lastActiveAt - b.lastActiveAt);
   result.alert = alertText(result);
   return result;

@@ -134,6 +134,20 @@ export interface FolderReport {
   left: { count: number; samples: string[] };
   /** The folder itself went (or would go). */
   gone: boolean;
+  /** The files with more than one hard link, by inode. Another run folder can hold the other links. */
+  linked: ReadonlyMap<string, LinkedFile>;
+}
+
+export interface LinkedFile {
+  /** Links it had in all, how many of them the walk saw, and how many of those went (or would go). */
+  links: number;
+  seen: number;
+  gone: number;
+  bytes: number;
+}
+
+export function emptyReport(): FolderReport {
+  return { totalBytes: 0, freedBytes: 0, removedFiles: 0, keptFiles: 0, left: { count: 0, samples: [] }, gone: false, linked: new Map() };
 }
 
 const LEFT_SAMPLES = 5;
@@ -178,18 +192,25 @@ export function cleanRunFolder(
 ): FolderReport {
   const kept = keepMatcher(keep);
   const mount = mountId(folder.fd);
-  const report: FolderReport = { totalBytes: 0, freedBytes: 0, removedFiles: 0, keptFiles: 0, left: { count: 0, samples: [] }, gone: false };
+  const linked = new Map<string, LinkedFile>();
+  const report: FolderReport = { ...emptyReport(), linked };
   if (!stillInPlace(folder)) {
     report.left = { count: 1, samples: ['the folder was replaced'] };
     return report;
   }
-  /** Files by inode: how many links they had, and how many of them went. */
-  const inodes = new Map<string, { links: number; gone: number; bytes: number }>();
   const count = (st: Stats, gone: boolean): void => {
     const id = `${st.dev}:${st.ino}`;
-    let inode = inodes.get(id);
-    if (inode === undefined) inodes.set(id, (inode = { links: st.nlink, gone: 0, bytes: st.blocks * 512 }));
-    if (gone) inode.gone++;
+    const bytes = st.blocks * 512;
+    let file = linked.get(id);
+    // Its link count falls as the walk removes the others, so the first look decides.
+    if (file === undefined && st.nlink > 1) linked.set(id, (file = { links: st.nlink, seen: 0, gone: 0, bytes }));
+    if (file === undefined) {
+      report.totalBytes += bytes;
+      if (gone) report.freedBytes += bytes;
+      return;
+    }
+    file.seen++;
+    if (gone) file.gone++;
   };
   const leave = (path: string, why: string): void => {
     report.left.count++;
@@ -271,7 +292,7 @@ export function cleanRunFolder(
   } catch (err) {
     leave('.', errorText(err));
   }
-  for (const { links, gone, bytes } of inodes.values()) {
+  for (const { links, gone, bytes } of linked.values()) {
     report.totalBytes += bytes;
     if (gone >= links) report.freedBytes += bytes;
   }

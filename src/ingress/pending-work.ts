@@ -24,7 +24,7 @@ export function pendingListenerWork(db: ConduitDB, runId: string, redriveCap: nu
 
   const events = db.getStateDb().query(`
     SELECT event_id FROM ingress_events
-    WHERE run_id = ? AND (spawn_state = 'accepted' OR (spawn_state = 'failed' AND spawn_attempts < ?)) ORDER BY received_at
+    WHERE run_id = ? AND spawn_state IN ('accepted', 'failed') AND spawn_attempts < ? ORDER BY received_at
   `).all(runId, redriveCap) as Array<{ event_id: string }>;
   const event = events.find(({ event_id }) => !leftToResume(db, db.getIngressEvent(event_id)!));
   if (event !== undefined) return { reason: 'queued', detail: `event '${event.event_id}' is waiting to be launched` };

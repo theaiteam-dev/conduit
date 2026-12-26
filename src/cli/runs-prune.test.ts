@@ -3,13 +3,14 @@
  * whose files it removed. Everything lives in a temp directory.
  */
 import { Database } from 'bun:sqlite';
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConduitDB, type ConduitDB } from '../persistence/db';
 import { EXIT_PASS_REFUSED, EXIT_RUN_LEASE_CONFLICT } from '../run/run-passes';
 import { getRunCleanup, isRunCleaned } from '../run/run-cleanup';
+import { emptyReport } from '../run/run-folder';
 import { leaseClaimFor, leaseClock } from '../run/run-lock';
 import { main, type CliDeps, type RunEngineArgs } from './main';
 import { readPruneOutcome } from './runs-prune';
@@ -130,6 +131,15 @@ ${retention}
     expect(json()).toMatchObject({ dry_run: true, removed: [{ run_id: 'r1', removed_files: 2, kept_files: 1 }] });
     expect(json().freed_bytes).toBeGreaterThanOrEqual(5000);
     expect(tables()).toBe(before);
+    // Detection kills what a dead engine left, and `confirm` must not start it either.
+    const detect = spyOn(await import('../worker/cgroup-containment'), 'resolveContainment');
+    try {
+      flowPath = writeFlow('retention: { completed_days: 14, confirm: { command: bun, args: [-v] } }');
+      expect((await cli('runs', 'prune', flowPath, '--dry-run', '--json')).json().removed).toHaveLength(1);
+      expect(detect).not.toHaveBeenCalled();
+    } finally {
+      detect.mockRestore();
+    }
     expect(files('r1')).toEqual(['in.json', 'out.txt', 'report.md']);
   });
 
@@ -185,11 +195,13 @@ ${retention}
     expect(json.files_removed_at).toBeNull();
     await cli('runs', 'prune', flowPath);
     const [after, usageAfter, jsonAfter] = await read();
-    const at = new Date(getRunCleanup(db, 'r1')!.startedAt * 1000).toISOString();
+    const { startedAt, finishedAt } = getRunCleanup(db, 'r1')!;
+    const iso = (s: number) => new Date(s * 1000).toISOString();
+    const at = iso(finishedAt!);
     expect(after.split('\n').filter((l) => !l.startsWith('files: '))).toEqual(status.split('\n'));
     expect(after).toContain(`files: removed ${at} by the flow's retention rules; the run cannot be resumed`);
     expect(usageAfter).toBe(usage);
-    expect(jsonAfter).toEqual({ ...json, files_removed_at: at });
+    expect(jsonAfter).toEqual({ ...json, files_removal_started_at: iso(startedAt), files_removed_at: at });
   });
 
   it('resume of a cleaned run is refused and says why', async () => {
@@ -235,6 +247,36 @@ ${retention}
     db.getStateDb().query("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('r1', 'r1', 1, '[\"*.md\"]')").run();
     expect((await cli('run', flowPath, '--run-id', 'r1', '--input-inline', '{"n":2}', '--append-pass')).code).toBe(0);
     expect(files('r1')).toEqual(['in.json', 'out.txt', 'report.md']);
+  });
+
+  it('a new pass is refused while old files cannot be removed', async () => {
+    await oldRun('r1');
+    db.getStateDb().query("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('r1', 'r1', 1, '[]')").run();
+    // In production, another login's directory or a mount.
+    const clean = spyOn(await import('../run/run-folder'), 'cleanRunFolder').mockImplementation(() => ({ ...emptyReport(), left: { count: 1, samples: ['stuck (EACCES)'] } }));
+    try {
+      const pass = await cli('run', flowPath, '--run-id', 'r1', '--input-inline', '{"n":2}', '--append-pass', '--json');
+      expect(pass.code).toBe(EXIT_PASS_REFUSED);
+      expect(pass.json()).toMatchObject({ code: 'pass_refused', message: expect.stringContaining('stuck (EACCES)') });
+    } finally {
+      clean.mockRestore();
+    }
+    expect(getRunCleanup(db, 'r1')!.finishedAt).toBeNull();
+    expect(db.getRun('r1')).toMatchObject({ outcome: 'complete', holder_pid: null });
+    expect((await cli('run', 'status', '--run', 'r1', '--json')).json()).toMatchObject({ files_removal_started_at: '1970-01-01T00:00:01.000Z', files_removed_at: null });
+    expect(JSON.parse(readFileSync(join(folder('r1'), 'in.json'), 'utf8'))).toEqual({ n: 1 });
+  });
+
+  it('a pass that fails to seed does not bring back an input the cleanup removed', async () => {
+    await oldRun('r1');
+    db.getStateDb().query("INSERT INTO run_cleanups (run_id, folder_run_id, started_at, keep_json) VALUES ('r1', 'r1', 1, '[\"*.md\"]')").run();
+    const insert = spyOn(db, 'insertCard').mockImplementation(() => { throw new Error('disk full'); });
+    try {
+      await expect(cli('run', flowPath, '--run-id', 'r1', '--input-inline', '{"n":2}', '--append-pass')).rejects.toThrow('disk full');
+    } finally {
+      insert.mockRestore();
+    }
+    expect(files('r1')).toEqual(['report.md']);
   });
 
   it('a cleaned run with unfinished cards takes no pass, and the message says what to do', async () => {

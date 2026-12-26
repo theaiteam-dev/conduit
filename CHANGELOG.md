@@ -42,7 +42,7 @@ historical context, not public releases or public repository history.
   kept, and so is the database history. `conduit runs prune <flow.yaml>` does
   the same by hand, with `--dry-run` and `--json`. Without the block nothing is
   deleted. The state database moves to schema version 20.
-- `conduit run status --json` has `files_removed_at`.
+- `conduit run status --json` has `files_removal_started_at` and `files_removed_at`.
 - Scheduled ingress ([#219](https://github.com/theaiteam-dev/conduit/issues/219)):
   a flow with `channels.ingress.type: schedule` is started by `conduit listen`
   at set times (`cron` and `timezone`). With `poll:` the listener runs a script

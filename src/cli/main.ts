@@ -16,7 +16,7 @@
  * the lifecycle is unit-testable without a full e2e (WI-307 owns the terminal drive).
  */
 
-import { readFileSync, writeFileSync, rmSync, existsSync, statSync, mkdirSync, rmdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, rmSync, existsSync, statSync, mkdirSync } from 'node:fs';
 import { join, dirname, resolve, isAbsolute } from 'node:path';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Database } from 'bun:sqlite';
@@ -1601,26 +1601,18 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   // .conduit/runs/ the parent can't see. Ingress-spawned runs never pass
   // --project-root, so their workspace isolation is unaffected.
   let projectRoot = resolvedProjectRoot;
-  let madeWorkspace = false;
   if (flow.defaults?.workspace === 'per_run' && projectRootOverride === undefined) {
     projectRoot = join(resolvedProjectRoot, '.conduit', 'runs', effectiveRunId);
     try {
-      madeWorkspace = mkdirSync(projectRoot, { recursive: true }) !== undefined;
+      // A run whose folder was removed gets it back below, under the lease: a
+      // command that starts nothing must not leave an empty one (issue #222).
+      if (!isRunCleaned(deps.db, effectiveRunId)) mkdirSync(projectRoot, { recursive: true });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       refuse(deps, 'engine_error', `error: cannot create per-run workspace '${projectRoot}': ${detail}`);
       return 1;
     }
   }
-
-  // A command that starts nothing must not leave an empty folder behind for a
-  // run whose folder was removed (issue #222).
-  const dropNewWorkspace = (): void => {
-    if (!madeWorkspace) return;
-    try {
-      rmdirSync(projectRoot);
-    } catch { /* Another launch of this run uses it. */ }
-  };
 
   // ── Find the entry station (no predecessor in happyPathNext) ──────────────
   // The entry station is the station whose id is NOT a value (successor) in the
@@ -1748,10 +1740,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   let passBudgetMaxCostUsd: number | undefined;
   if (appendPass) {
     const admission = admitAppendPass(deps, effectiveRunId, resolvedFlowPath, projectRoot, flow, passEvents);
-    if (!admission.ok) {
-      dropNewWorkspace();
-      return admission.code;
-    }
+    if (!admission.ok) return admission.code;
     passNumber = admission.passNumber;
     passBudgetMaxTokens = admission.budgetMaxTokens;
     passBudgetMaxCostUsd = admission.budgetMaxCostUsd;
@@ -1800,7 +1789,6 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     }
     const state = getRunState(deps.db, effectiveRunId, deps.now());
     printRunState(effectiveRunId, state, deps);
-    dropNewWorkspace();
     deps.report?.ran(effectiveRunId);
     return 0;
   }
@@ -1871,7 +1859,20 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
     // The folder can have gone since it was created above, before the lease.
     if (projectRoot !== resolvedProjectRoot) {
       if (getRunCleanup(deps.db, effectiveRunId)?.finishedAt === null) {
-        finishRunCleanup({ db: deps.db, now: deps.now, cgroup }, resolvedProjectRoot, effectiveRunId, { keepLeaseOf: effectiveRunId });
+        const { left } = finishRunCleanup({ db: deps.db, now: deps.now, cgroup }, resolvedProjectRoot, effectiveRunId, { keepLeaseOf: effectiveRunId });
+        if (left.count > 0) {
+          // The record stays, so the next pass over the flow tries again.
+          const message = `the removal of this run's old files could not be finished: ${left.samples.join(', ')}`;
+          abandonLaunch(message);
+          refuse(deps, appendPass ? 'pass_refused' : 'engine_error', `error: refusing to start run ${JSON.stringify(effectiveRunId)}: ${message}`);
+          return appendPass ? EXIT_PASS_REFUSED : 1;
+        }
+        if (seedTargetPath !== undefined) {
+          // It was read before the cleanup, which may have removed it. A failed seed must not bring it back.
+          const existed = existsSync(seedTargetPath);
+          seedPriorState = { existed, content: existed ? readFileSync(seedTargetPath) : Buffer.alloc(0) };
+          seedTargetPreStaged &&= existed;
+        }
       }
       mkdirSync(projectRoot, { recursive: true });
     }

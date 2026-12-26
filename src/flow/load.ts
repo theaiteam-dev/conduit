@@ -2820,7 +2820,7 @@ function validateRetention(yaml: RawYaml): FlowValidationError[] {
     return errors;
   }
   const unsafe = validateCommandArgs('retention.confirm', confirm.command, confirm.args);
-  const allowed = yaml.security?.bash?.allow;
+  const allowed = commandAllowlist(yaml);
   if (unsafe.length === 0 && allowed !== undefined && !allowed.includes(confirm.command as string)) {
     errors.push({ code: 'COMMAND_NOT_ALLOWLISTED', message: `retention.confirm command '${String(confirm.command)}' is not in security.bash.allow` });
   }
@@ -2831,7 +2831,7 @@ function keepPatternProblem(pattern: unknown): string | undefined {
   if (typeof pattern !== 'string') return 'must be a string';
   if (pattern.startsWith('/')) return `'${pattern}' must be relative to the run folder`;
   // `!` would invert the pattern and keep, or remove, the opposite of what it seems to say.
-  if (pattern.startsWith('!')) return `'${pattern}' cannot start with '!'`;
+  if (normalizeKeepPattern(pattern).startsWith('!')) return `'${pattern}' cannot start with '!'`;
   if (/(^|[/{,])\.\.([/},]|$)/.test(pattern)) return `'${pattern}' must stay inside the run folder`;
   if (['', '.'].includes(normalizeKeepPattern(pattern))) return `'${pattern}' names no file`;
   return undefined;

@@ -16,7 +16,7 @@ import { openReadOnlyConduitDB, type ConduitDB } from '../persistence/db';
 import { pruneRunFolders, releasePruneLock, takePruneLock, type PruneResult } from '../run/retention';
 import { cgroupIdentity } from '../run/run-lock';
 import { buildRunsPrune, RUNS_PRUNE_SCHEMA } from '../run/run-json';
-import { resolveContainment } from '../worker/cgroup-containment';
+import { findContainment, resolveContainment } from '../worker/cgroup-containment';
 import { databasePaths } from './db-paths';
 import { CliError, errorJsonLine } from './run-json-commands';
 
@@ -62,7 +62,8 @@ async function prune(flowPath: string, dryRun: boolean, deps: RunsDeps, signal: 
       if (holder !== null) throw new CliError('run_locked', `process ${holder} is already pruning the runs of ${flowPath}`);
     }
     try {
-      const cgroup = cgroupIdentity(await resolveContainment());
+      // Detection kills what a dead engine left running, so a dry run only looks for the cgroup.
+      const cgroup = cgroupIdentity(dryRun ? findContainment() : await resolveContainment());
       return await pruneRunFolders({ db, now: deps.now, redriveCap: redriveCapFromEnv(deps.io.err), cgroup, signal }, flow, flowPath, dryRun);
     } finally {
       if (!dryRun) releasePruneLock(db, flowPath);

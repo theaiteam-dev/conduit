@@ -55,7 +55,8 @@ export function createDailyRetention(
     }
     if (stopping.signal.aborted) return;
     current = null;
-    if ('busy' in outcome) return;
+    // Often the pass of the listener before this one, still ending. The next sweep tries again.
+    if ('busy' in outcome) return forgetDailyPass(db, flowPath);
     const reason = 'error' in outcome ? `the daily cleanup of run folders failed: ${outcome.error}` : outcome.alert;
     if (reason === null) return;
     console.error(`[ingress] retention of flow '${flowId}': ${reason}`);

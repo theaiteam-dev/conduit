@@ -81,6 +81,7 @@ as stored and are outside this promise.
   "outcome": "halted",
   "created_at": "2026-12-25T02:52:11.000Z",
   "driven": false,
+  "files_removal_started_at": null,
   "files_removed_at": null,
   "release_at": null,
   "cause": {
@@ -118,7 +119,8 @@ as stored and are outside this promise.
 | `outcome` | string or null | `complete`, `halted` or `parked`, as recorded when the last invocation ended. Null while a live process drives the run, and when none has recorded one. |
 | `created_at` | string or null | When the run was registered. |
 | `driven` | boolean | Whether the process that holds the run's lease is alive. |
-| `files_removed_at` | string or null | When the flow's [`retention`](../SPEC.md#removing-old-run-folders-retention) rules removed the run's files. Such a run cannot be resumed. Null again once it takes a new pass. |
+| `files_removal_started_at` | string or null | When the flow's [`retention`](../SPEC.md#removing-old-run-folders-retention) rules began to remove the run's files. From then on the run cannot be resumed. Null again once it takes a new pass. |
+| `files_removed_at` | string or null | When that removal finished. Null while files that should go may be left. |
 | `release_at` | string or null | When the provider's rate limit is expected to clear. Set only when `state` is `parked`. |
 | `cause` | object or null | Why the run stopped, as a [stop cause](#stop-causes). Null for a run that completed, while a live process drives the run, and for a run that stopped before the engine recorded causes. |
 | `cards` | object | Card counts. `total` is the sum of the other four. |
@@ -456,7 +458,7 @@ object when it could not. The text form of the report goes to stderr.
 | `removed[].last_active_at` | string | The run's last activity, from which its age counts. |
 | `removed[].removed_files` | number | Files and links removed. |
 | `removed[].kept_files` | number | Files that match a `keep` pattern. |
-| `removed[].freed_bytes` | number | Disk space freed. A file with a hard link outside the folder frees none. |
+| `removed[].freed_bytes` | number | Disk space freed. A file with hard links elsewhere is counted where its last link goes, and not at all while a link is left. |
 | `removed[].folder_removed` | boolean | False when files are still in the folder. |
 | `kept[].reason` | string | Why the run stays, one of the [reasons](../SPEC.md#removing-old-run-folders-retention). New values can be added. |
 | `kept[].detail` | string | Text for people. |
@@ -467,8 +469,8 @@ object when it could not. The text form of the report goes to stderr.
 | `max_size_bytes` | number or null | The flow's limit. |
 | `alert` | string or null | What the listener would alert about. |
 
-A run with files that could not be removed is in both lists, with the reason
-`not_removable`.
+A run with files that could not be removed is in `kept` with the reason
+`not_removable`. It is in `removed` too when some of its files went.
 
 ## Errors
 

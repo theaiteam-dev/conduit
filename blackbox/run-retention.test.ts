@@ -118,7 +118,8 @@ test("prune by hand: files go, history stays, a resume is refused, and a flow wi
 
   const status = json("run", "status", "--run", "bad");
   expect(status.files_removed_at).toMatch(/^\d{4}-/);
-  expect({ ...status, files_removed_at: null, passes: null }).toEqual({ ...before.status, passes: null });
+  expect(status.files_removal_started_at).toMatch(/^\d{4}-/);
+  expect({ ...status, files_removal_started_at: null, files_removed_at: null, passes: null }).toEqual({ ...before.status, passes: null });
   expect(json("run", "usage", "--run", "bad")).toEqual(before.usage);
   expect(json("run", "export", "--run", "good").spans).toEqual(before.good.spans);
   expect(conduit("run", "status", "--run", "good").out).toContain("files: removed ");
@@ -127,7 +128,7 @@ test("prune by hand: files go, history stays, a resume is refused, and a flow wi
   // A cleaned run takes a new pass, which has to make its checkout again.
   expect(conduit("run", flowPath(), "--run-id", "good", "--input-inline", "{}", "--append-pass").code).toBe(0);
   expect(files("good")).toEqual(all);
-  expect(json("run", "status", "--run", "good")).toMatchObject({ files_removed_at: null, passes: { last: 2 } });
+  expect(json("run", "status", "--run", "good")).toMatchObject({ files_removal_started_at: null, files_removed_at: null, passes: { last: 2 } });
 }, TIMEOUT_MS);
 
 test("confirm decides per run, and a run folder that is a link is never followed", () => {

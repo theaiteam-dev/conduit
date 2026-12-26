@@ -82,6 +82,17 @@ describe('the daily pass', () => {
     expect(alerts).toHaveLength(1);
   });
 
+  it('a pass that found another process at work is due again at the next sweep', async () => {
+    const outcomes: PruneOutcome[] = [{ busy: true }, { alert: null }];
+    let ran = 0;
+    const daily = create(async () => { ran++; return outcomes.shift()!; });
+    for (let i = 0; i < 3; i++) {
+      daily.tick();
+      await settle();
+    }
+    expect(ran).toBe(2);
+  });
+
   it('stop ends the running pass without an alert, starts no other, and the next start runs it again', async () => {
     const ran: string[] = [];
     const prune: PruneSeam = ({ flowId }, signal) => new Promise((done) => {

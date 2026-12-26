@@ -106,7 +106,9 @@ export interface RunStatusJson {
   outcome: 'complete' | 'halted' | 'parked' | null;
   created_at: string | null;
   driven: boolean;
-  /** When the flow's retention rules removed the run's files (issue #222). Such a run cannot be resumed. */
+  /** When the flow's retention rules began to remove the run's files (issue #222). From then on it cannot be resumed. */
+  files_removal_started_at: string | null;
+  /** When they were gone. Null while some that should go may be left. */
   files_removed_at: string | null;
   release_at: string | null;
   /** Why the run stopped. Null for a run that completed or that a live process drives. */
@@ -260,7 +262,8 @@ export function buildRunStatus(
       outcome: !driven && run?.outcome != null && OUTCOMES.has(run.outcome) ? (run.outcome as RunStatusJson['outcome']) : null,
       created_at: run === null ? null : isoSeconds(run.created_at),
       driven,
-      files_removed_at: cleanup === null ? null : isoSeconds(cleanup.startedAt),
+      files_removal_started_at: cleanup === null ? null : isoSeconds(cleanup.startedAt),
+      files_removed_at: cleanup?.finishedAt == null ? null : isoSeconds(cleanup.finishedAt),
       release_at: state.status === 'parked' ? formatReleaseAt(state.releaseAt) : null,
       cause: getRunStopCause(db, runId, liveness),
       cards: counts,

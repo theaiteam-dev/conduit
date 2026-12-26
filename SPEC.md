@@ -745,7 +745,7 @@ at least one of the three limits.
 **When.** `conduit listen` runs one pass a day for each served flow with the block, in a
 child process. It takes no run slot and starts no run. `conduit runs prune <flow.yaml>`
 runs a pass by hand, `--dry-run` reports what a pass would do and changes nothing (it does
-run `confirm`), and `--json` prints [`conduit.runs-prune/v1`](docs/run-json.md#conduitruns-prunev1).
+run `confirm`, without a cgroup of its own), and `--json` prints [`conduit.runs-prune/v1`](docs/run-json.md#conduitruns-prunev1).
 One process at a time prunes a flow.
 
 **Which runs.** A run is *completed* when it is recorded `done` with outcome `complete`.
@@ -794,18 +794,26 @@ of the old ones are gone.
 `confirm` again, takes the run's lease and those of its children, and records the cleanup
 in `run_cleanups`. (2) The files go with the leases held. (3) The record is marked finished
 and the leases are put back as they were. The folder must be exactly
-`<project_root>/.conduit/runs/<run-id>`, compared by real path right before the deletion.
+`<project_root>/.conduit/runs/<run-id>` and the run's recorded project root, compared by
+real path right before the deletion.
 Every entry is opened through its parent directory's descriptor without following links,
 so a folder that is swapped for a link during the walk leads nowhere else. A link in the
 folder is removed and what it names is not. Other mounts are not entered.
-This needs Linux; elsewhere every folder is kept as `folder_refused`. A process that dies in step 2 leaves an unfinished
-record, and the next pass finishes it with the `keep` patterns the record holds.
+This needs Linux; elsewhere every folder is kept as `folder_refused`. A process that dies
+in step 2 leaves an unfinished record, and the next pass finishes it with the `keep`
+patterns the record holds, in the recorded folder only.
+
+**Hard links.** A file with links in several of the flow's run folders counts once towards
+`max_size_gb`, and is freed when its last link goes. An early removal that frees nothing
+itself happens only when every other link is in a folder that may go early too.
 
 **Afterwards** `run status` says when the files were removed, and it and the cost reports
 give the same figures as before. `conduit resume` refuses the run, by hand and from the
 listener. A run whose cards had concluded can still take a new pass (§4A), which starts
-with only the kept files. A flow that keeps a checkout or a cache in the run folder between
-passes must be able to create it again. A cleaned run with unfinished cards takes no pass;
+with only the kept files. It first finishes a cleanup that was interrupted, and is refused
+(exit 3) while files that should go cannot be removed. A flow that keeps a checkout or a
+cache in the run folder between passes must be able to create it again. A cleaned run with
+unfinished cards takes no pass;
 `conduit run delete` removes its record so that the subject can start over.
 `conduit run delete` refuses a run that a live process holds.
 

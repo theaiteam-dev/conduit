@@ -830,7 +830,8 @@ loses nothing. The first pass runs when the listener starts, unless one ran in t
 hours. Each pass is a child process, `conduit runs prune <flow.yaml>`, so a large folder
 does not delay an event. It takes no run slot. Its report goes to the listener's stderr,
 one line per run. When the listener stops, the pass stops too: the folder being removed is
-finished if there is time, and the next start runs the pass again.
+finished if there is time, and the next start runs the pass again. When another process
+is already pruning the flow, the next sweep tries again.
 
 The flow's [alert channel](#alerts) gets at most one alert per pass: nothing could be
 removed while more than ten runs are past their limit, the folders still use more than

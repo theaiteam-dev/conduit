@@ -16,9 +16,11 @@
  * the next `conduit run` that uses the folder, finishes it with the `keep`
  * patterns the record holds.
  */
+import { realpathSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { ConduitDB } from '../persistence/db';
 import { withBusyRetry } from '../persistence/busy-retry';
-import { cleanRunFolder, openRunFolder, type FolderReport } from './run-folder';
+import { cleanRunFolder, emptyReport, openRunFolder, RUNS_DIR, type FolderReport, type OpenedRunFolder } from './run-folder';
 import { deriveSubflowRunId } from './run-id';
 import { acquireRunLease } from './run-lock';
 import { nextPassNumber } from './run-passes';
@@ -50,7 +52,7 @@ export function isRunCleaned(db: ConduitDB, runId: string): boolean {
 }
 
 export function formatRunCleanup({ startedAt, finishedAt }: RunCleanup): string {
-  const at = new Date(startedAt * 1000).toISOString();
+  const at = new Date((finishedAt ?? startedAt) * 1000).toISOString();
   return finishedAt === null
     ? `files: removal started ${at} and is not finished; the run cannot be resumed`
     : `files: removed ${at} by the flow's retention rules; the run cannot be resumed`;
@@ -140,12 +142,15 @@ export function finishRunCleanup(
     return unfinished;
   }).immediate());
 
-  const nothing: FolderReport = { totalBytes: 0, freedBytes: 0, removedFiles: 0, keptFiles: 0, left: { count: 0, samples: [] }, gone: true };
+  const nothing: FolderReport = { ...emptyReport(), gone: true };
   const failed = (why: string): FolderReport => ({ ...nothing, gone: false, left: { count: 1, samples: [why] } });
   let report = nothing;
   const opened = openRunFolder(projectRoot, folderRunId);
   try {
-    if (opened.status === 'refused') report = failed(opened.reason);
+    // The record allows a removal in the run's own folder only. The flow can name another project root since.
+    const elsewhere = cleanedElsewhere(db, projectRoot, folderRunId, opened);
+    if (elsewhere !== null) report = failed(elsewhere);
+    else if (opened.status === 'refused') report = failed(opened.reason);
     else if (opened.status === 'open' && rows.length > 0) {
       report = (opts.clean ?? cleanRunFolder)(opened.folder, JSON.parse(rows[0]!.keep_json) as string[], false);
     }
@@ -156,6 +161,27 @@ export function finishRunCleanup(
   }
   endRunCleanup(db, rows, now(), report, opts.keepLeaseOf);
   return report;
+}
+
+/** Why the folder found is not the one the run worked in, or null. Without a folder, the empty place must be the recorded one. */
+function cleanedElsewhere(db: ConduitDB, projectRoot: string, runId: string, opened: OpenedRunFolder): string | null {
+  const recorded = db.getRun(runId)?.project_root ?? null;
+  const why = `the run is recorded with the project root '${recorded}'`;
+  if (opened.status === 'open') return recorded !== null && realPathOf(recorded) === opened.folder.path ? null : why;
+  if (opened.status === 'refused') return null;
+  const runsDir = join(resolve(projectRoot), ...RUNS_DIR);
+  const real = realPathOf(runsDir);
+  // Its volume may not be mounted.
+  if (real === null) return `'${runsDir}' does not exist`;
+  return recorded !== null && basename(recorded) === runId && realPathOf(dirname(recorded)) === real ? null : why;
+}
+
+export function realPathOf(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
 }
 
 /** Step 3. Without a complete removal the record stays unfinished, and a later pass tries again. */
