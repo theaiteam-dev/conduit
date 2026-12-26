@@ -160,7 +160,7 @@ describe('consumption andon: reported cost (issue #236)', () => {
   it('counts a sum that rounding left just under the cap as reaching it', () => {
     const tenCalls = Array.from({ length: 10 }).reduce<number>((sum) => sum + 0.1, 0);
     expect(tenCalls).toBeLessThan(1);
-    expect(at(tenCalls, 1).tripped).toBe(true);
+    expect(at(tenCalls, 1)).toMatchObject({ tripped: true, overshoot: { costUsd: 0 } });
     expect([costLeft(1, tenCalls), costLeft(1, 1.5), costLeft(1, 0.25), costLeft(Infinity, 3)]).toEqual([0, 0, 0.75, Infinity]);
   });
 

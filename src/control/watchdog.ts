@@ -110,7 +110,7 @@ export function checkConsumptionAndon(
   const maxCostUsd = budget.maxCostUsd ?? Infinity;
   const costUsd = state.costUsd ?? 0;
   if (costLeft(maxCostUsd, costUsd) === 0) {
-    return { tripped: true, blockNewClaims: true, reason: 'cost', overshoot: { costUsd: costUsd - maxCostUsd } };
+    return { tripped: true, blockNewClaims: true, reason: 'cost', overshoot: { costUsd: Math.max(0, costUsd - maxCostUsd) } };
   }
 
   return { tripped: false, blockNewClaims: false };

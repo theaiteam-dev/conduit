@@ -53,7 +53,7 @@ sig = "f24e54bb4327826b"
 [[bindings]]
 doc = "SPEC.md"
 target = "src/control/watchdog.ts#checkConsumptionAndon"
-sig = "c31cb4ede827aa67"
+sig = "19488e13ab5e460d"
 
 [[bindings]]
 doc = "SPEC.md"
