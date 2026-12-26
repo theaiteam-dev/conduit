@@ -38,19 +38,21 @@ export interface ConsumptionState {
   tokensSpent: number;
 }
 
-export interface ConsumptionAndon {
-  tripped: boolean;
-  /**
-   * When tripped, block new claims.  In-flight workers are allowed to drain
-   * (complete-and-checkpoint) — hard-kill is only for past-lease workers.
-   */
-  blockNewClaims: boolean;
-  reason?: 'wall_clock' | 'tokens';
-  overshoot?: {
-    wallClockSeconds?: number;
-    tokens?: number;
-  };
-}
+export type ConsumptionAndon =
+  | {
+      tripped: true;
+      /**
+       * When tripped, block new claims.  In-flight workers are allowed to drain
+       * (complete-and-checkpoint) — hard-kill is only for past-lease workers.
+       */
+      blockNewClaims: true;
+      reason: 'wall_clock' | 'tokens';
+      overshoot: {
+        wallClockSeconds?: number;
+        tokens?: number;
+      };
+    }
+  | { tripped: false; blockNewClaims: false; reason?: undefined; overshoot?: undefined };
 
 /**
  * Evaluate the consumption andon against the current run state.
@@ -186,12 +188,14 @@ export interface LivenessConfig {
   noProgressSeconds: number;
 }
 
-export interface LivenessAlert {
-  tripped: boolean;
-  blockingReason?: BlockingReason;
-  /** Human-readable explanation for the alert (non-empty when tripped). */
-  detail?: string;
-}
+export type LivenessAlert =
+  | {
+      tripped: true;
+      blockingReason: BlockingReason;
+      /** Human-readable explanation for the alert. */
+      detail: string;
+    }
+  | { tripped: false; blockingReason?: undefined; detail?: undefined };
 
 /** Determine the blocking reason from the liveness state flags (priority order). */
 function resolveBlockingReason(state: LivenessState): BlockingReason {
