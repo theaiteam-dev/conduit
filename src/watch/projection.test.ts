@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import type { JournalSpanEvent } from './events';
 import { emptyContext } from './context';
 import { deriveView, emptyFold, foldEvents, formatDuration, replay, type DeriveInput } from './projection';
 import {
@@ -168,4 +169,27 @@ test('formatDuration', () => {
   expect(formatDuration(0)).toBe('00:00');
   expect(formatDuration(2820)).toBe('47:00');
   expect(formatDuration(6740)).toBe('1:52:20');
+});
+
+test('issue #235: costs add up per card and per run, with the calls that reported none', () => {
+  let id = 0;
+  const span = (cardId: string, name: string, tokens: number | null, costUsd: number | null, extra: Partial<JournalSpanEvent> = {}): JournalSpanEvent => ({
+    source: 'journal', id: ++id, cardId, station: 's', attempt: 0, name, createdAt: 1, tokens, costUsd,
+    usageUnknown: false, durationMs: null, attributes: {}, ...extra,
+  });
+  const state = foldEvents(emptyFold(), [
+    span('a', 's.harness', 100, 0.5),
+    span('a', 's.harness', 100, null),
+    span('a', 's.harness', null, null, { usageUnknown: true }),
+    span('a', 'hitl.ask', null, null),
+    // Its child's total: 0.25 from the calls that reported one, and two that did not.
+    span('b', 's.subflow', 60, 0.25, { attributes: { calls_without_cost: 2 } }),
+    // A child that made no call.
+    span('b', 's.subflow', 0, null),
+  ]);
+  const view = deriveView(state, { ...live, snapshot: { ...scenarioSnapshot, cards: [] } });
+  const cost = (card: string) => view.rows.find((r) => r.id === card)?.cost;
+  expect(cost('a')).toEqual({ usd: 0.5, callsWithoutCost: 2 });
+  expect(cost('b')).toEqual({ usd: 0.25, callsWithoutCost: 2 });
+  expect(state.runCost).toEqual({ usd: 0.75, callsWithoutCost: 4 });
 });
