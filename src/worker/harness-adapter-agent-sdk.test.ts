@@ -1009,6 +1009,16 @@ describe('agent-sdk adapter: failures', () => {
     expect(usageFromThrow(err)).toBeUndefined();
   });
 
+  it('says so when the CLI could not be started (issue #234)', async () => {
+    const { query } = scripted(async function* (ctx) {
+      ctx.spawn('/no/such/claude', []);
+      yield { type: 'system', subtype: 'init' };
+    });
+    const err = await rejection(makeAdapter(query).invoke(invocation({ gate: allowAll })));
+    expect(err.code).toBe('harness-launch-failed');
+    expect(usageFromThrow(err)).toBeUndefined();
+  });
+
   it('throws an untagged error when the stream ends without a result', async () => {
     const { query } = scripted(async function* () {
       yield { type: 'system', subtype: 'init' };
@@ -1196,8 +1206,12 @@ describe('opt-in StructuredOutput', () => {
           await makeAdapter(sdk.query, { projectRoot: dir }).invoke(invocation({ tools: ['StructuredOutput'], outputFields: fields, declaredOutputs: [destination], gate: mode === 'denied' ? () => ({ decision: 'deny', code: 'tool_not_allowed', reason: 'denied' }) : allowAll }));
         } catch (error) { caught = error; }
         expect(caught).toBeInstanceOf(Error);
-        // SDK execution errors keep the existing failure classification.
-        expect(caught).toMatchObject({ code: mode === 'error' ? 'harness-nonzero-exit' : 'harness-invalid-structured-output' });
+        // SDK execution errors keep the existing failure classification. A bad answer and an answer the
+        // gate did not allow have codes of their own: only the first may be covered by a fallback (#234).
+        expect(caught).toMatchObject({
+          code: mode === 'error' ? 'harness-nonzero-exit'
+            : mode === 'missing' || mode === 'malformed' ? 'harness-invalid-structured-output' : 'harness-structured-output-denied',
+        });
         const reason = {
           missing: 'StructuredOutput: Expected a plain object but received undefined',
           malformed: 'StructuredOutput: Field "answer" has wrong type: expected string but got number',

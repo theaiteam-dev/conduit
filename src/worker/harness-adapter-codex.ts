@@ -40,6 +40,7 @@
  */
 
 import type { HarnessAdapter, HarnessInvocation, HarnessResult, BinaryProbe, KnownUsage } from './harness-adapter';
+import { exitFailureCode } from './harness-failure';
 import { callCost, parseCost } from './call-cost';
 import { runHarnessProcess } from './harness-runner';
 import type { HarnessCommand, HarnessRunnerConfig, HarnessSpawnResult } from './harness-runner';
@@ -370,7 +371,7 @@ export function createCodexHarnessAdapter(config: CodexHarnessAdapterConfig): Ha
       if (spawnResult.exitCode !== 0) {
         fail(
           `exited with code ${spawnResult.exitCode}: ${spawnResult.stderr.slice(0, 500)}`,
-          'harness-nonzero-exit',
+          exitFailureCode(spawnResult.stderr),
           { exitCode: spawnResult.exitCode, ...(billedUsage !== undefined ? { usage: billedUsage } : {}) },
         );
       }

@@ -146,6 +146,14 @@ user or CI consumer actually sees, not internal implementation details.
   call, a gate critic and a subflow child that pass the cap, a second pass and a
   manual resume, a cap from a run setting, calls that report no cost, and a
   Codex station refused at load unless its model is free.
+- `harness-fallback.test.ts`: an optional agent that always crashes does not
+  stop the run (issue #234). After two failed calls the station finishes with
+  its `worker.fallback` file, the next station reads it, and `run status`, its
+  JSON object and `journal inspect` name it. A second attempt that works is
+  kept. A token budget the failed calls reach stops the run, and a resume uses
+  the fallback without another call, as does a resume after the engine was
+  killed at the next station. It runs in the `blackbox` job with the rest of
+  the directory.
 - `cache-aware-budget.test.ts`: the run token budget counts cache reads at
   the billing adapter's weight, 0.1 for `claude-headless`, unless the flow's
   `budgets.token_weights` sets one (issue #125, ADR-0014). Two Claude harness

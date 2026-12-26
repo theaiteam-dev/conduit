@@ -67,7 +67,7 @@ jobs:
       # fault-resume-budget.test.ts and run-settings.test.ts also require this cgroup. They check
       # cleanup before the replacement station starts.
       # pool-cgroup-lost.test.ts takes a cgroup below it away during a run.
-      - name: Black-box tests including flow validation, run settings, scheduled ingress, JSON run objects, stop causes, interrupted listener recovery and its shared run budget
+      - name: Black-box tests including flow validation, run settings, scheduled ingress, JSON run objects, stop causes, harness fallbacks, interrupted listener recovery and its shared run budget
         env:
           CONDUIT_REQUIRE_CGROUP_CONTAINMENT: '1'
           CONDUIT_REQUIRE_LANDLOCK: '1'

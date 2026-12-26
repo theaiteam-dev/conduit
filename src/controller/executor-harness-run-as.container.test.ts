@@ -9,7 +9,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { RUN_AS_TEST_USER_ENV, runAsRequired } from '../worker/containment-fixture-files';
 import { join } from 'node:path';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { openConduitDB, type ConduitDB, DEFAULT_RUN_ID } from '../persistence/db';
 import { ensureCheckpointSchema, readCheckpoint } from '../checkpoint/checkpoint';
@@ -160,6 +160,37 @@ describeRunAs(`issue #181: run_as output collection through the executor${unavai
     await run(writeFlow(registry, user), registry);
     expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('scrap');
     expect(terminalReasons(db).join('\n')).toContain('harness-output-missing');
+  });
+});
+
+describeRunAs('issue #234: a fallback under run_as', () => {
+  it("replaces the child's half-written output as the station login, and the engine can still change it", async () => {
+    if (unavailable !== undefined) throw new Error(`run_as is required here but unavailable: ${unavailable}`);
+    db = openDb(['out']);
+    chmodSync(dir, 0o755); // the login must reach the project root, as a real call's does
+    mkdirSync(join(dir, 'out'));
+    writeFileSync(join(dir, 'none.json'), '{"summary":"none"}');
+    const harness = writingHarness('file');
+    harness.invoke = async () => {
+      writeFileSync(join(dir, 'out', 'result.json'), '{"summ');
+      throw Object.assign(new Error('fake crash'), { code: 'harness-nonzero-exit', usage: { tokens: 10, cost: 0 } });
+    };
+    const registry = createHarnessRegistry([harness]);
+    writeFlow(registry, user, false, undefined);
+    const path = join(dir, 'flow.yaml');
+    writeFileSync(path, readFileSync(path, 'utf8')
+      .replace('      output_schema:', '      fallback: { file: none.json, after_attempts: 2 }\n      output_schema:')
+      .replace('outputs: ["result.json"]', 'outputs: [out/result.json]'));
+    const loaded = loadFlow(path, { harnessRegistry: registry });
+    if (!loaded.ok) throw new Error(JSON.stringify(loaded.errors));
+    await run(loaded.flow, registry);
+    expect(terminalReasons(db)).toEqual([]);
+    expect(db.getCard(DEFAULT_RUN_ID, 'entry')?.lane).toBe('done');
+    expect(readFileSync(join(dir, 'out', 'result.json'), 'utf8')).toBe('{"summary":"none"}');
+    expect(readdirSync(join(dir, 'out'))).toEqual(['result.json']);
+    const uid = Number(Bun.spawnSync(['id', '-u', user!]).stdout.toString());
+    expect(statSync(join(dir, 'out', 'result.json')).uid).toBe(uid);
+    writeFileSync(join(dir, 'out', 'result.json'), 'changed');
   });
 });
 

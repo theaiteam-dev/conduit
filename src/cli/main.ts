@@ -75,7 +75,7 @@ import { getCacheUsage, formatCacheUsage, formatSpanCacheSplit } from '../run/ca
 import { costLeft } from '../control/watchdog';
 import { formatBudgetTokens, formatCostLine } from '../run/budget-usage';
 import { dollars, formatCost, runCost, spanCost } from '../run/run-cost';
-import { describeStoppedCard, type JsonErrorCode } from '../run/run-json';
+import { describeStoppedCard, formatFallback, runFallbacks, type JsonErrorCode } from '../run/run-json';
 import { databasePaths, DEFAULT_JOURNAL_DB, DEFAULT_STATE_DB } from './db-paths';
 import {
   CliError,
@@ -1149,6 +1149,7 @@ function printHaltedRunSummary(deps: CliDeps, runId: string): void {
   if (lines.length === 0) return;
   deps.io.err(`run ${JSON.stringify(runId)} halted — ${lines.length} card(s) did not reach done:`);
   for (const line of lines) deps.io.err(line);
+  for (const fallback of runFallbacks(deps.db, runId)) deps.io.err(`  ${formatFallback(fallback)}`);
   const cost = formatCostLine(deps.db, runId);
   if (cost !== null) deps.io.err(`  ${cost}`);
 }
@@ -3020,6 +3021,9 @@ async function cmdJournal(argv: string[], deps: CliDeps): Promise<number> {
         case 'skip':
           deps.io.out(`${p} skip: ${entry.station}: ${entry.reason}`);
           break;
+        case 'fallback':
+          deps.io.out(`${p} fallback: ${entry.station}: ${entry.reason}`);
+          break;
       }
     }
   }
@@ -3396,6 +3400,8 @@ function printRunStatus(runId: string, deps: CliDeps): number {
   // Issue #230: which cards wait for a host lock, also when another card is held.
   const holder = peekRunLeaseHolder(deps.db, runId);
   if (holder !== null && isLeaseHolderAlive(holder)) for (const wait of hostLockWaits(deps.db, runId)) deps.io.out(formatHostLockWait(wait));
+  // Issue #234: a run can complete with these, so they are not in the state line.
+  for (const fallback of runFallbacks(deps.db, runId)) deps.io.out(formatFallback(fallback));
   // Issue #30: a run with harness spans also reports how much of its wall
   // clock each harness station held the serial dispatch path. A run with
   // none prints only the line above.

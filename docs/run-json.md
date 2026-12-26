@@ -99,6 +99,16 @@ as stored and are outside this promise.
     }
   ],
   "host_lock_waits": [],
+  "fallbacks": [
+    {
+      "card_id": "entry-job-1", "station": "reviewer", "attempt": 0,
+      "cause": {
+        "code": "nonzero_exit",
+        "detail": { "exit_code": 1, "attempts": 2 },
+        "message": "claude-headless: exited with code 1"
+      }
+    }
+  ],
   "passes": {
     "last": 1, "can_append": false, "blocked_by": "unfinished",
     "detail": "the run stopped with 1 unfinished card(s); resume it with conduit resume"
@@ -136,6 +146,11 @@ as stored and are outside this promise.
 | `host_lock_waits[].station` | string | The station it is ready to run at. |
 | `host_lock_waits[].lock` | string | The lock's name. |
 | `host_lock_waits[].since` | string | When it started to wait. |
+| `fallbacks` | array | Every time a station finished with its [fallback output](../SPEC.md#a-default-output-for-an-optional-agent-workerfallback) because its agent kept failing, oldest first. The card went on, so a run whose `outcome` is `complete` can have some. |
+| `fallbacks[].card_id` | string | The card. |
+| `fallbacks[].station` | string | The station. |
+| `fallbacks[].attempt` | number | The card's attempt when it reached the station, counted from 0. A rework that brings it back raises this. |
+| `fallbacks[].cause` | object | Why the last failed attempt failed, as a [stop cause](#stop-causes). Its `detail.attempts` is how many failed. |
 | `passes` | object | Whether the run can take another [pass](./installation.md#step-5--run-the-flow-with-conduit-run). |
 | `passes.last` | number | The number of the run's latest pass. 1 for a run that never took another, 0 for one with no pass. |
 | `passes.can_append` | boolean | Whether the run is in a state that `conduit run --append-pass` accepts. The budgets are not part of this: in the usage object, compare `budget.used` with `budget.max`, and `totals.cost_usd` with `budget.max_cost_usd`. |
@@ -219,7 +234,7 @@ When a card ran out of execution attempts, the code is the last attempt's and
 | `rate_limit_not_clearing` | The provider refused too many times in a row. | `parks` |
 | `effect_unresolved` | A side effect was started and may or may not have happened. Check before running it again. | `idempotency_key` |
 | `delivery_failed` | A file could not be sent. | `file` |
-| `setup_failed` | The engine could not prepare the station, so nothing ran. | `what`: `prompt`, `inputs`, `outputs`, `adapter`, `agent`, `login`, `capabilities`, `containment` (a deterministic command could not run in the engine's cgroup), `host_lock` (the lock file or its folder could not be used), `session`, `rank`, `delivery`, `gate`, `subflow`, `worker` (a worker process could not start the command) or `skip_when` |
+| `setup_failed` | The engine could not prepare the station, so nothing ran. | `what`: `prompt`, `inputs`, `outputs`, `adapter`, `agent`, `login`, `capabilities`, `containment` (a deterministic command could not run in the engine's cgroup), `host_lock` (the lock file or its folder could not be used), `session`, `rank`, `delivery`, `gate`, `subflow`, `worker` (a worker process could not start the command), `skip_when` or `fallback` (the station's fallback file no longer passes its checks, or could not be written) |
 | `fan_out_rejected` | The proposed child cards failed validation. | `validation_code` |
 | `fan_in_failed` | The children did not meet the merge rule. | `rule` (`child_scrapped`, `child_held` or `quorum_unmet`) |
 | `subflow_failed` | The child run did not finish. | `child_run_id`, `child_cause` (the child run's own cause, or null) |
@@ -355,14 +370,14 @@ Every row has every field. The ones its `kind` does not use are null.
 |---|---|---|---|
 | `card_id`, `station` | string | all | The card and the station. |
 | `attempt` | number | all | The execution attempt. |
-| `kind` | string | all | `entered_lane`, `gate_verdict`, `terminal` or `skip`. |
+| `kind` | string | all | `entered_lane`, `gate_verdict`, `terminal`, `skip` or `fallback`. |
 | `source_lane`, `dest_lane` | string or null | `entered_lane` | The move. |
 | `reason_class` | string or null | `entered_lane` | Why it moved. |
 | `verdict` | string or null | `gate_verdict` | The gate's decision. |
 | `findings` | array of strings, or null | `gate_verdict` | What the critic found. |
 | `return_to` | string or null | `gate_verdict` | The lane a rejected card went back to. |
-| `reason` | string or null | `terminal`, `skip` | Why the card stopped, or the predicate that skipped the station. |
-| `cause` | object or null | `terminal` | The same as a [stop cause](#stop-causes). |
+| `reason` | string or null | `terminal`, `skip`, `fallback` | Why the card stopped, the predicate that skipped the station, or which fallback file was used and why. |
+| `cause` | object or null | `terminal`, `fallback` | The same as a [stop cause](#stop-causes). For a `fallback` row, why the last failed attempt failed. |
 
 ### `spans[]`
 
