@@ -11,6 +11,12 @@ historical context, not public releases or public repository history.
 
 ## [Unreleased]
 
+### Fixed
+
+- Fresh subflows started by a resumed child now honor inherited token limits
+  with each ancestor's cache weights. Different weights could let a subflow
+  start an extra call or stop it too early.
+
 ## [3.0.0] - 2026-12-26
 
 ### Breaking

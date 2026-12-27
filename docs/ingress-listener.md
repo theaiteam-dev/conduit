@@ -1166,9 +1166,12 @@ hand. Only completion of that exact child releases the dependency.
 The parent checks the child fingerprint before accepting its result.
 The parent reserves a separate resume for the child. The child checks
 containment even when you resumed the parent by hand. During child
-recovery each flow keeps its own token weights and ceiling. A parent
-counts a child's cumulative spend once, including any new spend during
-manual repair.
+recovery each flow keeps its own token weights and ceiling. A new
+subflow started by the resumed child also respects any limits the child
+inherited during recovery. For example, if an ancestor counts a cache read
+as one token, that read still costs one token against the ancestor's limit
+even when the new subflow counts it as 0.1. A parent counts a child's
+cumulative spend once, including any new spend during manual repair.
 
 The listener reserves each attempt in the state DB before spawning.
 The child verifies that reservation when it takes the run lease. This

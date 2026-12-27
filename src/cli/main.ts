@@ -1448,6 +1448,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
   let appendPass = false;
   const passEvents: string[] = [];
   const setFlags = new Map<string, string>();
+  const callerBudgets = takeCallerBudgets();
   const manifestSettings = takeManifestSettings();
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -2110,6 +2111,7 @@ async function cmdRun(argv: string[], deps: CliDeps): Promise<number> {
       // (min()ed with the flow's own declarations inside runExecutor).
       ...(deps.runSubflow !== undefined && { runSubflow: deps.runSubflow }),
       ...(budgetTokensFlag !== undefined && { budgetMaxTokens: budgetTokensFlag }),
+      ...(callerBudgets.length && { callerBudgets }),
       ...(budgetCostFlag !== undefined && { budgetMaxCostUsd: budgetCostFlag }),
       ...(budgetWallClockFlag !== undefined && { budgetWallClockSeconds: budgetWallClockFlag }),
     };
@@ -3952,7 +3954,9 @@ export function buildProductionDeps(): CliDeps {
     if (interrupted && runFlowVersion(db, runId) === null) {
       return { ok: false, interrupted, error: 'child flow version is unknown' };
     }
-    const budgets = interrupted ? [...(invocation.callerBudgets ?? [])] : [];
+    // A resumed child's limits still apply when it starts a fresh descendant.
+    // Each limit stays in the token units of the flow that set it.
+    const budgets = [...(invocation.callerBudgets ?? [])];
     if (interrupted && invocation.budgetMaxTokens !== undefined) {
       const limit = invocation.budgetMaxTokens + (invocation.deductedTokens ?? 0);
       budgets.push({ limit, weights: invocation.parentTokenWeights });
@@ -3979,14 +3983,9 @@ export function buildProductionDeps(): CliDeps {
         claim = reservation.claim;
       }
       const command = interrupted ? 'resume' : 'run';
-      // Keep the existing numeric cap for a fresh child, including one
-      // started from a resumed child. Only resume carries separate weights.
-      const freshLimit = !interrupted && invocation.callerBudgets?.length
-        ? Math.min(invocation.budgetMaxTokens ?? Infinity, ...invocation.callerBudgets.map(c => Math.floor(c.limit)))
-        : invocation.budgetMaxTokens;
       const args = buildSubflowRunArgv(interrupted
         ? { ...invocation, budgetMaxTokens: undefined, budgetMaxCostUsd, seedPath: undefined }
-        : { ...invocation, budgetMaxTokens: freshLimit });
+        : invocation);
       const { code } = await launchConduitRun(args, command, claim, budgets).exited;
       if (interrupted && code === EXIT_RESUME_NO_CONTAINMENT) {
         return { ok: false, interrupted, error: 'cannot confirm child station cleanup' };

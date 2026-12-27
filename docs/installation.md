@@ -834,7 +834,9 @@ Then run `conduit resume <parent-flow> --run <parent-id>`. The parent
 rechecks that specific child before continuing. A parent cannot bypass
 the child's cleanup check. Resumed children enforce each caller's
 remaining token budget with that caller's cache weights, and what is left of the
-parent's cost cap. A bare resume checks all
+parent's cost cap. If a resumed child starts another flow, the new flow
+also checks those inherited token limits with their original weights.
+A bare resume checks all
 selected flow versions before driving the first run. Review a changed
 flow before using `conduit resume --rebind`. After a pass concludes,
 `conduit run --append-pass` can use a new flow version without a rebind.

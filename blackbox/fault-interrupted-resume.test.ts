@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { startHarnessFlow } from "./harness/harness-flow";
 import { startJourneyHarness, type Harness } from "./harness/journey-harness";
 
 let h: Harness;
@@ -436,6 +437,101 @@ for (const fault of ["pending effect", "version change"] as const) {
       expect(await status(id)).toContain("outcome=complete");
       expect(read("first.txt")).toBe("x");
       expect(read("calls")).toBe("xx");
+    }
+  }, 60_000);
+}
+
+const budgetFlow = (name: string, limit: number, readWeight: number) => `
+flow: ${name}
+flow_version: 1
+project_root: .
+budgets:
+  run: { wall_clock_minutes: 2, max_tokens: ${limit} }
+  per_card: { max_execution_attempts: 1 }
+  token_weights: { cache_read: ${readWeight} }
+terminal_lanes: [done, scrap, hold]
+stations:`;
+
+const subflow = (name: string) => `
+  - id: ${name}
+    worker: { kind: subflow, flow: ./${name}.yaml }
+    inputs: [topic.md]
+    outputs: [report.json]
+    next: done`;
+
+const harnessStation = (name: string, next: string) => `
+  - id: ${name}
+    worker:
+      kind: harness
+      harness: claude-headless
+      tools: [Read, Write]
+      prompt_file: ${name}.md
+      prompt_version: "1"
+      output_schema: { fields: [{ name: summary, type: string, required: true }] }
+    inputs: [topic.md]
+    outputs: [${name}.json]
+    next: ${next}`;
+
+// Each call costs 110 tokens at weight 1 and 20 at weight 0.1.
+for (const [ancestor, leaf, calls] of [[1, 0.1, 1], [0.1, 1, 2]] as const) {
+  recoveryTest(`a fresh grandchild keeps a recovered ancestor's cache weight of ${ancestor}`, async () => {
+    const f = startHarnessFlow({
+      flowYaml: budgetFlow("parent", 100, ancestor) + subflow("child"),
+      files: {
+        "topic.md": "topic",
+        "child.yaml": budgetFlow("child", 1000, 0.1) + `
+  - id: pause
+    worker: { kind: deterministic, role: wait, command: bun, args: [pause.ts] }
+    inputs: [topic.md]
+    outputs: []
+    next: leaf` + subflow("leaf") + `
+security:
+  bash: { allow: [bun], deny_shell_metachars: true }
+  network_egress: deny
+`,
+        "pause.ts": `
+          import { existsSync, writeFileSync } from "node:fs";
+          if (!existsSync("driver")) {
+            writeFileSync("driver", String(process.ppid));
+            await Bun.sleep(15000);
+          }
+        `,
+        "leaf.yaml": budgetFlow("leaf", 1000, leaf) + harnessStation("walk", "report") + harnessStation("report", "done"),
+        "walk.md": "ROLE:walk",
+        "report.md": "ROLE:report",
+      },
+      entryInput: "topic.md",
+      roles: ["walk", "report"].map(name => ({
+        name, promptIncludes: "ROLE:" + name,
+        calls: [{ writeFiles: { [name + ".json"]: '{"summary":"ok"}' },
+          usage: { input_tokens: 5, output_tokens: 5, cache_read_input_tokens: 100 } }],
+      })),
+    });
+    try {
+      const driver = join(f.projectRoot, "driver");
+      const parent = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli/main.ts"),
+        "run", f.flowPath, "--run-id", f.runId, "--input", join(f.projectRoot, "topic.md")],
+        { cwd: f.root, env: f.env, stdout: "ignore", stderr: "pipe" });
+      try {
+        await f.waitFor(() => parent.exitCode !== null || (existsSync(driver) && readFileSync(driver, "utf8") !== ""));
+        if (parent.exitCode !== null) throw new Error(await new Response(parent.stderr).text());
+        const child = Number(readFileSync(driver, "utf8"));
+        expect(child).toBeGreaterThan(1);
+        // Kill the parent first so it cannot retry the interrupted child.
+        parent.kill("SIGKILL");
+        await parent.exited;
+        process.kill(child, "SIGKILL");
+      } finally {
+        if (parent.exitCode === null) parent.kill("SIGKILL");
+        await parent.exited;
+      }
+      const result = await f.conduit(["resume", f.flowPath, "--run", f.runId]);
+      expect(result.exitCode).toBe(0);
+      expect(f.stubLog().map(e => e.role)).toEqual(["walk", "report"].slice(0, calls));
+      const status = await f.runStatus();
+      expect(status.stdout).toContain(calls === 1 ? "held" : "outcome=complete");
+    } finally {
+      await f.cleanup();
     }
   }, 60_000);
 }
