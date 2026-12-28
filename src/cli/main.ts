@@ -265,7 +265,10 @@ export function buildWorkerPool(args: WorkerPoolArgs, io: CliIO): WorkerPool {
   };
 }
 
-/** Each caller's ceiling for this child, in that caller's token units. */
+/**
+ * Each caller's ceiling for this child, in that caller's token units.
+ * It can be fractional, since cache weights are, so do not round it.
+ */
 export interface CallerBudget {
   limit: number;
   weights?: FlowTokenWeights;
