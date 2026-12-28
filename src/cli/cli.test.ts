@@ -832,6 +832,28 @@ async function withSubflowDeps(check: (deps: CliDeps) => Promise<void>): Promise
   }
 }
 
+it('a fresh descendant consumes inherited limits before dispatch and keeps its numeric cap', async () => {
+  const project = setupRunProject();
+  const inherited = [{ limit: 120, weights: { cache_read: 0.5 } }, { limit: 300 }];
+  const prior = process.env.CONDUIT_SUBFLOW_BUDGETS;
+  process.env.CONDUIT_SUBFLOW_BUDGETS = JSON.stringify(inherited);
+  try {
+    const { runEngine, cap } = makeCapturingEngine('complete');
+    const deps = makeDeps({ runEngine: async args => {
+      expect(args.callerBudgets).toEqual(inherited);
+      expect(args.budgetMaxTokens).toBe(500);
+      await runEngine(args);
+    } });
+    const code = await main(['run', project.flowPath, '--input-inline', '{}', '--budget-tokens', '500'], deps);
+    expect(code).toBe(0);
+    expect(cap.called).toBe(true);
+  } finally {
+    if (prior === undefined) delete process.env.CONDUIT_SUBFLOW_BUDGETS;
+    else process.env.CONDUIT_SUBFLOW_BUDGETS = prior;
+    project.restore();
+  }
+});
+
 it('a surviving child at the parent deadline holds for review without another launch', () =>
   withSubflowDeps(async deps => {
     deps.db.insertRun({ run_id: 'child', flow: 'child.yaml', input_fingerprint: 'fp',

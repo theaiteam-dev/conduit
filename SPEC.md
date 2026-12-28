@@ -1224,7 +1224,10 @@ fingerprint even for a completed child. Deduct the interrupted child's
 journaled spend from its remaining allowance before dispatch. Enforce
 each caller's token ceiling with its own weights when resuming a child. Cost
 has no weights, so one remainder covers every caller.
-Fresh children keep the numeric caps passed by the parent.
+A fresh child keeps the numeric caps passed by its immediate parent.
+If that parent inherited token limits during recovery, pass each remaining
+limit and its cache weights to the fresh child as well. Enforce them
+separately. Do not compare token counts measured with different weights.
 Count cumulative usage once per child run ID. Keep the weighted amount
 deducted per child when computing the allowance. Charge only the increase
 if the child finishes after that calculation.
