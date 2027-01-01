@@ -3,10 +3,13 @@
  * repository, with a fake `bun` on PATH that logs its calls. No network and no
  * model.
  */
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it, setDefaultTimeout } from 'bun:test';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+
+// A dozen git processes each: slow when the disk is busy.
+setDefaultTimeout(30_000);
 
 const HOOK = resolve(import.meta.dir, '../.githooks/pre-push');
 
@@ -47,7 +50,7 @@ function fixture({ oktopush = PASS, setting = 'true', withBun = true }: Options 
     writeFileSync(join(bin, 'bun'), `#!/usr/bin/env bash\necho "$*" >> '${calls}'\n${oktopush}\n`);
     chmodSync(join(bin, 'bun'), 0o755);
   }
-  writeFileSync(gitConfig, '[user]\n\tname = Test\n\temail = test@example.com\n');
+  writeFileSync(gitConfig, '[user]\n\tname = Test\n\temail = test@example.com\n[core]\n\tfsync = none\n');
 
   // None of the caller's GIT_ variables: they could point at another repository.
   const inherited = Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'));

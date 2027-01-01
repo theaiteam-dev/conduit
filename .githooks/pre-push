@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Checks the checked-out branch with oktopush before it is pushed.
 #
-# OFF unless this clone switches it on:  git config conduit.oktopush true
-# Skip once:                             git push --no-verify
+# OFF unless this clone switches it on:
+#   git config core.hooksPath .githooks
+#   git config conduit.oktopush true
+# Skip once:  git push --no-verify
 set -euo pipefail
 
 # Stays above everything else: without the setting, nothing below may run.

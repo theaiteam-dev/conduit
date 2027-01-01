@@ -52,7 +52,7 @@ runs the same check as an advisory `docs` job.
 The same folder has a `pre-push` hook that is off by default. It reviews your
 branch with [oktopush](https://www.npmjs.com/package/@theaiteam/oktopush) on your
 own Claude Code or Codex subscription and needs Bun 1.4 or later. To switch it
-on: `git config conduit.oktopush true`.
+on, set `core.hooksPath` as above and run `git config conduit.oktopush true`.
 
 ## Making a change
 

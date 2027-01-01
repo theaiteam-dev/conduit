@@ -237,9 +237,9 @@ describe the world as it was; prompt templates are runtime inputs, not docs.
 
 ## Before every push (`oktopush`)
 
-These rules apply only when `git config conduit.oktopush` prints `true`. Otherwise skip this section.
+These rules apply only when `git config --type=bool conduit.oktopush` prints `true`. Otherwise skip this section.
 
-Run `bun run oktopush` before every push to a pull request, with a 10-minute command timeout. `.githooks/pre-push` runs it again and stops the push on FAIL.
+Run `bun run oktopush` before every push to a pull request. `.githooks/pre-push` runs it again and stops the push on FAIL. Give both commands a 10-minute timeout.
 
 - Before the first check, write a scope note: `bun run oktopush scope "<what the branch newly does>" "<what it leaves alone>"`.
 - Commit before the last check. `oktopush` reads the working tree, and `git push` sends commits.
