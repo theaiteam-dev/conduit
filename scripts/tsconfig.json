@@ -12,6 +12,7 @@
     "docs-governing.test.ts",
     "docs-check.test.ts",
     "mutation-check.ts",
+    "pre-push-hook.test.ts",
     "release.ts",
     "release.test.ts",
     "test-parallel.ts",

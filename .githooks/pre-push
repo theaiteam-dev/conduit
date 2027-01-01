@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Checks the checked-out branch with oktopush before it is pushed.
+#
+# OFF unless this clone switches it on:  git config conduit.oktopush true
+# Skip once:                             git push --no-verify
+set -euo pipefail
+
+# Stays above everything else: without the setting, nothing below may run.
+[ "$(git config --type=bool --get conduit.oktopush 2>/dev/null)" = "true" ] || exit 0
+
+# Only a push of the checked-out branch is checked, because that is what
+# oktopush reads. Deletions, tags and other branches go through.
+current=$(git symbolic-ref -q HEAD || true)
+check=0
+while read -r local_ref local_oid remote_ref _; do
+  [[ -n "$current" && "$local_oid" =~ [^0] && "$remote_ref" != refs/tags/* ]] || continue
+  [[ "$local_ref" != "$current" && "$local_ref" != "HEAD" ]] || check=1
+done
+[ "$check" -eq 1 ] || exit 0
+
+not_checked() {
+  echo "pre-push: $1. Pushing anyway. Nothing was checked, this is not a pass." >&2
+  exit 0
+}
+
+command -v bun >/dev/null 2>&1 || not_checked "bun is not installed, so oktopush could not run"
+
+out=$(mktemp)
+trap 'rm -f "$out"' EXIT
+echo "pre-push: running oktopush..." >&2
+status=0
+bun run oktopush </dev/null >"$out" 2>&1 || status=$?
+cat "$out" >&2
+
+# oktopush exits 1 for FAIL and 2 for "could not run". bun also exits 1 when it
+# cannot download the package, and a missing scope note is an exit 2 as well, so
+# the output decides between them.
+case "$status" in
+  0)
+    if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
+      echo "pre-push: the working tree has uncommitted or untracked changes. oktopush read them, but they are not in this push." >&2
+    fi
+    ;;
+  1)
+    grep -q '^FAIL ' "$out" || not_checked "oktopush could not run"
+    echo "pre-push: push stopped. Fix or answer the findings above (see CLAUDE.md)." >&2
+    exit 1
+    ;;
+  2)
+    grep -qF 'needs a scope note before the first run' "$out" || not_checked "oktopush could not run"
+    echo "pre-push: push stopped. Write a scope note first:" >&2
+    echo '  bun run oktopush scope "<what the branch newly does>" "<what it leaves alone>"' >&2
+    exit 1
+    ;;
+  *)
+    echo "pre-push: push stopped. oktopush ended with status $status." >&2
+    exit "$status"
+    ;;
+esac
