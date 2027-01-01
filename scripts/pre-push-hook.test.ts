@@ -117,7 +117,7 @@ describe('.githooks/pre-push with conduit.oktopush true', () => {
     expect(f.pushed('refs/heads/feat/x')).toBe(true);
   });
 
-  for (const ref of ['feat/x', 'HEAD']) {
+  for (const ref of ['feat/x', 'HEAD', 'HEAD~0:refs/heads/feat/x']) {
     it(`stops a push of ${ref} on FAIL and shows the findings`, () => {
       const f = fixture({ oktopush: FAIL });
       const r = f.push(ref);
@@ -144,6 +144,7 @@ describe('.githooks/pre-push with conduit.oktopush true', () => {
   const couldNotRun: Array<[string, Options]> = [
     ['oktopush exits 2', { oktopush: 'echo "oktopush could not run: not logged in"; exit 2' }],
     ['the download fails with exit 1', { oktopush: 'echo "error: ConnectionRefused downloading package"; exit 1' }],
+    ['bunx is missing (exit 127)', { oktopush: 'exit 127' }],
     ['bun is missing', { withBun: false }],
   ];
   for (const [when, options] of couldNotRun) {
