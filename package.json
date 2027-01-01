@@ -33,6 +33,7 @@
     "test:blackbox": "bun scripts/test-parallel.ts blackbox/",
     "test:mutation": "bun scripts/mutation-check.ts",
     "build:llexec": "scripts/build-llexec.sh",
+    "oktopush": "bunx @theaiteam/oktopush@0.2.0",
     "docs:check": "scripts/docs-check.sh --staged",
     "docs:check:all": "drift check",
     "docs:governing": "bun scripts/docs-governing.ts",

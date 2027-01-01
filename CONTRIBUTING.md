@@ -49,6 +49,11 @@ a change leaves bound prose unvouched-for. It is skipped entirely when `drift`
 is not installed, so it never blocks a contributor who has not set it up; CI
 runs the same check as an advisory `docs` job.
 
+The same folder has a `pre-push` hook that is off by default. It reviews your
+branch with [oktopush](https://www.npmjs.com/package/@theaiteam/oktopush) on your
+own Claude Code or Codex subscription and needs Bun 1.4 or later. To switch it
+on, set `core.hooksPath` as above and run `git config conduit.oktopush true`.
+
 ## Making a change
 
 1. Open an issue for substantial behavior or design changes.

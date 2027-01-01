@@ -235,6 +235,18 @@ binding set is deliberately small — `adr/`, `docs/archive/`, `docs/history/`,
 **never** bound. An ADR is a dated record of a decision and is *supposed* to
 describe the world as it was; prompt templates are runtime inputs, not docs.
 
+## Before every push (`oktopush`)
+
+These rules apply only when `git config --type=bool conduit.oktopush` prints `true`. Otherwise skip this section.
+
+Run `bun run oktopush` before every push to a pull request. `.githooks/pre-push` runs it again and stops the push on FAIL. Give both commands a 10-minute timeout.
+
+- Before the first check, write a scope note: `bun run oktopush scope "<what the branch newly does>" "<what it leaves alone>"`.
+- Commit before the last check. `oktopush` reads the working tree, and `git push` sends commits.
+- Fix each finding or answer it with a reason: `bun run oktopush answer <id> "<reason>"`. Do not add code only to get a PASS. When a finding is about code written for an earlier finding, first consider taking that code out.
+- If failures are still open after three checks, stop, push with `git push --no-verify`, and list them in the pull request. Use `--no-verify` for nothing else, and say in the pull request that you used it.
+- Put findings "left for a person" and any "could not run" result in the pull request text.
+
 ## A green suite does not mean a budget is wired
 
 `foldHarnessUsage` is how a billed harness call reaches the run and wave
